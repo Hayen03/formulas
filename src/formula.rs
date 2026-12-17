@@ -1270,7 +1270,11 @@ impl EvalValue {
                 let a: i64 = if *a {1} else {0};
                 Ok(Self::Int(a.checked_add(*b).ok_or_else(|| Error::Overflow("Integer addition overflow".into()))?))
             },
-            (Self::Bool(a), Self::Bool(b)) => Ok(EvalValue::Int(if *a || *b {1} else {0})),
+            (Self::Bool(a), Self::Bool(b)) => {
+                let a = if *a {1} else {0};
+                let b = if *b {1} else {0};
+                Ok(Self::Int(a + b))
+            },
             (Self::Float(a), Self::Float(b)) => Ok(Self::Float(a + b)),
             (Self::Int(a), Self::Float(b)) => Ok(Self::Float((*a as f64) + b)),
             (Self::Float(a), Self::Int(b)) => Ok(Self::Float(a + (*b as f64))),
@@ -7576,7 +7580,7 @@ use rand::{Rng, RngExt};
     ) -> Result<EvalValue> {
         if let Some(msg) = arguments.get(0) {
             formula.charge_text(msg)?;
-            bail!(User, "{}", msg.repr());
+            bail!(User, "{}", msg.display_raw());
         } else {
             bail!(User, "Error!")
         }
