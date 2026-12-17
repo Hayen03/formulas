@@ -973,10 +973,8 @@ impl EvalValue {
                     } else {
                         "inf".into()
                     }
-                } else if value.fract() == 0.0 {
-                    format!("{value:.1}").into()
                 } else {
-                    value.to_string().into()
+                    format!("{value:.?}").into()
                 }
             }
             Self::String(value) => format!("{:?}", value).into(),
@@ -1251,8 +1249,7 @@ impl EvalValue {
     /// Formula `+`.
     ///
     /// - Two integers add with overflow checking; mixing an integer and a float gives a float.
-    /// - A boolean with a boolean or an integer gives the boolean *or* of their truthiness
-    ///   (`true + 0 == true`), not a number.
+    /// - A bool is converted to an integer (`true` to `1`, `false` to `0`).
     /// - Two strings, or two lists, are concatenated.
     /// - Two dictionaries are merged: the right-hand entries win, and keep the position of
     ///   the left-hand key when they replace one.
@@ -1265,9 +1262,15 @@ impl EvalValue {
     pub fn try_add(&self, other: &Self) -> Result<Self> {
         match (self, other) {
             (Self::Int(a), Self::Int(b)) => Ok(Self::Int(a.checked_add(*b).ok_or_else(|| Error::Overflow("Integer addition overflow".into()))?)),
-            (Self::Int(a), Self::Bool(b)) => Ok(Self::Bool((*a != 0) || *b)),
-            (Self::Bool(a), Self::Int(b)) => Ok(Self::Bool(*a || (*b != 0))),
-            (Self::Bool(a), Self::Bool(b)) => Ok(Self::Bool(*a || *b)),
+            (Self::Int(a), Self::Bool(b)) => {
+                let b = if *b {1} else {0};
+                Ok(Self::Int(a.checked_add(b).ok_or_else(|| Error::Overflow("Integer addition overflow".into()))?))
+            },
+            (Self::Bool(a), Self::Int(b)) => {
+                let a: i64 = if *a {1} else {0};
+                Ok(Self::Int(a.checked_add(*b).ok_or_else(|| Error::Overflow("Integer addition overflow".into()))?))
+            },
+            (Self::Bool(a), Self::Bool(b)) => Ok(EvalValue::Int(if *a || *b {1} else {0})),
             (Self::Float(a), Self::Float(b)) => Ok(Self::Float(a + b)),
             (Self::Int(a), Self::Float(b)) => Ok(Self::Float((*a as f64) + b)),
             (Self::Float(a), Self::Int(b)) => Ok(Self::Float(a + (*b as f64))),
@@ -1311,7 +1314,7 @@ impl EvalValue {
     ///
     /// - Numbers multiply as for [`try_add`](Self::try_add): checked for integers, float as
     ///   soon as one side is a float.
-    /// - A boolean with a boolean or an integer gives the boolean *and* of their truthiness.
+    /// - A bool is converted to an integer (`true` to `1`, `false` to `0`).
     /// - A string and an integer, in either order, repeat the string (`"ab" * 3 == "ababab"`).
     ///
     /// When called from a formula, the size of a repeated string is checked against the
@@ -1323,9 +1326,21 @@ impl EvalValue {
     /// count, and an overflow error when integers overflow.
     pub fn try_mul(&self, other: &Self) -> Result<Self> {
         match (self, other) {
-            (Self::Int(a), Self::Bool(b)) => Ok(Self::Bool((*a != 0) && *b)),
-            (Self::Bool(a), Self::Int(b)) => Ok(Self::Bool(*a && (*b != 0))),
-            (Self::Bool(a), Self::Bool(b)) => Ok(Self::Bool(*a && *b)),
+            (Self::Int(a), Self::Bool(b)) => {
+                if *b {
+                    Ok(Self::Int(*a))
+                } else {
+                    Ok(Self::Int(0))
+                }
+            },
+            (Self::Bool(a), Self::Int(b)) => {
+                if *a {
+                    Ok(Self::Int(*b))
+                } else {
+                    Ok(Self::Int(0))
+                }
+            },
+            (Self::Bool(a), Self::Bool(b)) => Ok(EvalValue::Int(if *a && *b {1} else {0})),
             (Self::Int(a), Self::Int(b)) => Ok(Self::Int(a.checked_mul(*b).ok_or_else(|| Error::Overflow("Integer multiplication overflow".into()))?)),
             (Self::Float(a), Self::Float(b)) => Ok(Self::Float(a * b)),
             (Self::Int(a), Self::Float(b)) => Ok(Self::Float((*a as f64) * b)),
@@ -1407,9 +1422,7 @@ impl EvalValue {
     }
     /// Formula `%`: the remainder of a division.
     ///
-    /// The sign convention depends on the operand types. Two integers, or an integer and a float,
-    /// give a remainder with the sign of the *dividend*, like Rust (`-7 % 2 == -1`). Two floats
-    /// give a remainder with the sign of the *divisor*, like Python (`-7.0 % 2.0 == 1.0`).
+    /// The sign convention give a remainder with the sign of the *divisor*, like Python (`-7.0 % 2.0 == 1.0`).
     ///
     /// # Errors
     ///
@@ -1421,25 +1434,33 @@ impl EvalValue {
                 if *b == 0 {
                     bail!(DivisionByZero, "Cannot compute {} modulo {}: modulo by zero", self.diagnostic(), other.diagnostic());
                 }
-                Ok(Self::Int(a.checked_rem(*b).ok_or_else(|| Error::Overflow("Overflow in integer mod operation".into()))?))
+                let (_q, r) = checked_floor_div_mod(*a, *b)?;
+                Ok(Self::Int(r))
             }
             (Self::Float(a), Self::Float(b)) => {
                 if *b == 0.0 {
                     bail!(DivisionByZero, "Cannot compute {} modulo {}: modulo by zero", self.diagnostic(), other.diagnostic());
                 }
-                Ok(Self::Float(a - (a / b).floor() * b))
+                let (_q, r) = checked_floor_div_float(*a, *b)?;
+                Ok(Self::Float(r))
             }
             (Self::Int(a), Self::Float(b)) => {
                 if *b == 0.0 {
                     bail!(DivisionByZero, "Cannot compute {} modulo {}: modulo by zero", self.diagnostic(), other.diagnostic());
                 }
-                Ok(Self::Float((*a as f64) % b))
+                let a = *a as f64;
+                let b = *b;
+                let (_q, r) = checked_floor_div_float(a, b)?;
+                Ok(Self::Float(r))
             }
             (Self::Float(a), Self::Int(b)) => {
                 if *b == 0 {
                     bail!(DivisionByZero, "Cannot compute {} modulo {}: modulo by zero", self.diagnostic(), other.diagnostic());
                 }
-                Ok(Self::Float(a % (*b as f64)))
+                let a = *a;
+                let b = *b as f64;
+                let (_q, r) = checked_floor_div_float(a, b)?;
+                Ok(Self::Float(r))
             }
             _ => bail!(Type,
                 "Cannot compute the remainder of {} and {}: both values must be numeric",
@@ -1461,30 +1482,29 @@ impl EvalValue {
                 if *b == 0 {
                     bail!(DivisionByZero, "Cannot floor-divide {} by {}: division by zero", self.diagnostic(), other.diagnostic());
                 }
-                let mut quo = a.checked_div(*b).ok_or_else(|| Error::Overflow("Overflow in integer floordiv operation".into()))?;
-                let rem = a.checked_rem(*b).ok_or_else(|| Error::Overflow("Overflow in floordiv operation".into()))?;
-                if rem != 0 && (*a < 0) != (*b < 0) {
-                    quo -= 1;
-                }
-                Ok(Self::Int(quo))
+                let (q, _r) = checked_floor_div_mod(*a, *b)?;
+                Ok(Self::Int(q))
             }
             (Self::Float(a), Self::Float(b)) => {
                 if *b == 0.0 {
                     bail!(DivisionByZero, "Cannot floor-divide {} by {}: division by zero", self.diagnostic(), other.diagnostic());
                 }
-                Ok(Self::Float((a / b).floor()))
+                let (q, _r) = checked_floor_div_float(*a, *b)?;
+                Ok(Self::Float(q))
             }
             (Self::Int(a), Self::Float(b)) => {
                 if *b == 0.0 {
                     bail!(DivisionByZero, "Cannot floor-divide {} by {}: division by zero", self.diagnostic(), other.diagnostic());
                 }
-                Ok(Self::Float(((*a as f64) / b).floor()))
+                let (q, _r) = checked_floor_div_float(*a as f64, *b)?;
+                Ok(Self::Float(q))
             }
             (Self::Float(a), Self::Int(b)) => {
                 if *b == 0 {
                     bail!(DivisionByZero, "Cannot floor-divide {} by {}: division by zero", self.diagnostic(), other.diagnostic());
                 }
-                Ok(Self::Float((a / (*b as f64)).floor()))
+                let (q, _r) = checked_floor_div_float(*a, *b as f64)?;
+                Ok(Self::Float(q))
             }
             _ => bail!(Type,
                 "Cannot floor-divide {} by {}: both values must be numeric",
@@ -1816,14 +1836,13 @@ impl EvalValue {
     }
     /// Renders the value as text for an end user: strings without quotes, at any depth.
     ///
-    /// This is what string interpolation and `fmt` produce. Unlike
-    /// [`Display`](std::fmt::Display), floats keep Rust's shortest form (`2` rather than `2.0`).
+    /// This is what string interpolation and `fmt` produce.
     pub fn display(&self) -> String {
         match self {
             EvalValue::Null => "null".to_string(),
             EvalValue::Bool(value) => value.to_string(),
             EvalValue::Int(value) => value.to_string(),
-            EvalValue::Float(value) => value.to_string(),
+            EvalValue::Float(value) => format!("{:.?}", value),
             EvalValue::String(value) => value.to_string(),
             EvalValue::Array(values) => {
                 let strings: Vec<String> = values.iter().map(|v| v.display()).collect();
@@ -1835,6 +1854,20 @@ impl EvalValue {
             }
             EvalValue::Func(func) => func.to_string(),
             EvalValue::Type(value_type) => value_type.to_string(),
+        }
+    }
+    /// Renders the value as raw text, using `repr` for arrays and objects (keeping quotes around strings in collections).
+    pub fn display_raw(&self) -> String {
+        match self {
+            EvalValue::Array(arr) => {
+                let strings: Vec<String> = arr.iter().map(|v| v.repr().to_string()).collect();
+                format!("[{}]", strings.join(", "))
+            },
+            EvalValue::Object(values) => {
+                let strings: Vec<String> = values.iter().map(|(k, v)| format!("{}: {}", k.0.repr().to_string(), v.repr().to_string())).collect();
+                format!("{{{}}}", strings.join(", "))
+            }
+            other => other.display(),
         }
     }
 }
@@ -3123,7 +3156,7 @@ impl FormulaEngine {
                 let expression: String = chars[index + 2..end].iter().collect();
                 let value = self.evaluate(&expression, env)?;
                 self.charge_text(&value)?;
-                let text = value.to_string();
+                let text = value.display_raw();
                 output.try_reserve(text.len()).map_err(|_| Error::AllocationFailed {
                     requested: output.len().saturating_add(text.len()),
                 })?;
@@ -3149,7 +3182,7 @@ impl FormulaEngine {
             if let Some(value_type) = EvalType::from_name(&name) {
                 output.push_str(&value_type.to_string());
             } else if let Some(value) = env.get(&name) {
-                output.push_str(&value.to_string());
+                output.push_str(&value.display_raw());
             } else {
                 output.push('$');
                 output.push_str(&name);
@@ -3801,11 +3834,12 @@ fn pow_mod(base: i64, exponent: i64, modulo: i64) -> Result<i64> {
         return Ok(0);
     }
     let mut result = 1_i128;
-    let mut base = base % modulo;
+    let mut base: i128 = base.rem_euclid(modulo) as i128;
+    let modulo: i128 = modulo as i128;
     let mut exponent = exponent;
     while exponent > 0 {
         if exponent % 2 == 1 {
-            result = (result as i128 * base as i128) % modulo as i128;
+            result = (result * base) % modulo;
         }
         exponent /= 2;
         base = (base * base) % modulo;
@@ -4598,6 +4632,35 @@ fn floor_divide(left: EvalValue, right: EvalValue) -> Result<EvalValue> {
     left.try_floor_div(&right)
 }
 
+/// Computes the floor division and modulo of two integers, returning an error if division by zero or overflow occurs.
+fn checked_floor_div_mod(lhs: i64, rhs: i64) -> Result<(i64, i64)> {
+    if rhs == 0 {
+        return Err(Error::DivisionByZero("Division by zero in floor divmod".into()));
+    }
+    let mut q = lhs.checked_div(rhs).ok_or_else(|| Error::Overflow("Overflow on floor divmod".into()))?;
+    let mut r = lhs.wrapping_rem(rhs);
+    if r != 0 && (r < 0) != (rhs < 0) {
+        // errors should not occur here because we already checked for division by zero and used wrapping arithmetic.
+        q = q.checked_sub(1).ok_or_else(|| Error::Overflow("Overflow on floor divmod".into()))?;
+        r = r.checked_add(rhs).ok_or_else(|| Error::Overflow("Overflow on floor divmod".into()))?;
+    }
+    Ok((q, r))
+}
+
+/// Computes the floor division and modulo of two floating-point numbers, returning an error if division by zero occurs.
+/// follows Python's floor division and modulo rules.
+fn checked_floor_div_float(lhs: f64, rhs: f64) -> Result<(f64, f64)> {
+    if rhs == 0.0 {
+        return Err(Error::DivisionByZero("Division by zero in floor divmod".into()));
+    }
+    let q = (lhs / rhs).floor();
+    let mut r = lhs % rhs;
+    if r != 0.0 && (r < 0.0) != (rhs < 0.0) {
+        r += rhs;
+    }
+    Ok((q, r))
+}
+
 /// Computes a Python-style remainder and reports invalid operands.
 fn modulo_values(left: EvalValue, right: EvalValue) -> Result<EvalValue> {
     left.try_mod(&right)
@@ -4924,6 +4987,14 @@ pub enum Expr {
     Joker,
 }
 
+/// Serde-friendly representation of member access keys, used in [`ExprSerializer::Get`].
+/// Can be either an integer index or a string member name.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum AccessSerializer {
+    Index(i64),
+    Member(String),
+}
+
 /// Serde-friendly mirror of [`Expr`], used to save parsed formulas (for example closures
 /// stored in a value) and load them back without reparsing.
 ///
@@ -4959,9 +5030,7 @@ pub enum ExprSerializer {
         else_expression: Box<ExprSerializer>,
     },
     Call(Box<ExprSerializer>, Box<[ExprSerializer]>),
-    /// Member access. The member is stored as text, so a numeric member (`pair.0`) comes back
-    /// as the *named* member `"0"`.
-    Get(Box<ExprSerializer>, String),
+    Get(Box<ExprSerializer>, AccessSerializer),
     Index(Box<ExprSerializer>, Box<ExprSerializer>),
     Slice {
         object: Box<ExprSerializer>,
@@ -5024,7 +5093,13 @@ impl From<&Expr> for ExprSerializer {
                 Box::new(ExprSerializer::from(callee.as_ref())),
                 arguments.iter().map(|arg| ExprSerializer::from(arg)).collect(),
             ),
-            Expr::Get(object, key) => Self::Get(Box::new(ExprSerializer::from(object.as_ref())), key.to_string()),
+            Expr::Get(object, key) => {
+                let key = match key {
+                    Index::Int(idx) => AccessSerializer::Index(*idx),
+                    Index::String(name) => AccessSerializer::Member(name.to_string()),
+                };
+                Self::Get(Box::new(ExprSerializer::from(object.as_ref())), key)
+            },
             Expr::Index(object, index) => Self::Index(
                 Box::new(ExprSerializer::from(object.as_ref())),
                 Box::new(ExprSerializer::from(index.as_ref())),
@@ -5106,7 +5181,13 @@ impl TryFrom<ExprSerializer> for Expr {
                 Arc::new(Expr::try_from(*callee)?),
                 arguments.into_vec().into_iter().map(|expr| Expr::try_from(expr)).collect::<Result<Vec<_>>>()?.into(),
             )),
-            ExprSerializer::Get(object, key) => Ok(Self::Get(Arc::new(Expr::try_from(*object)?), key.into())),
+            ExprSerializer::Get(object, key) => {
+                let key = match key {
+                    AccessSerializer::Member(name) => Index::String(name.into()),
+                    AccessSerializer::Index(idx) => Index::Int(idx),
+                };
+                Ok(Self::Get(Arc::new(Expr::try_from(*object)?), key))
+            },
             ExprSerializer::Index(object, index) => Ok(Self::Index(
                 Arc::new(Expr::try_from(*object)?),
                 Arc::new(Expr::try_from(*index)?),
@@ -7423,7 +7504,7 @@ use rand::{Rng, RngExt};
             _ => bail!(Type, "fromentries requires a list"),
         }
     }
-    /// `random()`: a uniformly distributed float between `0.0` and `1.0`, both included, drawn
+    /// `random()`: a uniformly distributed float between [0.0, 1.0), drawn
     /// from the engine's RNG.
     pub fn random(
         arguments: &[EvalValue],
@@ -7431,7 +7512,7 @@ use rand::{Rng, RngExt};
         env: &Env,
     ) -> Result<EvalValue> {
         expect_arity("random", &arguments, 0)?;
-        Ok(EvalValue::Float(formula.rng.random_range(0.0..=1.0)))
+        Ok(EvalValue::Float(formula.rng.random_range(0.0..1.0)))
     }
     /// `range(stop)`, `range(start, stop)`, `range(start, stop, step)`: the list of integers from
     /// `start` (default 0) up to but excluding `stop`, every `step` (default 1, may be negative).
@@ -8873,7 +8954,7 @@ use rand::{Rng, RngExt};
             if index > 0 {
                 joined.push_str(separator);
             }
-            joined.push_str(&value.repr());
+            joined.push_str(&value.display_raw());
         }
         Ok(EvalValue::String(joined.into()))
     }
@@ -9231,11 +9312,11 @@ use rand::{Rng, RngExt};
                 EvalValue::Func(_) => {
                     let value = value.clone().call(&[], formula, env)?;
                     formula.charge_text(&value)?;
-                    value.display()
+                    value.display_raw()
                 }
                 _ => {
                     formula.charge_text(value)?;
-                    value.display()
+                    value.display_raw()
                 }
             };
             formatted.push(formatted_value);
@@ -10245,7 +10326,7 @@ use rand::{Rng, RngExt};
     ) -> Result<EvalValue> {
         expect_arity_between("round", arguments.len(), 1, 2)?;
         let value = match &arguments[0] {
-            EvalValue::Int(i) => return Ok(EvalValue::Float(*i as f64)),
+            EvalValue::Int(i) => return Ok(EvalValue::Int(*i)),
             EvalValue::Float(f) => *f,
             _ => bail!(Type, "round requires a numeric value"),
         };
