@@ -27,25 +27,36 @@ pub type Result<T, E = Error> = std::result::Result<T, E>;
 /// A failure to tokenize the source. Positions count Unicode scalar values.
 #[derive(Debug, Clone, PartialEq)]
 pub enum LexError {
+    /// A character that starts no token, such as `@` or `#`.
     UnexpectedCharacter(char),
+    /// A single `?`. The only operator using it is the null-coalescing `??`.
     LoneQuestionMark,
+    /// A radix prefix (`0x`, `0o`, `0b`) with no digits after it.
     MissingDigits {
         radix: u32,
     },
+    /// A digit that does not belong to the literal's base, as in `0b102`.
     InvalidDigit {
         radix: u32,
     },
+    /// An integer literal that does not fit in an `i64`. `literal` is the source text.
     InvalidInteger {
         literal: String,
         source: ParseIntError,
     },
+    /// A float literal that Rust's parser refuses. `literal` is the source text.
     InvalidFloat {
         literal: String,
         source: ParseFloatError,
     },
+    /// A backslash at the very end of the source, inside a string.
     IncompleteEscape,
+    /// A string whose closing quote is missing.
     UnterminatedString,
+    /// A place that needs a name (for example after `$` or a `.`) holds none.
     ExpectedIdentifier,
+    /// A malformed `\u{...}` escape: bad hex digits (`source` is the parse error) or a code
+    /// point that is not a Unicode scalar value (`source` is `None`).
     InvalidUnicodeEscape {
         literal: String,
         source: Option<ParseIntError>,
@@ -94,6 +105,8 @@ impl StdError for LexError {
 }
 
 impl LexError {
+    /// The error as a formula dictionary `{kind, data}`, where `kind` is the variant name
+    /// (`"UnterminatedString"`) and `data` holds its fields. Part of [`Error::to_dict`].
     pub fn to_dict(&self) -> EvalValue {
         let mut dict = IndexMap::new();
         let mut data = IndexMap::new();
@@ -133,14 +146,25 @@ impl LexError {
 /// A grammar error in the token stream.
 #[derive(Debug, Clone, PartialEq)]
 pub enum SyntaxError {
+    /// A complete formula was parsed but tokens remain, as in `1 2`.
     TrailingToken { found: Token },
+    /// An operand is missing, as in `1 +` or `(,)`.
     ExpectedExpression { found: Token },
+    /// A specific punctuation token was required, such as a closing `)` or `]`.
     ExpectedToken { expected: Token, found: Token },
+    /// A specific keyword was required, such as the `in` of a comprehension or the `else` of
+    /// an `if`.
     ExpectedKeyword { expected: String, found: Token },
+    /// A binding position (after `let`, `fn` or `for`) holds something other than a name or a
+    /// list pattern.
     ExpectedBinding { found: Token },
+    /// The token after `.` is neither a name nor an integer index.
     ExpectedProperty { found: Token },
+    /// A binding uses a reserved word or an otherwise invalid name.
     InvalidBinding { name: String },
+    /// The same name is bound twice in one set of patterns, as in `fn x, x -> x`.
     DuplicateBinding { name: String },
+    /// A list pattern has more than one rest capture (`...rest`).
     MultipleRestPatterns,
 }
 
@@ -183,6 +207,8 @@ impl fmt::Display for SyntaxError {
 impl StdError for SyntaxError {}
 
 impl SyntaxError {
+    /// The error as a formula dictionary `{kind, data}`, where `kind` is the variant name and
+    /// `data` holds its fields, with tokens rendered as text. Part of [`Error::to_dict`].
     pub fn to_dict(&self) -> EvalValue {
         let mut dict = IndexMap::new();
         let mut data = IndexMap::new();
@@ -232,8 +258,11 @@ impl SyntaxError {
 /// The accepted number of arguments, including a method's receiver when present.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ArgumentCount {
+    /// Exactly this many.
     Exactly(usize),
+    /// This many or more (variadic functions).
     AtLeast(usize),
+    /// From `min` to `max` inclusive (optional arguments).
     Between { min: usize, max: usize },
 }
 
@@ -248,6 +277,8 @@ impl fmt::Display for ArgumentCount {
 }
 
 impl ArgumentCount {
+    /// The count as a formula dictionary `{kind, data}`, for example
+    /// `{kind: "Between", data: {min: 1, max: 2}}`. Part of [`Error::to_dict`].
     pub fn to_dict(&self) -> EvalValue {
         let mut dict = IndexMap::new();
         let mut data = IndexMap::new();
@@ -276,6 +307,8 @@ impl ArgumentCount {
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub enum Error {
+    /// The source could not be split into tokens. `position` counts characters from the start
+    /// of the source.
     Lexical {
         position: usize,
         kind: LexError,
@@ -285,19 +318,28 @@ pub enum Error {
         token_index: usize,
         kind: SyntaxError,
     },
+    /// A value of the wrong type, as in `1 + [2]` or `len(5)`.
     Type(String),
+    /// An argument of the right type but an unacceptable value, such as a negative count.
     InvalidArgument(String),
+    /// Integer division or remainder by zero. (Float division by zero gives `inf` or NaN.)
     DivisionByZero(String),
+    /// An integer result outside the `i64` range, or a float that cannot be represented.
     Overflow(String),
+    /// A math function outside its domain, such as `sqrt(-1)` or `ln(0)`.
     NumericDomain(String),
+    /// A name with no binding. `available` lists the visible names, to help spot typos.
     UnknownVariable {
         name: String,
         available: String,
     },
+    /// `value.member` where the value has no such key and its type no such method. `value` is a
+    /// short rendering of the value.
     UnknownMember {
         member: String,
         value: String,
     },
+    /// A dictionary lookup `dict[key]` for a key that is absent.
     UnknownKey {
         key: String,
     },
@@ -306,11 +348,15 @@ pub enum Error {
         index: i128,
         length: usize,
     },
+    /// A function was called with the wrong number of arguments. For methods, the counts
+    /// include the receiver.
     Arity {
         function: String,
         expected: ArgumentCount,
         actual: usize,
     },
+    /// The call depth exceeded the engine's limit (see [`crate::FormulaEngine::with_max_rec`]).
+    /// `call_chain` describes the innermost calls.
     RecursionLimit {
         limit: usize,
         call_chain: String,
@@ -333,21 +379,28 @@ pub enum Error {
     StepLimit {
         limit: u64,
     },
+    /// A built-in function could not be resolved, usually while deserializing a value that
+    /// refers to a built-in missing from [`crate::builtins::ALL_BUILTINS`].
     InvalidBuiltin {
         name: String,
         reason: String,
     },
+    /// A string that cannot be converted to an integer, as in `int('abc')`.
     InvalidInteger {
         value: String,
         source: ParseIntError,
     },
+    /// A string that cannot be converted to a float, as in `float('abc')`.
     InvalidFloat {
         value: String,
         source: ParseFloatError,
     },
+    /// The joker `_` used outside of a partial application, or as a `$_` substitution.
     InvalidJoker,
     /// An error explicitly raised by the formula's `error` builtin.
     User(String),
+    /// Wraps another error with a description of where it happened ("in function foo", "in
+    /// argument 2", ...). [`Error::without_context`] strips these layers.
     Context {
         message: String,
         source: Box<Error>,
@@ -382,6 +435,15 @@ impl Error {
         })
     }
 
+    /// The error as a formula dictionary, as given to the handler of `try(f, handler)`:
+    ///
+    /// ```text
+    /// {kind: "IndexOutOfBounds", msg: "Index 5 out of bounds: ...", data: {index: 5, length: 3}}
+    /// ```
+    ///
+    /// `kind` is the name of the innermost variant (context layers are skipped), `msg` is the
+    /// full message including context, and `data` holds the variant's fields. Lexical and
+    /// syntax errors nest their own `{kind, data}` under `data.source`.
     pub fn to_dict(&self) -> EvalValue {
         let source = self.without_context();
         let mut dict = IndexMap::new();
@@ -583,7 +645,9 @@ impl StdError for Error {
 
 /// Internal convenience for attaching context only when an operation fails.
 pub(crate) trait ResultContext<T> {
+    /// Wraps the error, if any, in [`Error::Context`] with `message`.
     fn context(self, message: impl Into<String>) -> Result<T>;
+    /// Like `context`, but only builds the message when there is an error.
     fn with_context(self, message: impl FnOnce() -> String) -> Result<T>;
 }
 
