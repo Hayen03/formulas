@@ -1817,3 +1817,184 @@ fn test_dict_key_of_various_type() {
         Ok(EvalValue::String("a".into()))
     )
 }
+/// Above the exact limit, dice are sampled in constant time from the normal approximation.
+#[test]
+fn many_dice_are_approximated_in_constant_time() {
+    let mut engine = engine();
+    let env = Env::new();
+    // Up to the limit every die is rolled: one-sided dice give an exact total.
+    assert_eq!(engine.evaluate("dice(100, 1)", &env).unwrap(), EvalValue::Int(100));
+    assert_eq!(engine.evaluate("dice(101, 1)", &env).unwrap(), EvalValue::Int(101));
+    // A trillion dice would take hours one by one.
+    let started = std::time::Instant::now();
+    let EvalValue::Int(total) = engine.evaluate("dice(1000000000000, 6)", &env).unwrap() else {
+        panic!("dice must return an integer");
+    };
+    assert!(started.elapsed() < std::time::Duration::from_secs(1));
+    assert!((1_000_000_000_000..=6_000_000_000_000).contains(&total));
+    // Sums whose possible values exceed i64 report an overflow instead of wrapping.
+    let error = engine.evaluate("dice(4000000000000000000, 6)", &env).unwrap_err();
+    assert!(matches!(error.without_context(), Error::Overflow(_)), "{error:#}");
+}
+
+/// The approximation keeps the mean and spread of the exact distribution.
+#[test]
+fn approximated_dice_follow_the_exact_mean_and_spread() {
+    let mut engine = engine();
+    let env = Env::new();
+    let rolls: Vec<f64> = (0..4000)
+        .map(|_| engine.evaluate("dice(1000, 6)", &env).unwrap().to_f64().unwrap())
+        .collect();
+    let mean = rolls.iter().sum::<f64>() / rolls.len() as f64;
+    let variance = rolls.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / rolls.len() as f64;
+    // Exact: mean 3500, standard deviation sqrt(1000 * 35 / 12) ≈ 54.0.
+    assert!((mean - 3500.0).abs() < 5.0, "mean {mean}");
+    assert!((variance.sqrt() - 54.0).abs() < 4.0, "deviation {}", variance.sqrt());
+    // The same seed gives the same roll.
+    let first = FormulaEngine::new(Some(7)).evaluate("dice(500, 20)", &env).unwrap();
+    assert_eq!(FormulaEngine::new(Some(7)).evaluate("dice(500, 20)", &env).unwrap(), first);
+}
+
+fn assert_allocation_limit(engine: &mut FormulaEngine, source: &str) {
+    let started = std::time::Instant::now();
+    let error = engine.evaluate(source, &Env::new()).unwrap_err();
+    assert!(
+        matches!(error.without_context(), Error::AllocationLimit { .. }),
+        "{source}: {error:#}"
+    );
+    assert!(started.elapsed() < std::time::Duration::from_secs(2), "{source} was slow");
+}
+
+/// Every operation that can build a value larger than its inputs stops at the budget
+/// with an error instead of exhausting memory.
+#[test]
+fn oversized_values_fail_with_an_allocation_error() {
+    // A small budget keeps each case fast; the default budget behaves the same way.
+    let mut engine = FormulaEngine::new(Some(1)).with_max_alloc(4 * 1024 * 1024);
+    for source in [
+        "range(1000000000000)",
+        "range(1000000000000, 0, -1)",
+        "genlist(1000000000000, fn i -> i)",
+        "'ab' * 1000000000000",
+        "1000000000000 * 'ab'",
+        "range(10000).windows(5000)",
+        "flatten(genlist(1000, fn _i -> range(10000)))",
+        "let big = range(10000) for genlist(10000, fn _i -> big).flat()",
+        "let big = range(10000) for str(genlist(10000, fn _i -> big))",
+        "let big = range(10000) for genlist(10000, fn _i -> big).join(', ')",
+        "let big = range(10000) for error(genlist(10000, fn _i -> big))",
+        "let big = range(10000) for [genlist(10000, fn _i -> big)].fmt()",
+        "let big = range(10000) for '${l}'.fmt({'l': genlist(10000, fn _i -> big)})",
+        "[[x for x in range(1000)] for y in range(1000)]",
+        "{x: x for x in range(1000000)}",
+        "reduce(range(100000), fn acc, x -> acc + [x], [])",
+        "let s = 'a' * 100000 for s.replace('a', 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa')",
+        "'x'.zfill(1000000000000)",
+        "{'k': range(1000000)}",
+        "[range(1000000)]",
+    ] {
+        assert_allocation_limit(&mut engine, source);
+    }
+}
+
+/// The budget covers one whole evaluation, and the next evaluation starts afresh.
+#[test]
+fn allocation_budget_is_per_evaluation() {
+    let element = size_of::<EvalValue>();
+    let mut engine = FormulaEngine::new(Some(1)).with_max_alloc(1500 * element);
+    let env = Env::new();
+    assert_eq!(engine.get_max_alloc(), Some(1500 * element));
+    for _ in 0..3 {
+        assert_eq!(engine.evaluate("len(range(1000))", &env).unwrap(), EvalValue::Int(1000));
+    }
+    // Several lists that each fit still share one budget.
+    assert_allocation_limit(&mut engine, "len(range(1000)) + len(range(1000))");
+    // Ordinary formulas are unaffected by the default budget.
+    let mut engine = engine_with_default_budget();
+    assert_eq!(
+        engine.evaluate("sum([x * 2 for x in range(10000)])", &env).unwrap(),
+        EvalValue::Int(99_990_000)
+    );
+    assert_eq!(engine.evaluate("'7'.zfill(3)", &env).unwrap(), EvalValue::String("007".into()));
+    assert_eq!(engine.evaluate("'7'.zfill(3, '*')", &env).unwrap(), EvalValue::String("**7".into()));
+    assert_eq!(engine.evaluate("'1234'.zfill(2)", &env).unwrap(), EvalValue::String("1234".into()));
+    assert_eq!(
+        engine.evaluate("'abc'.replace('', '-')", &env).unwrap(),
+        EvalValue::String("-a-b-c-".into())
+    );
+    assert_eq!(engine.evaluate("range(10, 0, -3)", &env).unwrap().to_string(), "[10, 7, 4, 1]");
+    assert_eq!(engine.evaluate("range(0, 10, 3)", &env).unwrap().to_string(), "[0, 3, 6, 9]");
+}
+
+fn engine_with_default_budget() -> FormulaEngine {
+    let engine = FormulaEngine::new(Some(1));
+    assert_eq!(engine.get_max_alloc(), Some(DEFAULT_MAX_ALLOC));
+    engine
+}
+/// Error messages show a short preview of a huge value without rendering all of it.
+#[test]
+fn diagnostics_of_huge_values_are_bounded() {
+    let mut engine = engine();
+    let started = std::time::Instant::now();
+    let error = engine
+        .evaluate("let big = range(10000) for genlist(10000, fn _i -> big) - 1", &Env::new())
+        .unwrap_err();
+    assert!(started.elapsed() < std::time::Duration::from_secs(2));
+    assert!(matches!(error.without_context(), Error::Type(_)), "{error:#}");
+    let message = format!("{error:#}");
+    assert!(message.contains("[[0, 1, 2,") && message.contains('…'), "{message}");
+    assert!(message.len() < 2000, "{} bytes", message.len());
+    // Small values keep their complete representation.
+    assert_eq!(EvalValue::Array(vec![EvalValue::from("a"), EvalValue::Int(1)].into()).diagnostic(), "['a', 1] (type list)");
+}
+
+/// The step limit stops formulas that run for a long time in little memory.
+#[test]
+fn step_limit_stops_long_running_formulas() {
+    let env = Env::new();
+    let mut engine = FormulaEngine::new(Some(1)).with_max_steps(10_000);
+    assert_eq!(engine.get_max_steps(), Some(10_000));
+    // A fold over 100 000 elements keeps almost nothing alive but does a lot of work.
+    let error = engine
+        .evaluate("reduce(range(100000), fn acc, x -> acc + x, 0)", &env)
+        .unwrap_err();
+    assert!(matches!(error.without_context(), Error::StepLimit { limit: 10_000 }), "{error:#}");
+    // The count resets with each top-level evaluation.
+    assert_eq!(engine.evaluate("1 + 2", &env).unwrap(), EvalValue::Int(3));
+    assert!(engine.steps() > 0 && engine.steps() < 10);
+    // Dice rolled one by one cost one step each...
+    let mut engine = FormulaEngine::new(Some(1)).with_max_steps(50);
+    assert!(matches!(
+        engine.evaluate("dice(100, 6)", &env).unwrap_err().without_context(),
+        Error::StepLimit { .. }
+    ));
+    // ...while the approximation above DICE_EXACT_LIMIT is a single step.
+    assert!(engine.evaluate("dice(1000000, 6)", &env).is_ok());
+}
+
+/// Both limits can be turned off; the step count is still reported.
+#[test]
+fn limits_can_be_disabled() {
+    let env = Env::new();
+    let mut engine = FormulaEngine::new(Some(1)).with_max_steps(None).with_max_alloc(None);
+    assert_eq!((engine.get_max_steps(), engine.get_max_alloc()), (None, None));
+    assert_eq!(
+        engine.evaluate("reduce(range(100000), fn acc, x -> acc + x, 0)", &env).unwrap(),
+        EvalValue::Int(4_999_950_000)
+    );
+    assert!(engine.steps() > 100_000);
+    // Without a memory limit a cumulative budget no longer applies...
+    assert_eq!(engine.evaluate("len(range(10000)) + len(range(10000))", &env).unwrap(), EvalValue::Int(20000));
+    // ...but an allocation the system cannot satisfy is still an error, not a crash.
+    let error = engine.evaluate("range(1000000000000000000)", &env).unwrap_err();
+    assert!(matches!(error.without_context(), Error::AllocationFailed { .. }), "{error:#}");
+}
+
+/// The lib tests run without the tracking allocator, so the memory limit is cumulative.
+#[test]
+fn without_the_tracker_memory_is_cumulative() {
+    assert!(!crate::tracking::is_active());
+    let mut engine = FormulaEngine::new(Some(1));
+    engine.evaluate("len(range(1000))", &Env::new()).unwrap();
+    assert!(engine.allocated() >= 1000 * size_of::<EvalValue>());
+}

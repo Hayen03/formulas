@@ -759,8 +759,17 @@ impl EvalValue {
     /// The rendered value is escaped and capped at 180 characters, then followed by its
     /// formula-language type. This makes type errors identify the actual offending value.
     pub fn diagnostic(&self) -> String {
-        let rendered = self
-            .repr()
+        // Shared lists can stand for gigabytes of text, and an error message only keeps
+        // the first 180 characters: render the whole value only when it is small.
+        const FULL: usize = 4096;
+        let full = if text_size_bound(self, FULL) < FULL {
+            self.repr().to_string()
+        } else {
+            let mut prefix = String::new();
+            self.write_repr_prefix(&mut prefix, 720);
+            prefix
+        };
+        let rendered = full
             .replace('\\', "\\\\")
             .replace('\n', "\\n")
             .replace('\r', "\\r")
@@ -865,6 +874,58 @@ impl EvalValue {
             Self::Func(func) => format!("{}", func).into(),
             Self::Type(value_type) => value_type.to_string().into(),
         }
+    }
+
+    /// Writes approximately the first `limit` bytes of [`repr`](Self::repr) to `out`,
+    /// without building the rest. Returns `true` once `limit` is reached.
+    fn write_repr_prefix(&self, out: &mut String, limit: usize) -> bool {
+        fn quoted(out: &mut String, text: &str, limit: usize) {
+            let room = limit.saturating_sub(out.len());
+            let end = text.char_indices().nth(room).map_or(text.len(), |(index, _)| index);
+            out.push_str(&format!("{:?}", &text[..end]));
+        }
+        match self {
+            Self::String(text) => quoted(out, text, limit),
+            Self::Array(values) => {
+                out.push('[');
+                for (index, value) in values.iter().enumerate() {
+                    if index > 0 {
+                        out.push_str(", ");
+                    }
+                    if out.len() >= limit {
+                        return true;
+                    }
+                    if let Self::String(text) = value {
+                        let room = limit.saturating_sub(out.len());
+                        let end = text.char_indices().nth(room).map_or(text.len(), |(index, _)| index);
+                        out.push('\'');
+                        out.push_str(&text[..end]);
+                        out.push('\'');
+                    } else if value.write_repr_prefix(out, limit) {
+                        return true;
+                    }
+                }
+                out.push(']');
+            }
+            Self::Object(entries) => {
+                out.push('{');
+                for (index, (key, value)) in entries.iter().enumerate() {
+                    if index > 0 {
+                        out.push_str(", ");
+                    }
+                    if out.len() >= limit || key.0.write_repr_prefix(out, limit) {
+                        return true;
+                    }
+                    out.push_str(": ");
+                    if value.write_repr_prefix(out, limit) {
+                        return true;
+                    }
+                }
+                out.push('}');
+            }
+            _ => out.push_str(&self.repr()),
+        }
+        out.len() >= limit
     }
 
     /// Returns the formula-language name of this value type.
@@ -1001,8 +1062,23 @@ impl EvalValue {
         env: &Env,
     ) -> Result<EvalValue> {
         match self {
-            Self::Type(value_type) => formula.with_call_frame(value_type.name().into(), |_| {
+            Self::Type(value_type) => formula.with_call_frame(value_type.name().into(), |formula| {
                 expect_arity(value_type.name(), arguments, 1)?;
+                match (value_type, &arguments[0]) {
+                    (EvalType::Str, value) => {
+                        formula.charge_text(value)?;
+                    }
+                    (EvalType::List, EvalValue::String(text)) => {
+                        formula.charge_items::<EvalValue>(text.len())?;
+                    }
+                    (EvalType::List, EvalValue::Object(entries)) => {
+                        formula.charge_items::<EvalValue>(entries.len())?;
+                    }
+                    (EvalType::Dict, EvalValue::Array(entries)) => {
+                        formula.charge_items::<(EvalKey, EvalValue, u64)>(entries.len())?;
+                    }
+                    _ => {}
+                }
                 value_type.convert(&arguments[0])
             }).with_context(|| format!("Conversion to `{value_type}` failed with {}", diagnostic_arguments(arguments))),
             Self::Func(function) => match function.as_ref() {
@@ -2287,7 +2363,31 @@ pub struct FormulaEngine {
     call_stack: Vec<Arc<str>>,
     max_rec: usize,
     capture_ignore: Arc<[Arc<str>]>,
+    /// Memory limit of one top-level evaluation, in bytes; `None` disables it.
+    /// See [`FormulaEngine::with_max_alloc`].
+    max_alloc: Option<usize>,
+    /// Cumulative accounting only: bytes charged since the outermost evaluation started.
+    /// Unused while a [`TrackingAllocator`](crate::TrackingAllocator) measures live memory.
+    alloc_used: usize,
+    /// Live accounting only: the thread's live-byte count when the outermost evaluation
+    /// started. `None` when the tracking allocator is not installed.
+    alloc_base: Option<isize>,
+    /// Step limit of one top-level evaluation; `None` disables it.
+    /// See [`FormulaEngine::with_max_steps`].
+    max_steps: Option<u64>,
+    /// Steps taken since the outermost evaluation started.
+    steps: u64,
+    /// Nesting of evaluations and calls. Both budgets reset when it rises from zero, so a
+    /// function called from inside an evaluation shares the caller's budgets.
+    scope_depth: usize,
 }
+
+/// Default memory limit of one top-level evaluation: 128 MiB.
+pub const DEFAULT_MAX_ALLOC: usize = 128 * 1024 * 1024;
+
+/// Default step limit of one top-level evaluation: ten million steps, well under a
+/// second of work on a desktop machine.
+pub const DEFAULT_MAX_STEPS: u64 = 10_000_000;
 
 impl FormulaEngine {
     /// Creates a formula engine with deterministic randomness when `seed` is supplied.
@@ -2305,6 +2405,12 @@ impl FormulaEngine {
             call_stack: Vec::new(),
             max_rec: 32,
             capture_ignore: Arc::new([]),
+            max_alloc: Some(DEFAULT_MAX_ALLOC),
+            alloc_used: 0,
+            alloc_base: None,
+            max_steps: Some(DEFAULT_MAX_STEPS),
+            steps: 0,
+            scope_depth: 0,
         }
     }
 
@@ -2330,6 +2436,224 @@ impl FormulaEngine {
         self.max_rec
     }
 
+    /// Sets the memory limit, in bytes, of one top-level evaluation, or disables it
+    /// with `None`. The default is [`DEFAULT_MAX_ALLOC`] (128 MiB).
+    ///
+    /// ```
+    /// # use formulas::FormulaEngine;
+    /// let limited = FormulaEngine::new(None).with_max_alloc(16 * 1024 * 1024);
+    /// let unlimited = FormulaEngine::new(None).with_max_alloc(None);
+    /// ```
+    ///
+    /// Every operation whose result can be larger than its inputs (literals, comprehensions,
+    /// `range`, `genlist`, concatenation, repetition, conversion to text, ...) works out the
+    /// size of what it is about to build and checks it against the limit *before*
+    /// allocating. Past the limit, it fails with [`Error::AllocationLimit`] instead of
+    /// exhausting the host's memory.
+    ///
+    /// How memory is counted depends on the host:
+    ///
+    /// - With [`TrackingAllocator`](crate::TrackingAllocator) installed as the global
+    ///   allocator, the limit applies to **live** memory: what the evaluation's thread holds
+    ///   now minus what it held when the evaluation started. Freed memory no longer counts.
+    /// - Otherwise the limit is **cumulative**: every size checked is added up and nothing
+    ///   is refunded, which also roughly bounds the total work of an evaluation.
+    ///
+    /// Disabling the limit does not make evaluation infallible: allocations are still
+    /// reserved with `try_reserve`, so a request the system refuses becomes
+    /// [`Error::AllocationFailed`] instead of aborting the process. (Operating systems that
+    /// overcommit memory may accept requests they cannot honour, which is what the limit is
+    /// for.)
+    ///
+    /// The budget resets at the start of each outermost [`evaluate`](Self::evaluate),
+    /// [`evalexpr`](Self::evalexpr), [`format`](Self::format) or function call.
+    pub fn with_max_alloc(mut self, max_alloc: impl Into<Option<usize>>) -> Self {
+        self.max_alloc = max_alloc.into();
+        self
+    }
+    /// Returns the memory limit, in bytes, of one top-level evaluation (`None` if disabled).
+    pub fn get_max_alloc(&self) -> Option<usize> {
+        self.max_alloc
+    }
+    /// Returns the memory, in bytes, that the current (or last) top-level evaluation is
+    /// using, measured the same way as the limit: live bytes with the tracking allocator,
+    /// bytes charged so far without it.
+    pub fn allocated(&self) -> usize {
+        match (self.alloc_base, crate::tracking::live_bytes()) {
+            // Freeing memory that existed before the evaluation can push the live count
+            // below the starting point; that is not negative usage, just zero.
+            (Some(base), Some(now)) => now.saturating_sub(base).max(0) as usize,
+            _ => self.alloc_used,
+        }
+    }
+
+    /// Sets the step limit of one top-level evaluation, or disables it with `None`.
+    /// The default is [`DEFAULT_MAX_STEPS`].
+    ///
+    /// ```
+    /// # use formulas::FormulaEngine;
+    /// let limited = FormulaEngine::new(None).with_max_steps(1_000_000);
+    /// let unlimited = FormulaEngine::new(None).with_max_steps(None);
+    /// ```
+    ///
+    /// The memory limit cannot stop a formula that runs for a long time in little memory,
+    /// for example deep recursion that branches at every level, or (with the tracking
+    /// allocator) a fold that keeps replacing one value with another. The step limit does:
+    /// evaluating any expression node costs one step, entering any function costs one, and
+    /// a builtin that loops internally (like rolling dice) costs one per iteration. Past
+    /// the limit, evaluation fails with [`Error::StepLimit`].
+    ///
+    /// Like the memory limit, the count resets at the start of each outermost evaluation.
+    ///
+    /// Known gap: work done inside a single builtin over an existing value is not counted
+    /// element by element. Comparing two deeply nested values that share their contents,
+    /// for example, can take long without taking steps. Such values are bounded by the
+    /// memory limit only when something copies them.
+    pub fn with_max_steps(mut self, max_steps: impl Into<Option<u64>>) -> Self {
+        self.max_steps = max_steps.into();
+        self
+    }
+    /// Returns the step limit of one top-level evaluation (`None` if disabled).
+    pub fn get_max_steps(&self) -> Option<u64> {
+        self.max_steps
+    }
+    /// Returns the steps taken by the current (or last) top-level evaluation.
+    pub fn steps(&self) -> u64 {
+        self.steps
+    }
+
+    /// Runs `operation` as part of the current evaluation, starting fresh budgets when no
+    /// evaluation is in progress.
+    fn scoped<T>(&mut self, operation: impl FnOnce(&mut Self) -> T) -> T {
+        if self.scope_depth == 0 {
+            self.alloc_used = 0;
+            self.steps = 0;
+            // Reading the live count is cheap, but only worth doing when it will be used.
+            self.alloc_base = if self.max_alloc.is_some() {
+                crate::tracking::live_bytes()
+            } else {
+                None
+            };
+        }
+        self.scope_depth += 1;
+        let result = operation(self);
+        self.scope_depth -= 1;
+        result
+    }
+
+    /// Checks that `bytes` more can be allocated within the evaluation's memory limit.
+    ///
+    /// Host builtins that build large values should call this (or
+    /// [`try_vec`](Self::try_vec)) with the size they are about to allocate, before
+    /// allocating it. With the limit disabled this always succeeds.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::AllocationLimit`] when the allocation would exceed the limit;
+    /// nothing is charged then.
+    pub fn charge_alloc(&mut self, bytes: usize) -> Result<()> {
+        let Some(limit) = self.max_alloc else {
+            return Ok(());
+        };
+        let used = self.allocated();
+        if used.checked_add(bytes).is_none_or(|total| total > limit) {
+            return Err(Error::AllocationLimit { requested: bytes, used, limit });
+        }
+        // In live mode the allocation itself will raise the measured usage once it
+        // happens, so there is nothing to record. In cumulative mode the charge *is*
+        // the record.
+        if self.alloc_base.is_none() {
+            self.alloc_used = used + bytes;
+        }
+        Ok(())
+    }
+
+    /// Counts `count` steps of work against the evaluation's step limit.
+    ///
+    /// Host builtins that loop many times without evaluating formula code should call
+    /// this, for example once per element processed. With the limit disabled this always
+    /// succeeds (the count is still kept for [`steps`](Self::steps)).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::StepLimit`] once the evaluation has taken more steps than allowed.
+    pub fn charge_steps(&mut self, count: u64) -> Result<()> {
+        self.steps = self.steps.saturating_add(count);
+        match self.max_steps {
+            Some(limit) if self.steps > limit => Err(Error::StepLimit { limit }),
+            _ => Ok(()),
+        }
+    }
+
+    /// Checks `count` values of type `T` against the memory limit.
+    fn charge_items<T>(&mut self, count: usize) -> Result<()> {
+        // An overflowing size can never fit, so treat it as "everything".
+        let bytes = count.checked_mul(size_of::<T>().max(1)).unwrap_or(usize::MAX);
+        self.charge_alloc(bytes)
+    }
+
+    /// Returns an empty vector with room for `capacity` values, checked against the
+    /// memory limit.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::AllocationLimit`] when over the limit, or [`Error::AllocationFailed`]
+    /// when the system allocator refuses the reservation (this can happen even with the
+    /// limit disabled).
+    pub fn try_vec<T>(&mut self, capacity: usize) -> Result<Vec<T>> {
+        self.charge_items::<T>(capacity)?;
+        let mut values = Vec::new();
+        values.try_reserve_exact(capacity).map_err(|_| Error::AllocationFailed {
+            requested: capacity.saturating_mul(size_of::<T>()),
+        })?;
+        Ok(values)
+    }
+
+    /// Returns an empty string with room for `capacity` bytes, checked against the limit.
+    fn try_string(&mut self, capacity: usize) -> Result<String> {
+        self.charge_alloc(capacity)?;
+        let mut text = String::new();
+        text.try_reserve_exact(capacity)
+            .map_err(|_| Error::AllocationFailed { requested: capacity })?;
+        Ok(text)
+    }
+
+    /// Returns an empty dictionary with room for `capacity` entries, checked against the limit.
+    fn try_map(&mut self, capacity: usize) -> Result<IndexMap<EvalKey, EvalValue>> {
+        // IndexMap stores each entry with its hash, hence the extra u64.
+        self.charge_items::<(EvalKey, EvalValue, u64)>(capacity)?;
+        let mut map = IndexMap::new();
+        map.try_reserve_exact(capacity).map_err(|_| Error::AllocationFailed {
+            requested: capacity.saturating_mul(size_of::<(EvalKey, EvalValue, u64)>()),
+        })?;
+        Ok(map)
+    }
+
+    /// Checks one more element pushed into a growing vector, then reserves room for it.
+    fn grow<T>(&mut self, values: &mut Vec<T>) -> Result<()> {
+        self.charge_items::<T>(1)?;
+        values.try_reserve(1).map_err(|_| Error::AllocationFailed {
+            requested: values.len().saturating_add(1).saturating_mul(size_of::<T>()),
+        })
+    }
+
+    /// Checks the text that converting `value` to a string would produce against the
+    /// memory limit, and returns its estimated length.
+    ///
+    /// Values share their contents, so a small value can stand for an enormous text.
+    /// The walk stops as soon as the estimate exceeds what is left under the limit, so it
+    /// never does more work than the text it guards against. With the limit disabled
+    /// the walk is still bounded, by the largest string Rust can allocate.
+    fn charge_text(&mut self, value: &EvalValue) -> Result<usize> {
+        let remaining = match self.max_alloc {
+            Some(limit) => limit.saturating_sub(self.allocated()),
+            None => isize::MAX as usize,
+        };
+        let estimate = text_size_bound(value, remaining.saturating_add(1));
+        self.charge_alloc(estimate)?;
+        Ok(estimate)
+    }
+
     /// Sets the list of variable names to ignore when capturing the environment for closures.
     pub fn with_capture_ignore(
         self,
@@ -2347,6 +2671,17 @@ impl FormulaEngine {
         name: Arc<str>,
         operation: impl FnOnce(&mut Self) -> Result<EvalValue>,
     ) -> Result<EvalValue> {
+        self.scoped(|engine| engine.with_call_frame_inner(name, operation))
+    }
+
+    fn with_call_frame_inner(
+        &mut self,
+        name: Arc<str>,
+        operation: impl FnOnce(&mut Self) -> Result<EvalValue>,
+    ) -> Result<EvalValue> {
+        // Entering a function is a step of its own, so that calls which do no other
+        // work (an empty body, a cheap builtin) still count.
+        self.charge_steps(1)?;
         if self.call_stack.len() >= self.max_rec {
             let mut chain = self.call_stack.clone();
             chain.push(name);
@@ -2378,6 +2713,10 @@ impl FormulaEngine {
     ///
     /// Returns contextual tokenizer, parser, lookup, type, arithmetic, or evaluation errors.
     pub fn evaluate(&mut self, expression: &str, env: &Env) -> Result<EvalValue> {
+        self.scoped(|engine| engine.evaluate_inner(expression, env))
+    }
+
+    fn evaluate_inner(&mut self, expression: &str, env: &Env) -> Result<EvalValue> {
         let expression = full_formula(expression).unwrap_or(expression);
         let expression: Arc<str> = Arc::from(strip_formula_dollars(expression));
         let ast = if let Some(ast) = self.cache.get(&expression) {
@@ -2459,6 +2798,10 @@ impl FormulaEngine {
     ///
     /// Returns an error for malformed substitutions or formula evaluation failures.
     pub fn format(&mut self, text: Arc<str>, env: &Env) -> Result<Arc<str>> {
+        self.scoped(|engine| engine.format_inner(text, env))
+    }
+
+    fn format_inner(&mut self, text: Arc<str>, env: &Env) -> Result<Arc<str>> {
         let chars: Vec<char> = text.chars().collect();
         let mut output = String::new();
         let mut index = 0;
@@ -2487,7 +2830,12 @@ impl FormulaEngine {
                 };
                 let expression: String = chars[index + 2..end].iter().collect();
                 let value = self.evaluate(&expression, env)?;
-                output.push_str(&value.to_string());
+                self.charge_text(&value)?;
+                let text = value.to_string();
+                output.try_reserve(text.len()).map_err(|_| Error::AllocationFailed {
+                    requested: output.len().saturating_add(text.len()),
+                })?;
+                output.push_str(&text);
                 index = end + 1;
                 continue;
             }
@@ -2587,6 +2935,9 @@ impl FormulaEngine {
 
     /// Evaluates one parsed expression against the supplied environment.
     fn evaluate_ast(&mut self, expression: &Expr, env: &Env) -> Result<EvalValue> {
+        // Every node visited is one step. All formula code goes through here, so loops,
+        // comprehensions and recursion are all bounded by the step limit.
+        self.charge_steps(1)?;
         match expression {
             Expr::Literal(value) => Ok(value.clone()),
             Expr::Variable(jkr) if jkr.as_ref() == "_" => Err(Error::InvalidJoker),
@@ -2613,17 +2964,18 @@ impl FormulaEngine {
                 self.evaluate_ast(body, &local_env)
                     .context("Evaluating the let body")
             }
-            Expr::Array(values) => values
-                .iter()
-                .enumerate()
-                .map(|(index, value)| {
-                    self.evaluate_ast(value, env)
-                        .with_context(|| format!("Evaluating list element {index}"))
-                })
-                .collect::<Result<Vec<_>>>()
-                .map(|arr| EvalValue::Array(arr.into())),
+            Expr::Array(values) => {
+                let mut array = self.try_vec(values.len())?;
+                for (index, value) in values.iter().enumerate() {
+                    array.push(
+                        self.evaluate_ast(value, env)
+                            .with_context(|| format!("Evaluating list element {index}"))?,
+                    );
+                }
+                Ok(EvalValue::Array(array.into()))
+            }
             Expr::Object(entries) => {
-                let mut values = IndexMap::new();
+                let mut values = self.try_map(entries.len())?;
                 for (index, (key, value)) in entries.iter().enumerate() {
                     let key = self
                         .evaluate_ast(key, env)
@@ -2656,7 +3008,9 @@ impl FormulaEngine {
                             continue;
                         }
                     }
-                    values.push(self.evaluate_ast(value, &local_env)?);
+                    let value = self.evaluate_ast(value, &local_env)?;
+                    self.grow(&mut values)?;
+                    values.push(value);
                 }
                 Ok(EvalValue::Array(Arc::from(values)))
             }
@@ -2683,7 +3037,13 @@ impl FormulaEngine {
                     };
                     */
                     let resolved_key = EvalKey(self.evaluate_ast(key, &local_env)?);
-                    values.insert(resolved_key, self.evaluate_ast(value, &local_env)?);
+                    let resolved = self.evaluate_ast(value, &local_env)?;
+                    self.charge_items::<(EvalKey, EvalValue, u64)>(1)?;
+                    values.try_reserve(1).map_err(|_| Error::AllocationFailed {
+                        requested: values.len().saturating_add(1)
+                            .saturating_mul(size_of::<(EvalKey, EvalValue, u64)>()),
+                    })?;
+                    values.insert(resolved_key, resolved);
                 }
                 Ok(EvalValue::Object(Arc::from(values)))
             }
@@ -2743,6 +3103,7 @@ impl FormulaEngine {
             Expr::Binary(left, operator, right) => {
                 let left = self.evaluate_ast(left, env)?;
                 let right = self.evaluate_ast(right, env)?;
+                self.charge_binary(operator, &left, &right)?;
                 evaluate_binary(operator, left, right)
             }
             Expr::CompareChain(first, comparisons) => {
@@ -2895,7 +3256,7 @@ impl FormulaEngine {
     /// Evaluates an expression in the given environment, using the engine's globals as the parent environment.
     pub fn evalexpr(&mut self, expression: &Expr, env: &Env) -> Result<EvalValue> {
         let globals = self.globals.clone();
-        self.evaluate_ast(expression, &env.clone().with_parent(&globals))
+        self.scoped(|engine| engine.evaluate_ast(expression, &env.clone().with_parent(&globals)))
     }
 
     /// Calls a stored member or registered method with the correct receiver semantics.
@@ -2969,6 +3330,27 @@ impl FormulaEngine {
             })
     }
     
+    /// Charges the result of `+` and `*` on strings, lists and dictionaries before it is built.
+    fn charge_binary(&mut self, operator: &BinaryOperator, left: &EvalValue, right: &EvalValue) -> Result<()> {
+        match (operator, left, right) {
+            (BinaryOperator::Add, EvalValue::String(a), EvalValue::String(b)) => {
+                self.charge_alloc(a.len().saturating_add(b.len()))
+            }
+            (BinaryOperator::Add, EvalValue::Array(a), EvalValue::Array(b)) => {
+                self.charge_items::<EvalValue>(a.len().saturating_add(b.len()))
+            }
+            (BinaryOperator::Add, EvalValue::Object(a), EvalValue::Object(b)) => {
+                self.charge_items::<(EvalKey, EvalValue, u64)>(a.len().saturating_add(b.len()))
+            }
+            (BinaryOperator::Multiply, EvalValue::String(text), EvalValue::Int(count))
+            | (BinaryOperator::Multiply, EvalValue::Int(count), EvalValue::String(text)) if *count > 1 => {
+                let count = usize::try_from(*count).unwrap_or(usize::MAX);
+                self.charge_alloc(text.len().saturating_mul(count))
+            }
+            _ => Ok(()),
+        }
+    }
+
     /// Expands one comprehension source into local environments with bound loop variables.
     fn comprehension_bindings<'a>(
         &mut self,
@@ -2996,6 +3378,43 @@ impl FormulaEngine {
             })
             .collect()
     }
+}
+
+/// Estimates the length of `value`'s text form (`Display`, `repr` or `display`),
+/// returning `limit` as soon as the estimate reaches it.
+///
+/// Lists and dictionaries share their contents, so the text of a small value can be far
+/// larger than its memory. Walking with an explicit stack and an early exit keeps this
+/// check bounded by `limit` and safe for deeply nested values.
+fn text_size_bound(value: &EvalValue, limit: usize) -> usize {
+    // A stack of iterators keeps the walk's own memory proportional to nesting depth.
+    let mut total = 0_usize;
+    let mut stack: Vec<Box<dyn Iterator<Item = &EvalValue> + '_>> =
+        vec![Box::new(std::iter::once(value))];
+    while let Some(items) = stack.last_mut() {
+        let Some(value) = items.next() else {
+            stack.pop();
+            continue;
+        };
+        let own = match value {
+            EvalValue::String(text) => text.len().saturating_add(2),
+            EvalValue::Array(values) => {
+                stack.push(Box::new(values.iter()));
+                values.len().saturating_mul(2).saturating_add(2)
+            }
+            EvalValue::Object(entries) => {
+                stack.push(Box::new(entries.iter().flat_map(|(key, value)| [&key.0, value])));
+                entries.len().saturating_mul(4).saturating_add(2)
+            }
+            EvalValue::Func(_) | EvalValue::Type(_) => 64,
+            _ => 24,
+        };
+        total = total.saturating_add(own);
+        if total >= limit {
+            return limit;
+        }
+    }
+    total
 }
 
 /// Attempts to convert an i64 to f64, ensuring no precision loss.
@@ -3710,7 +4129,7 @@ fn evaluate_binary(
 fn add_values(left: EvalValue, right: EvalValue) -> Result<EvalValue> {
     left.try_add(&right)
 }
-fn range_values(args: &[&EvalValue]) -> Result<EvalValue> {
+fn range_values(args: &[&EvalValue], formula: &mut FormulaEngine) -> Result<EvalValue> {
     let (start, stop, step) = match args.len() {
         1 => (0_i64, args[0].to_i64()?, 1_i64),
         2 => (args[0].to_i64()?, args[1].to_i64()?, 1_i64),
@@ -3722,7 +4141,16 @@ fn range_values(args: &[&EvalValue]) -> Result<EvalValue> {
     if step == 0 {
         bail!(InvalidArgument, "range cannot have a zero step")
     }
-    let mut values = Vec::new();
+    // Size the whole list up front, so an oversized range fails before allocating.
+    let (start_wide, stop_wide, step_wide) = (start as i128, stop as i128, step as i128);
+    let count = if step > 0 && start < stop {
+        (stop_wide - start_wide + step_wide - 1) / step_wide
+    } else if step < 0 && start > stop {
+        (start_wide - stop_wide - step_wide - 1) / -step_wide
+    } else {
+        0
+    };
+    let mut values = formula.try_vec(usize::try_from(count).unwrap_or(usize::MAX))?;
     let mut current = start;
     if step > 0 {
         while current < stop {
@@ -6284,6 +6712,13 @@ use rand::{Rng, RngExt};
         if number < 0 || sides <= 0 {
             bail!(InvalidArgument, "dice requires a nonnegative dice count and a positive number of sides")
         }
+        if number > DICE_EXACT_LIMIT {
+            // Constant time, so a single step whatever the number of dice.
+            formula.charge_steps(1)?;
+            return Ok(EvalValue::Int(approximate_dice_sum(number, sides, formula)?));
+        }
+        // One step per die actually rolled.
+        formula.charge_steps(number as u64)?;
         let mut total = 0_i64;
         for _ in 0..number {
             total = total
@@ -6291,6 +6726,33 @@ use rand::{Rng, RngExt};
                 .ok_or_else(|| error!(Overflow, "Numeric overflow while rolling dice"))?;
         }
         Ok(EvalValue::Int(total))
+    }
+
+    /// Above this many dice, [`dice`] samples the sum from a normal approximation
+    /// instead of rolling every die.
+    pub const DICE_EXACT_LIMIT: i64 = 100;
+
+    /// Samples the sum of `number` dice with `sides` sides in constant time.
+    ///
+    /// By the central limit theorem the sum of many independent dice is close to a normal
+    /// distribution with mean `n(s+1)/2` and variance `n(s²-1)/12`. A standard normal value
+    /// drawn with the Box-Muller transform is scaled to that curve, rounded to the nearest
+    /// integer and clamped to the possible range `[n, n*s]`. Beyond about 30 dice the
+    /// difference from the exact distribution is negligible for game use.
+    fn approximate_dice_sum(number: i64, sides: i64, formula: &mut FormulaEngine) -> Result<i64> {
+        let (n, s) = (number as f64, sides as f64);
+        let mean = n * (s + 1.0) / 2.0;
+        let deviation = (n * (s * s - 1.0) / 12.0).sqrt();
+        // Box-Muller: u1 is in (0, 1] so that ln(u1) is finite.
+        let u1 = 1.0 - formula.rng.random::<f64>();
+        let u2 = formula.rng.random::<f64>();
+        let normal = (-2.0 * u1.ln()).sqrt() * (std::f64::consts::TAU * u2).cos();
+        let total = (mean + deviation * normal).round().clamp(n, n * s);
+        // i64::MAX as f64 rounds up to 2^63, which no i64 can hold.
+        if !(total < i64::MAX as f64) {
+            bail!(Overflow, "Numeric overflow while rolling dice");
+        }
+        Ok(total as i64)
     }
     pub fn min(
         arguments: &[EvalValue],
@@ -6428,7 +6890,7 @@ use rand::{Rng, RngExt};
         formula: &mut FormulaEngine,
         env: &Env,
     ) -> Result<EvalValue> {
-        range_values(&arguments.iter().collect::<Vec<_>>())
+        range_values(&arguments.iter().collect::<Vec<_>>(), formula)
     }
     pub fn eval(
         arguments: &[EvalValue],
@@ -6471,6 +6933,7 @@ use rand::{Rng, RngExt};
         env: &Env,
     ) -> Result<EvalValue> {
         if let Some(msg) = arguments.get(0) {
+            formula.charge_text(msg)?;
             bail!(User, "{}", msg.repr());
         } else {
             bail!(User, "Error!")
@@ -6624,10 +7087,10 @@ use rand::{Rng, RngExt};
         if n < 0 {
             return Err(Error::InvalidArgument("genlist requires a non-negative integer as its first argument".into()));
         }
-        let n = n as usize;
+        let n = usize::try_from(n).unwrap_or(usize::MAX);
         let f = &arguments[1];
 
-        let mut list = Vec::with_capacity(n);
+        let mut list = formula.try_vec(n)?;
         for i in 0..n {
             list.push(f.clone().call(&[EvalValue::Int(i as i64)], formula, env)?);
         }
@@ -7215,7 +7678,11 @@ use rand::{Rng, RngExt};
         expect_arity("flatten", &arguments, 1)?;
         match &arguments[0] {
             EvalValue::Array(values) => {
-                let mut flattened = Vec::new();
+                let size = values.iter().fold(0_usize, |size, value| match value {
+                    EvalValue::Array(inner) => size.saturating_add(inner.len()),
+                    _ => size.saturating_add(1),
+                });
+                let mut flattened = formula.try_vec(size)?;
                 for value in values.iter() {
                     match value {
                         EvalValue::Array(inner) => {
@@ -7232,7 +7699,7 @@ use rand::{Rng, RngExt};
     /// Flattens all nested lists in source order without recursive Rust calls.
     pub fn array_flat(
         arguments: &[EvalValue],
-        _formula: &mut FormulaEngine,
+        formula: &mut FormulaEngine,
         _env: &Env,
     ) -> Result<EvalValue> {
         expect_arity("flat", arguments, 1)?;
@@ -7241,10 +7708,18 @@ use rand::{Rng, RngExt};
         };
         let mut flattened = Vec::new();
         let mut stack = vec![values.iter()];
+        // Shared sublists can make the flat result far larger than the input: charge
+        // every visited element, so the walk stops once the budget runs out.
         while let Some(items) = stack.last_mut() {
             match items.next() {
-                Some(EvalValue::Array(inner)) => stack.push(inner.iter()),
-                Some(value) => flattened.push(value.clone()),
+                Some(EvalValue::Array(inner)) => {
+                    formula.charge_items::<EvalValue>(1)?;
+                    stack.push(inner.iter());
+                }
+                Some(value) => {
+                    formula.grow(&mut flattened)?;
+                    flattened.push(value.clone());
+                }
                 None => {
                     stack.pop();
                 }
@@ -7571,9 +8046,13 @@ use rand::{Rng, RngExt};
         if size <= 0 {
             bail!(InvalidArgument, "windows requires a positive integer as its second argument")
         }
+        let size = usize::try_from(size).unwrap_or(usize::MAX);
+        // Every window copies `size` values: the result grows with len × size.
+        let count = (values.len() + 1).saturating_sub(size);
+        formula.charge_items::<EvalValue>(count.saturating_mul(size.saturating_add(1)))?;
         Ok(EvalValue::Array(
             values
-                .windows(size as usize)
+                .windows(size)
                 .map(|window| EvalValue::Array(Arc::from(window.to_vec())))
                 .collect(),
         ))
@@ -7638,11 +8117,20 @@ use rand::{Rng, RngExt};
             EvalValue::String(s) => s,
             _ => bail!(Type, "join requires a string as its second argument"),
         };
-        let to_joined: Vec<String> = values
-            .iter()
-            .map(|value| String::from(value.repr().as_ref()))
-            .collect::<Vec<_>>();
-        Ok(EvalValue::String(to_joined.join(separator).into()))
+        let mut size = separator.len().saturating_mul(values.len().saturating_sub(1));
+        for value in values.iter() {
+            size = size.saturating_add(formula.charge_text(value)?);
+        }
+        formula.charge_alloc(separator.len().saturating_mul(values.len().saturating_sub(1)))?;
+        let mut joined = String::new();
+        joined.try_reserve(size).map_err(|_| Error::AllocationFailed { requested: size })?;
+        for (index, value) in values.iter().enumerate() {
+            if index > 0 {
+                joined.push_str(separator);
+            }
+            joined.push_str(&value.repr());
+        }
+        Ok(EvalValue::String(joined.into()))
     }
     pub fn array_choice(
         arguments: &[EvalValue],
@@ -7969,11 +8457,18 @@ use rand::{Rng, RngExt};
         let EvalValue::Array(values) = &arguments[0] else {
             bail!(Type, "fmt requires a list as its first argument")
         };
-        let mut formatted = Vec::with_capacity(values.len());
+        let mut formatted = formula.try_vec(values.len())?;
         for value in values.iter() {
             let formatted_value = match value {
-                EvalValue::Func(_) => value.clone().call(&[], formula, env)?.display(),
-                _ => value.display(),
+                EvalValue::Func(_) => {
+                    let value = value.clone().call(&[], formula, env)?;
+                    formula.charge_text(&value)?;
+                    value.display()
+                }
+                _ => {
+                    formula.charge_text(value)?;
+                    value.display()
+                }
             };
             formatted.push(formatted_value);
         }
@@ -8318,7 +8813,7 @@ use rand::{Rng, RngExt};
 
     pub fn string_replace(
         arguments: &[EvalValue],
-        _formula: &mut FormulaEngine,
+        formula: &mut FormulaEngine,
         _env: &Env,
     ) -> Result<EvalValue> {
         expect_arity("replace", arguments, 3)?;
@@ -8327,6 +8822,17 @@ use rand::{Rng, RngExt};
         else {
             bail!(Type, "replace requires two string arguments")
         };
+        if to.len() > from.len() {
+            // An empty pattern matches between every character, and once more at the end.
+            let matches = if from.is_empty() {
+                value.chars().count() + 1
+            } else {
+                value.matches(from.as_ref()).count()
+            };
+            formula.charge_alloc(
+                value.len().saturating_add(matches.saturating_mul(to.len() - from.len())),
+            )?;
+        }
         Ok(EvalValue::String(
             value.replace(from.as_ref(), to.as_ref()).into(),
         ))
@@ -8432,7 +8938,7 @@ use rand::{Rng, RngExt};
 
     pub fn string_zfill(
         arguments: &[EvalValue],
-        _formula: &mut FormulaEngine,
+        formula: &mut FormulaEngine,
         _env: &Env,
     ) -> Result<EvalValue> {
         expect_arity_between("zfill", arguments.len(), 2, 3)?;
@@ -8448,10 +8954,14 @@ use rand::{Rng, RngExt};
             Some(_) => bail!(InvalidArgument, "zfill requires a single-character fill string"),
             None => '0',
         };
-        let mut result = value.to_string();
-        while result.chars().count() < width as usize {
-            result.insert(0, fill);
-        }
+        // Build the padding once: inserting at the front one character at a time
+        // was quadratic in the width.
+        let width = usize::try_from(width).unwrap_or(usize::MAX);
+        let missing = width.saturating_sub(value.chars().count());
+        let mut result =
+            formula.try_string(value.len().saturating_add(missing.saturating_mul(fill.len_utf8())))?;
+        result.extend(std::iter::repeat_n(fill, missing));
+        result.push_str(value);
         Ok(EvalValue::String(result.into()))
     }
 
