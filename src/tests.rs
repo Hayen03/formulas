@@ -1875,6 +1875,7 @@ fn oversized_values_fail_with_an_allocation_error() {
         "range(1000000000000)",
         "range(1000000000000, 0, -1)",
         "genlist(1000000000000, fn i -> i)",
+        "list.gen(1000000000000, fn i -> i)",
         "'ab' * 1000000000000",
         "1000000000000 * 'ab'",
         "range(10000).windows(5000)",

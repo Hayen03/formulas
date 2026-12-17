@@ -9565,13 +9565,10 @@ use rand::{Rng, RngExt};
         let EvalValue::Func(func) = &arguments[2] else {
             return Err(Error::InvalidArgument("gen expects a function as its third argument".into()));
         };
-        let mut result = Vec::with_capacity(n as usize);
-        for i in 0..n {
-            let arg = EvalValue::Int(i);
-            let val = EvalValue::Func(func.clone()).call(&[arg], engine, env)?;
-            result.push(val);
-        }
-        Ok(EvalValue::Array(result.into()))
+        // Same body as the global `genlist`, which reserves the list through the engine so
+        // a huge `n` fails with `AllocationLimit` / `AllocationFailed` instead of aborting
+        // the process (`Vec::with_capacity` aborts when the allocation is refused).
+        genlist(&arguments[1..], engine, env)
     }
 
     pub static ALL_BUILTINS: Lazy<IndexMap<Arc<str>, EvalValue>> = Lazy::new(|| {
