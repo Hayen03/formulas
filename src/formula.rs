@@ -4990,10 +4990,37 @@ pub enum Expr {
 
 /// Serde-friendly representation of member access keys, used in [`ExprSerializer::Get`].
 /// Can be either an integer index or a string member name.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 pub enum AccessSerializer {
     Index(i64),
     Member(String),
+}
+
+/// Also accepts the format saved before `AccessSerializer` existed, where the member was
+/// a plain string. The parser only produces numeric members for `value.0`, so a string of
+/// digits there always meant an index.
+impl<'de> Deserialize<'de> for AccessSerializer {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        enum Tagged {
+            Index(i64),
+            Member(String),
+        }
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Stored {
+            Legacy(String),
+            Tagged(Tagged),
+        }
+        Ok(match Stored::deserialize(deserializer)? {
+            Stored::Legacy(name) => match name.parse::<i64>() {
+                Ok(index) if name.bytes().all(|b| b.is_ascii_digit()) => Self::Index(index),
+                _ => Self::Member(name),
+            },
+            Stored::Tagged(Tagged::Index(index)) => Self::Index(index),
+            Stored::Tagged(Tagged::Member(name)) => Self::Member(name),
+        })
+    }
 }
 
 /// Serde-friendly mirror of [`Expr`], used to save parsed formulas (for example closures
