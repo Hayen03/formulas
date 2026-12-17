@@ -459,7 +459,7 @@ The following functions are available as standard global bindings. Their names c
   [`round(value[, digits])`], [Round with halfway ties to even; digits default to zero. Negative digits round to tens, hundreds, etc. Return an integer when digits are zero or negative, otherwise a float. Nonfinite values and unsupported digit ranges are errors.],
   [`min(value, ...)`, `max(value, ...)`], [Select among one or more arguments. A single list argument is returned as a list, not reduced. Keep the first candidate on ties or incomparable comparisons.],
   [`nan()`, `inf()`], [Return NaN or positive infinity as a float.],
-  [`dice(count, sides)`], [Sum count random integers from 1 through sides, inclusive. Count must be nonnegative and sides positive; arguments use integer conversion. Zero dice return zero.],
+  [`dice(count, sides)`], [Sum count random integers from 1 through sides, inclusive. Count must be nonnegative and sides positive; arguments use integer conversion. Zero dice return zero. Above 100 dice, the sum is drawn from the normal approximation of the exact distribution (rounded and clamped to the possible range), so any count takes constant time.],
   [`random()`], [Random float in the inclusive interval from 0 to 1.],
   [`ln(x)`], [Natural logarithm of a float.],
   [`log(x, base)`], [Logarithm of a float with the given base.],

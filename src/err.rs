@@ -315,6 +315,17 @@ pub enum Error {
         limit: usize,
         call_chain: String,
     },
+    /// One evaluation tried to allocate more than the engine's allocation budget
+    /// (see [`crate::FormulaEngine::with_max_alloc`]). Sizes are in bytes.
+    AllocationLimit {
+        requested: usize,
+        used: usize,
+        limit: usize,
+    },
+    /// The system allocator refused an allocation that was within the budget.
+    AllocationFailed {
+        requested: usize,
+    },
     InvalidBuiltin {
         name: String,
         reason: String,
@@ -429,6 +440,16 @@ impl Error {
                 // data.insert("call_chain".into(), EvalValue::Array(call_chain.iter().map(|s| EvalValue::String(s.clone().into())).collect()));
                 "RecursionLimit"
             },
+            Error::AllocationLimit { requested, used, limit } => {
+                data.insert(EvalKey("requested".into()), EvalValue::Int(*requested as i64));
+                data.insert(EvalKey("used".into()), EvalValue::Int(*used as i64));
+                data.insert(EvalKey("limit".into()), EvalValue::Int(*limit as i64));
+                "AllocationLimit"
+            },
+            Error::AllocationFailed { requested } => {
+                data.insert(EvalKey("requested".into()), EvalValue::Int(*requested as i64));
+                "AllocationFailed"
+            },
             Error::InvalidBuiltin { name, reason: _ } => {
                 data.insert(EvalKey("name".into()), EvalValue::String(name.clone().into()));
                 // data.insert("reason".into(), EvalValue::String(reason.clone().into()));
@@ -497,6 +518,14 @@ impl fmt::Display for Error {
             Self::RecursionLimit { limit, call_chain } => write!(
                 f,
                 "Maximum function call depth ({limit}) exceeded: {call_chain}"
+            )?,
+            Self::AllocationLimit { requested, used, limit } => write!(
+                f,
+                "Memory limit exceeded: this formula needs {requested} more byte(s) but has already used {used} of its {limit}-byte budget"
+            )?,
+            Self::AllocationFailed { requested } => write!(
+                f,
+                "Out of memory: the system refused to allocate {requested} byte(s)"
             )?,
             Self::InvalidBuiltin { name, reason } => {
                 write!(f, "Invalid builtin `{name}`: {reason}")?

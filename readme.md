@@ -63,3 +63,15 @@ Finally, pass the new global env to the engine. You can set the default global e
 ```rust
 let formula = FormulaEngine::new(None).with_globals(env.with_parent(&GLOBAL_ENV))
 ```
+
+## Resource limits
+
+Formulas can describe far more data than they spell out: `range(10**12)` or `'x' * 10**12` are a few characters long. So that a formula fails with an error instead of exhausting the host's memory, each top-level evaluation has an allocation budget, 128 MiB by default (`DEFAULT_MAX_ALLOC`). Every operation that can build a value larger than its inputs charges what it is about to build before allocating it, and fails with `Error::AllocationLimit` past the budget. The budget is cumulative for one evaluation and resets at the next `evaluate`, `evalexpr`, `format` or function call made from outside an evaluation.
+
+```rust
+let engine = FormulaEngine::new(None)
+    .with_max_rec(32)                  // nested function calls
+    .with_max_alloc(16 * 1024 * 1024); // bytes per evaluation
+```
+
+A custom builtin that builds large values should do the same: call `engine.charge_alloc(bytes)?` before allocating, or get its vector from `engine.try_vec(capacity)?`, which also reports a refused allocation as `Error::AllocationFailed` instead of aborting.
