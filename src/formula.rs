@@ -2687,14 +2687,13 @@ pub struct FormulaEngine {
     scope_depth: usize,
 }
 
-/// Default memory limit of one top-level evaluation: 128 MiB.
-pub const DEFAULT_MAX_ALLOC: usize = 128 * 1024 * 1024;
-
-/// Default step limit of one top-level evaluation: ten million steps, well under a
-/// second of work on a desktop machine.
-pub const DEFAULT_MAX_STEPS: u64 = 10_000_000;
-
 impl FormulaEngine {
+    /// Default memory limit of one top-level evaluation: 128 MiB.
+    pub const DEFAULT_MAX_ALLOC: usize = 128 * 1024 * 1024;
+
+    /// Default step limit of one top-level evaluation: ten million steps, well under a
+    /// second of work on a desktop machine.
+    pub const DEFAULT_MAX_STEPS: u64 = 10_000_000;
     /// Creates a formula engine with deterministic randomness when `seed` is supplied.
     ///
     /// Parsed expressions are cached by normalized source text for reuse.
@@ -2710,10 +2709,10 @@ impl FormulaEngine {
             call_stack: Vec::new(),
             max_rec: 32,
             capture_ignore: Arc::new([]),
-            max_alloc: Some(DEFAULT_MAX_ALLOC),
+            max_alloc: None,
             alloc_used: 0,
             alloc_base: None,
-            max_steps: Some(DEFAULT_MAX_STEPS),
+            max_steps: None,
             steps: 0,
             scope_depth: 0,
         }
