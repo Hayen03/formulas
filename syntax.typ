@@ -56,7 +56,7 @@ A complete formula may be written as `${expression}` for explicit evaluation wit
   [`float`], [64-bit floating-point numbers, such as `3.14` and `-0.5`.],
   [`str`], [Unicode strings in single or double quotes.],
   [`list`], [Ordered values: `[1, 'two', null]`; empty list: `[]`.],
-  [`dict`], [String-keyed entries: `{'name': 'Ada', 'level': 3}`; empty dictionary: `{}`.],
+  [`dict`], [Key/value entries: `{'name': 'Ada', 'level': 3}`; empty dictionary: `{}`. Keys may be any value.],
   [`func`], [Builtin functions and `fn x -> x + 1`.],
   [`type`], [First-class type values, such as `int`, `list`, and `type` itself.],
 )
@@ -77,7 +77,7 @@ Integer-to-float conversion can lose precision for large integers. Floating-poin
 
 === Strings
 
-Both quote styles produce the same type. Ordinary strings recognize `\n`, `\r`, `\t`, `\\`, `\'`, and `\"`. Unicode codepoint escape are also supported with `\uXXXX` syntax. For other escapes, the backslash is discarded: `'\q'` contains `q`. A string may contain a literal newline.
+Both quote styles produce the same type. Ordinary strings recognize `\n`, `\r`, `\t`, `\\`, `\'`, and `\"`. `\uXXXX` inserts a Unicode code point. For other escapes, the backslash is discarded: `'\q'` contains `q`. A string may contain a literal newline.
 
 ```text
 'hello'
@@ -103,7 +103,7 @@ Lists compare element by element for equality. Dictionaries compare their keys a
 
 === Functions
 
-Functions are first class values. Sadly, they lose their identity when serialized and deserialized, meaning closures cannot be reliably persisted across sessions.
+Functions are first-class values. A serialized function loses its identity, so closures cannot be reliably persisted across sessions.
 
 === Truthiness and conversion
 
@@ -113,15 +113,15 @@ The false values are `null`, `false`, numeric zero (including `-0.0`), `''`, `[]
 
 `float(value)` accepts integers, floats, booleans, and floating-point strings, including exponent notation. Numeric string conversions do not strip surrounding whitespace. `null`, lists, dictionaries, functions, and types cannot be converted to numbers.
 
-`str(value)` returns a display representation. Strings include surrounding double quotes, booleans use lowercase names, builtin functions appear as `<builtin name>`, and user-defined functions display as the closure definition. This representation is for display, not a guaranteed round-trip serialization. Text formatting inserts string contents without adding those quotes.
+`str(value)` returns the value as written in a formula: strings keep their quotes, booleans use lowercase names, builtin functions appear as `<builtin name>`, and user-defined functions as their definition. It is not a guaranteed round-trip serialization. Text formatting (see the last section) inserts strings without quotes.
 
-`list(value)` accepts a list unchanged, splits a string into Unicode characters, or returns a dictionary's keys in insertion order. `dict(value)` accepts a dictionary unchanged or a list of `[key, value]` pairs with string keys. Duplicate keys keep their original position and use the last value. Other inputs raise a type error.
+`list(value)` accepts a list unchanged, splits a string into Unicode characters, or returns a dictionary's keys in insertion order. `dict(value)` accepts a dictionary unchanged or a list of `[key, value]` pairs. Duplicate keys keep their original position and use the last value. Other inputs raise a type error.
 
 `func(value)` accepts an existing function unchanged; a callable type is not a function. `type(null)(value)` accepts only `null`. For example, `let convert = int for convert('42')` returns `42`, and `str(int)` returns `'int'`. Types require exactly one argument even as callbacks; callbacks that receive extra arguments need a wrapper such as `values.map(fn value -> int(value))`.
 
 ```text
 str(fn x -> x * 2)
-"<fn x -> ((x) * (2))>"
+"<fn x -> (x) * (2)>"
 ```
 
 == Operators
@@ -140,9 +140,9 @@ str(fn x -> x * 2)
   [`a ** b`], [Exponentiation.],
 )
 
-For `+` and `*`, mixing an integer with a float produces a float. Two booleans, or a boolean paired with an integer, instead produce a boolean: `+` performs truthy OR and `*` performs truthy AND. A boolean paired with a float is unsupported by these two operators. Strings are not implicitly converted for addition or multiplication.
+For `+` and `*`, mixing an integer with a float produces a float. A boolean paired with an integer counts as `0` or `1`, so `true + 1` is `2`; a boolean paired with a float is an error. Strings are not implicitly converted.
 
-`//` and `%` accept integer/float operands, not booleans or numeric strings. Integer `//` computes an exact integer quotient rounded down, including for negative divisors, and rejects a result outside the signed 64-bit range. `%` computes the remainder of the division, with the sign depending on the type and operands. Both reject a zero divisor.
+`//` and `%` accept integers and floats. `//` rounds the quotient down, and a nonzero `%` result has the sign of the divisor, for integers and floats alike, so `a == (a // b) * b + a % b`. Both reject a zero divisor and an integer result outside the 64-bit range.
 
 ```text
 -7 // 3
@@ -170,7 +170,7 @@ Comparisons chain. `a < b <= c` checks each adjacent pair, evaluates the middle 
 
 - A list: equality with an element.
 - A string: substring presence; the item must be a string.
-- A dictionary: key presence; the item must be a string.
+- A dictionary: key presence.
 
 ```text
 1 == true
@@ -411,11 +411,11 @@ Functions capture referenced local values when they are created. These captures 
 
 Arguments are evaluated eagerly, left to right, before resolving and calling the callee or method receiver. Merely creating an `fn` value does not evaluate its body. Evaluation errors propagate to the caller.
 
-Builtins and user-defined functions share a maximum active call depth, which defaults to 32 but can be configured. This includes nested calls through `eval`, `apply`, and callbacks. Exceeding this limit produces a `RecursionLimit` error that `try` can handle. Each returning call releases its depth slot, including on error; sequential callbacks do not accumulate depth.
+Builtins and user-defined functions share a maximum active call depth, which defaults to 32 but can be configured. This includes nested calls through `eval`, `apply`, and callbacks. Exceeding this limit produces a `RecursionLimit` error that `try` can handle. The host can also limit the memory and the number of evaluation steps one evaluation may use; exceeding them produces `AllocationLimit` or `StepLimit`. Each returning call releases its depth slot, including on error; sequential callbacks do not accumulate depth.
 
 === Comprehensions
 
-A list comprehension is `[expression for target in source if condition]`. A dictionary comprehension is `{key: value for target in source if condition}`. The filter is optional and tested before producing an output item. Source values are evaluated once; loop names are local to each iteration. Dictionary output keys must be strings; later duplicate keys replace earlier values.
+A list comprehension is `[expression for target in source if condition]`. A dictionary comprehension is `{key: value for target in source if condition}`. The filter is optional and tested before producing an output item. Source values are evaluated once; loop names are local to each iteration. Later duplicate keys replace earlier values.
 
 ```text
 [x * x for x in range(5) if x % 2 == 0]
@@ -455,12 +455,12 @@ The following functions are available as standard global bindings. Their names c
   [`type(value)`], [Return the first-class type listed under datatypes, rather than a string.],
   [`exists(name)`], [Return whether a variable with the given string name exists in the current environment.],
   [`abs(number)`], [Absolute value of an integer or float, preserving its type.],
-  [`pow(base, exponent[, modulo])`], [Exponentiation; see arithmetic. If modulo is provided, the exponent and base must be nonnegative integers.],
-  [`round(value[, digits])`], [Round with halfway ties to even; digits default to zero. Negative digits round to tens, hundreds, etc. Return an integer when digits are zero or negative, otherwise a float. Nonfinite values and unsupported digit ranges are errors.],
+  [`pow(base, exponent[, modulo])`], [Exponentiation; see arithmetic. With a modulo, all three must be integers, the exponent nonnegative and the modulo positive; the result is between 0 and modulo - 1.],
+  [`round(value[, digits])`], [Round a float with halfway ties to even; digits default to zero, and negative digits round to tens, hundreds, etc. Return an integer when digits are zero or negative, otherwise a float. An integer is returned unchanged. Nonfinite values and unsupported digit ranges are errors.],
   [`min(value, ...)`, `max(value, ...)`], [Select among one or more arguments. A single list argument is returned as a list, not reduced. Keep the first candidate on ties or incomparable comparisons.],
   [`nan()`, `inf()`], [Return NaN or positive infinity as a float.],
   [`dice(count, sides)`], [Sum count random integers from 1 through sides, inclusive. Count must be nonnegative and sides positive; arguments use integer conversion. Zero dice return zero. Above 100 dice, the sum is drawn from the normal approximation of the exact distribution (rounded and clamped to the possible range), so any count takes constant time.],
-  [`random()`], [Random float in the inclusive interval from 0 to 1.],
+  [`random()`], [Random float from 0 (inclusive) to 1 (exclusive).],
   [`ln(x)`], [Natural logarithm of a float.],
   [`log(x, base)`], [Logarithm of a float with the given base.],
   [`log2(x)`], [Base-2 logarithm of a float.],
@@ -505,7 +505,7 @@ Random operations share one stream of draws. Reproducing results requires the sa
   [`range(stop)`], [List of integers from zero up to, excluding, stop.],
   [`range(start, stop[, step])`], [Integer sequence with exclusive stop. Step defaults to 1, may be negative, and cannot be zero. Arguments use integer conversion.],
   [`zip(list, ...)`], [Rows of corresponding elements, stopping at the shortest list. Supply at least one list.],
-  [`fromentries(pairs)`], [Build a dictionary from two-element lists `[string_key, value]`; later duplicates win.],
+  [`fromentries(pairs)`], [Build a dictionary from two-element lists `[key, value]`; later duplicates win.],
   [`indexof(container, value)`], [First matching list index, string substring index in Unicode scalar values, or dictionary key whose value matches. Return `null` when absent.],
   [`sum(list)`, `mul(list)`], [Numeric sum or product. Booleans count as 0/1; a float makes the result floating-point. Empty sum is 0; empty product is 1.],
   [`enum(list)`, `flatten(list)`], [Equivalent to the corresponding list methods.],
@@ -534,9 +534,9 @@ Type values compare by the represented type in this order: `type(null)`, `bool`,
 
 An unwrapped expression may have surrounding whitespace. A `${...}` wrapper must occupy the entire string to preserve the result type; surrounding whitespace or text instead selects formatting and returns a string.
 
-`error(message)` stops evaluation with a user error containing the message's text representation. `error()` uses the default message `Error!`. Additional arguments are evaluated but ignored.
+`error(message)` stops evaluation with a user error whose text is the message as written in a formula (strings keep their quotes). `error()` uses the default message `Error!`. Additional arguments are evaluated but ignored.
 
-`try(f[, if_err])` attempts to call the function `f`. If it succeeds, its result is returned. If it fails, the optional `if_err` function is called with the error dictionary; if `if_err` is not provided, `null` is returned.
+`try(f[, if_err])` attempts to call the function `f`. If it succeeds, its result is returned. If it fails, the optional `if_err` function is called with an error dictionary; without `if_err`, `null` is returned. The dictionary has `kind` (the error type, such as `'DivisionByZero'` or `'IndexOutOfBounds'`), `msg` (the full message) and `data` (details depending on the kind, such as `index` and `length`).
 
 == Type methods
 
@@ -547,15 +547,15 @@ The signatures in this section omit the receiver. For example, `.len()` means `v
 #reference(
   [*Method*], [*Behavior*],
   [`.abs()`], [Absolute value and exponentiation, as with the globals. Available on integers and floats.],
-  [`.pow(exponent[, modulo])`], [Exponentiation; see arithmetic. If modulo is provided, the exponent and base must be nonnegative integers.],
+  [`.pow(exponent[, modulo])`], [Same as global `pow`.],
   [`.min(value, ...)`, `.max(value, ...)`], [Global min/max with the receiver as the first candidate. No additional argument is required.],
-  [`.clamp(low, high)`], [Limit the value to inclusive bounds. Integer receivers convert bounds to integers and require low not to exceed high. Float receivers convert bounds to floats, swap reversed bounds, and reject NaN bounds.],
+  [`.clamp(low, high)`], [Limit the value to the inclusive range between the bounds, which may be given in either order. A float bound makes the result a float. NaN is rejected.],
   [`.sign()`], [Integer result indicating sign. Integers return -1, 0, or 1. Floats return -1 or 1 according to the sign bit, including signed zero; NaN gives 0.],
   [`.lerp(start, end)`], [Use the receiver as the factor: `start + (end - start) * receiver`. Return a float. The factor is not clamped.],
   [Integer: `.divmod(divisor)`], [Return `[quotient, remainder]` with the quotient rounded down; a nonzero remainder has the divisor's sign. The divisor uses integer conversion. Reject zero divisors and quotient overflow.],
   [Integer: `.tdivmod(divisor)`], [Return `[quotient, remainder]` with the quotient rounded toward zero; a nonzero remainder has the dividend's sign. The divisor uses integer conversion. Reject zero divisors and quotient overflow.],
   [Integer: `.rotl(count)`, `.rotr(count)`], [Rotate the 64-bit representation left or right. Count must be a nonnegative integer; the effective count is modulo 64.],
-  [`.round([digits])`], [Same rounding and return types as global `round`. Has no effect on `int`.],
+  [`.round([digits])`], [Same as global `round`.],
   [`.ceil()`, `.floor()`], [Round upward or downward and convert to an integer. Has no effect on `int`.],
   [`.bits()`], [Return the raw floating-point bit pattern as a signed 64-bit integer. Has no effect on `int`.],
   [`.isnan()`, `.isinf()`], [Boolean tests for NaN or either infinity. `int`s return `false` for both.],
@@ -657,8 +657,8 @@ String `.slice` validates bounds rather than clamping them like bracket slicing.
   [`.tryget(index[, default])`], [Indexed value, or default when out of bounds. Negative indexes count from the end. Default is `null`.],
   [`.pop([index])`], [Return `[remaining_list, removed_value]`. Index defaults to the last element and supports negative indexing. Empty lists and invalid indexes fail.],
   [`.coalesce()`], [First non-null value, or `null`. Falsey non-null values are retained. All list elements have already been evaluated; this method does not short-circuit their evaluation like `??`.],
-  [`.join(separator)`], [Join display representations with a string separator.],
-  [`.fmt()`], [Concatenate display representations with no separator. Function elements are first called with no arguments.],
+  [`.join(separator)`], [Join the elements as text (see text formatting) with a string separator.],
+  [`.fmt()`], [Concatenate the elements as text, with no separator. Function elements are first called with no arguments.],
   [`.choice()`], [Uniformly select one element; the list must be nonempty.],
   [`.weighted()`], [Select from `[value, weight]` pairs. Use finite nonnegative weights with a positive finite total.],
   [`.shuffle()`], [Return a shuffled copy.],
@@ -681,7 +681,7 @@ List callbacks receive `(value, index)`, with zero-based indexes, unless otherwi
   [`.sortby(f)`], [Stable ascending sort by computed keys. Each key is evaluated once. Keys must support ordinary comparisons.],
   [`.minby(f)`, `.maxby(f)`], [Return an item with the smallest/largest computed key under total ordering. Keep the first tie; empty lists fail.],
   [`.extremeby(f)`], [Return `[minimum_item, maximum_item]` by computed key under total ordering. Keep the first tie for each extreme; empty lists fail.],
-  [`.groupby(f)`], [Dictionary of lists, grouped by string keys returned by f. Preserve first-seen group order and original item order.],
+  [`.groupby(f)`], [Dictionary of lists, grouped by the keys returned by f. Preserve first-seen group order and original item order.],
   [`.cumul(f[, initial])`], [Return successive accumulator values. Callback receives `(accumulator, value, index)`.],
   [`.reduce(f[, initial])`], [Return the final accumulator. Callback receives `(accumulator, value, index)`.],
   [`.apply(f)`], [Call f once, passing all list elements as positional arguments.],
@@ -714,8 +714,8 @@ The results are `[2, 5]`, `[1, 3, 6]`, `16`, and `6`. Defaults passed to `find` 
   [`.len()`], [Number of entries.],
   [`.keys()`, `.values()`, `.entries()`], [Lists in insertion order; entries are `[key, value]` pairs.],
   [`.indexof(value)`], [First key whose value compares equal, or `null`.],
-  [`.tryget(key[, default])`], [Stored value for a string key, or default (`null` when omitted). A stored null value is returned as null.],
-  [`.remove(key)`], [Copy without that string key. An absent key leaves contents unchanged.],
+  [`.tryget(key[, default])`], [Stored value for a key, or default (`null` when omitted). A stored null value is returned as null.],
+  [`.remove(key)`], [Copy without that key. An absent key leaves contents unchanged.],
   [`.haspath(path)`], [Whether the dotted path exists through nested dictionaries/lists.],
   [`.getpath(path[, default])`], [Value at the dotted path. Missing keys/indexes use the supplied default or raise an error. Invalid traversal types still fail.],
   [`.map(f)`], [Map values while preserving keys and order. Callback receives `(value, key)`.],
@@ -728,9 +728,11 @@ Paths are strings such as `'people.0.name'`. Segments that parse as nonnegative 
 
 Formatting scans a string for substitutions:
 
-- `$name` inserts the display representation of a visible variable. An unknown shorthand name remains unchanged in the text.
-- `${expression}` evaluates an expression and inserts its display representation. Nested dictionary braces and quoted strings are handled inside the delimiters. Evaluation errors propagate.
+- `$name` inserts a visible variable as text. An unknown shorthand name remains unchanged in the text.
+- `${expression}` evaluates an expression and inserts the result as text. Nested dictionary braces and quoted strings are handled inside the delimiters. Evaluation errors propagate.
 - `$$` inserts one literal dollar sign and prevents that sign from starting a substitution.
+
+As text, a string is inserted without quotes; other values appear as written in a formula, and strings inside lists and dictionaries keep their quotes: `${['a', 1]}` gives `["a", 1]`.
 
 Use a string's `.fmt()` method to format explicitly. Its optional dictionary adds or overrides bindings. Formatting always returns a string, even if the whole input is one substitution.
 
