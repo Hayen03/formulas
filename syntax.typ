@@ -142,7 +142,7 @@ str(fn x -> x * 2)
 
 For `+` and `*`, mixing an integer with a float produces a float. Two booleans, or a boolean paired with an integer, instead produce a boolean: `+` performs truthy OR and `*` performs truthy AND. A boolean paired with a float is unsupported by these two operators. Strings are not implicitly converted for addition or multiplication.
 
-`//` and `%` accept integer/float operands, not booleans or numeric strings. Integer `//` computes an exact integer quotient rounded down, including for negative divisors, and rejects a result outside the signed 64-bit range. Integer `%`, and `%` with exactly one float, use a remainder with the dividend's sign. With two floats, `%` computes `a - floor(a / b) * b`, giving the divisor's sign for ordinary finite inputs. Both reject a zero divisor.
+`//` and `%` accept integer/float operands, not booleans or numeric strings. Integer `//` computes an exact integer quotient rounded down, including for negative divisors, and rejects a result outside the signed 64-bit range. `%` computes the remainder of the division, with the sign depending on the type and operands. Both reject a zero divisor.
 
 ```text
 -7 // 3
@@ -152,7 +152,7 @@ For `+` and `*`, mixing an integer with a float produces a float. Two booleans, 
 {'a': 1} + {'a': 2, 'b': 3}
 ```
 
-The numeric results are `-3`, `-1`, and `2.0`. String repetition gives `'ababab'`; dictionary addition gives `{'a': 2, 'b': 3}`.
+The numeric results are `-3`, `2`, and `2.0`. String repetition gives `'ababab'`; dictionary addition gives `{'a': 2, 'b': 3}`.
 
 `**` returns an integer for an integer base and a nonnegative integer exponent, with checked overflow. Other supported inputs produce a float. Zero to a negative power or complex results are errors.
 
