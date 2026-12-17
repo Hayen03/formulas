@@ -315,16 +315,23 @@ pub enum Error {
         limit: usize,
         call_chain: String,
     },
-    /// One evaluation tried to allocate more than the engine's allocation budget
-    /// (see [`crate::FormulaEngine::with_max_alloc`]). Sizes are in bytes.
+    /// One evaluation tried to use more memory than the engine's memory limit
+    /// (see [`crate::FormulaEngine::with_max_alloc`]). Sizes are in bytes; `used` is live
+    /// memory when the [`crate::TrackingAllocator`] is installed, cumulative otherwise.
     AllocationLimit {
         requested: usize,
         used: usize,
         limit: usize,
     },
-    /// The system allocator refused an allocation that was within the budget.
+    /// The system allocator refused an allocation that was within the memory limit,
+    /// or any allocation when the limit is disabled.
     AllocationFailed {
         requested: usize,
+    },
+    /// One evaluation took more steps than the engine's step limit
+    /// (see [`crate::FormulaEngine::with_max_steps`]).
+    StepLimit {
+        limit: u64,
     },
     InvalidBuiltin {
         name: String,
@@ -450,6 +457,11 @@ impl Error {
                 data.insert(EvalKey("requested".into()), EvalValue::Int(*requested as i64));
                 "AllocationFailed"
             },
+            Error::StepLimit { limit } => {
+                // Saturate: a limit above i64::MAX is effectively unlimited anyway.
+                data.insert(EvalKey("limit".into()), EvalValue::Int(i64::try_from(*limit).unwrap_or(i64::MAX)));
+                "StepLimit"
+            },
             Error::InvalidBuiltin { name, reason: _ } => {
                 data.insert(EvalKey("name".into()), EvalValue::String(name.clone().into()));
                 // data.insert("reason".into(), EvalValue::String(reason.clone().into()));
@@ -526,6 +538,10 @@ impl fmt::Display for Error {
             Self::AllocationFailed { requested } => write!(
                 f,
                 "Out of memory: the system refused to allocate {requested} byte(s)"
+            )?,
+            Self::StepLimit { limit } => write!(
+                f,
+                "Step limit exceeded: this formula took more than {limit} evaluation steps"
             )?,
             Self::InvalidBuiltin { name, reason } => {
                 write!(f, "Invalid builtin `{name}`: {reason}")?

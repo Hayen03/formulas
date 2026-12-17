@@ -1903,7 +1903,7 @@ fn allocation_budget_is_per_evaluation() {
     let element = size_of::<EvalValue>();
     let mut engine = FormulaEngine::new(Some(1)).with_max_alloc(1500 * element);
     let env = Env::new();
-    assert_eq!(engine.get_max_alloc(), 1500 * element);
+    assert_eq!(engine.get_max_alloc(), Some(1500 * element));
     for _ in 0..3 {
         assert_eq!(engine.evaluate("len(range(1000))", &env).unwrap(), EvalValue::Int(1000));
     }
@@ -1928,7 +1928,7 @@ fn allocation_budget_is_per_evaluation() {
 
 fn engine_with_default_budget() -> FormulaEngine {
     let engine = FormulaEngine::new(Some(1));
-    assert_eq!(engine.get_max_alloc(), DEFAULT_MAX_ALLOC);
+    assert_eq!(engine.get_max_alloc(), Some(DEFAULT_MAX_ALLOC));
     engine
 }
 /// Error messages show a short preview of a huge value without rendering all of it.
@@ -1946,4 +1946,55 @@ fn diagnostics_of_huge_values_are_bounded() {
     assert!(message.len() < 2000, "{} bytes", message.len());
     // Small values keep their complete representation.
     assert_eq!(EvalValue::Array(vec![EvalValue::from("a"), EvalValue::Int(1)].into()).diagnostic(), "['a', 1] (type list)");
+}
+
+/// The step limit stops formulas that run for a long time in little memory.
+#[test]
+fn step_limit_stops_long_running_formulas() {
+    let env = Env::new();
+    let mut engine = FormulaEngine::new(Some(1)).with_max_steps(10_000);
+    assert_eq!(engine.get_max_steps(), Some(10_000));
+    // A fold over 100 000 elements keeps almost nothing alive but does a lot of work.
+    let error = engine
+        .evaluate("reduce(range(100000), fn acc, x -> acc + x, 0)", &env)
+        .unwrap_err();
+    assert!(matches!(error.without_context(), Error::StepLimit { limit: 10_000 }), "{error:#}");
+    // The count resets with each top-level evaluation.
+    assert_eq!(engine.evaluate("1 + 2", &env).unwrap(), EvalValue::Int(3));
+    assert!(engine.steps() > 0 && engine.steps() < 10);
+    // Dice rolled one by one cost one step each...
+    let mut engine = FormulaEngine::new(Some(1)).with_max_steps(50);
+    assert!(matches!(
+        engine.evaluate("dice(100, 6)", &env).unwrap_err().without_context(),
+        Error::StepLimit { .. }
+    ));
+    // ...while the approximation above DICE_EXACT_LIMIT is a single step.
+    assert!(engine.evaluate("dice(1000000, 6)", &env).is_ok());
+}
+
+/// Both limits can be turned off; the step count is still reported.
+#[test]
+fn limits_can_be_disabled() {
+    let env = Env::new();
+    let mut engine = FormulaEngine::new(Some(1)).with_max_steps(None).with_max_alloc(None);
+    assert_eq!((engine.get_max_steps(), engine.get_max_alloc()), (None, None));
+    assert_eq!(
+        engine.evaluate("reduce(range(100000), fn acc, x -> acc + x, 0)", &env).unwrap(),
+        EvalValue::Int(4_999_950_000)
+    );
+    assert!(engine.steps() > 100_000);
+    // Without a memory limit a cumulative budget no longer applies...
+    assert_eq!(engine.evaluate("len(range(10000)) + len(range(10000))", &env).unwrap(), EvalValue::Int(20000));
+    // ...but an allocation the system cannot satisfy is still an error, not a crash.
+    let error = engine.evaluate("range(1000000000000000000)", &env).unwrap_err();
+    assert!(matches!(error.without_context(), Error::AllocationFailed { .. }), "{error:#}");
+}
+
+/// The lib tests run without the tracking allocator, so the memory limit is cumulative.
+#[test]
+fn without_the_tracker_memory_is_cumulative() {
+    assert!(!crate::tracking::is_active());
+    let mut engine = FormulaEngine::new(Some(1));
+    engine.evaluate("len(range(1000))", &Env::new()).unwrap();
+    assert!(engine.allocated() >= 1000 * size_of::<EvalValue>());
 }

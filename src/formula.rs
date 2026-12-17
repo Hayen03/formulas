@@ -2363,16 +2363,31 @@ pub struct FormulaEngine {
     call_stack: Vec<Arc<str>>,
     max_rec: usize,
     capture_ignore: Arc<[Arc<str>]>,
-    /// Byte budget for one top-level evaluation. See [`FormulaEngine::with_max_alloc`].
-    max_alloc: usize,
-    /// Bytes charged against `max_alloc` since the outermost evaluation started.
+    /// Memory limit of one top-level evaluation, in bytes; `None` disables it.
+    /// See [`FormulaEngine::with_max_alloc`].
+    max_alloc: Option<usize>,
+    /// Cumulative accounting only: bytes charged since the outermost evaluation started.
+    /// Unused while a [`TrackingAllocator`](crate::TrackingAllocator) measures live memory.
     alloc_used: usize,
-    /// Nesting of evaluations and calls; the budget resets when it rises from zero.
+    /// Live accounting only: the thread's live-byte count when the outermost evaluation
+    /// started. `None` when the tracking allocator is not installed.
+    alloc_base: Option<isize>,
+    /// Step limit of one top-level evaluation; `None` disables it.
+    /// See [`FormulaEngine::with_max_steps`].
+    max_steps: Option<u64>,
+    /// Steps taken since the outermost evaluation started.
+    steps: u64,
+    /// Nesting of evaluations and calls. Both budgets reset when it rises from zero, so a
+    /// function called from inside an evaluation shares the caller's budgets.
     scope_depth: usize,
 }
 
-/// Default allocation budget of one top-level evaluation: 128 MiB.
+/// Default memory limit of one top-level evaluation: 128 MiB.
 pub const DEFAULT_MAX_ALLOC: usize = 128 * 1024 * 1024;
+
+/// Default step limit of one top-level evaluation: ten million steps, well under a
+/// second of work on a desktop machine.
+pub const DEFAULT_MAX_STEPS: u64 = 10_000_000;
 
 impl FormulaEngine {
     /// Creates a formula engine with deterministic randomness when `seed` is supplied.
@@ -2390,8 +2405,11 @@ impl FormulaEngine {
             call_stack: Vec::new(),
             max_rec: 32,
             capture_ignore: Arc::new([]),
-            max_alloc: DEFAULT_MAX_ALLOC,
+            max_alloc: Some(DEFAULT_MAX_ALLOC),
             alloc_used: 0,
+            alloc_base: None,
+            max_steps: Some(DEFAULT_MAX_STEPS),
+            steps: 0,
             scope_depth: 0,
         }
     }
@@ -2418,36 +2436,104 @@ impl FormulaEngine {
         self.max_rec
     }
 
-    /// Sets the allocation budget, in bytes, of one top-level evaluation.
-    /// The default is [`DEFAULT_MAX_ALLOC`] (128 MiB).
+    /// Sets the memory limit, in bytes, of one top-level evaluation, or disables it
+    /// with `None`. The default is [`DEFAULT_MAX_ALLOC`] (128 MiB).
+    ///
+    /// ```
+    /// # use formulas::FormulaEngine;
+    /// let limited = FormulaEngine::new(None).with_max_alloc(16 * 1024 * 1024);
+    /// let unlimited = FormulaEngine::new(None).with_max_alloc(None);
+    /// ```
     ///
     /// Every operation whose result can be larger than its inputs (literals, comprehensions,
-    /// `range`, `genlist`, concatenation, repetition, conversion to text, ...) charges the
-    /// size of what it is about to build before allocating it. When the budget would be
-    /// exceeded, the operation fails with [`Error::AllocationLimit`] instead of exhausting
-    /// the host's memory. The budget is cumulative: memory freed during the evaluation is not
-    /// refunded, so it also bounds the total work an evaluation can do.
+    /// `range`, `genlist`, concatenation, repetition, conversion to text, ...) works out the
+    /// size of what it is about to build and checks it against the limit *before*
+    /// allocating. Past the limit, it fails with [`Error::AllocationLimit`] instead of
+    /// exhausting the host's memory.
+    ///
+    /// How memory is counted depends on the host:
+    ///
+    /// - With [`TrackingAllocator`](crate::TrackingAllocator) installed as the global
+    ///   allocator, the limit applies to **live** memory: what the evaluation's thread holds
+    ///   now minus what it held when the evaluation started. Freed memory no longer counts.
+    /// - Otherwise the limit is **cumulative**: every size checked is added up and nothing
+    ///   is refunded, which also roughly bounds the total work of an evaluation.
+    ///
+    /// Disabling the limit does not make evaluation infallible: allocations are still
+    /// reserved with `try_reserve`, so a request the system refuses becomes
+    /// [`Error::AllocationFailed`] instead of aborting the process. (Operating systems that
+    /// overcommit memory may accept requests they cannot honour, which is what the limit is
+    /// for.)
     ///
     /// The budget resets at the start of each outermost [`evaluate`](Self::evaluate),
     /// [`evalexpr`](Self::evalexpr), [`format`](Self::format) or function call.
-    pub fn with_max_alloc(mut self, max_alloc: usize) -> Self {
-        self.max_alloc = max_alloc;
+    pub fn with_max_alloc(mut self, max_alloc: impl Into<Option<usize>>) -> Self {
+        self.max_alloc = max_alloc.into();
         self
     }
-    /// Returns the allocation budget, in bytes, of one top-level evaluation.
-    pub fn get_max_alloc(&self) -> usize {
+    /// Returns the memory limit, in bytes, of one top-level evaluation (`None` if disabled).
+    pub fn get_max_alloc(&self) -> Option<usize> {
         self.max_alloc
     }
-    /// Returns the bytes charged so far by the current (or last) top-level evaluation.
+    /// Returns the memory, in bytes, that the current (or last) top-level evaluation is
+    /// using, measured the same way as the limit: live bytes with the tracking allocator,
+    /// bytes charged so far without it.
     pub fn allocated(&self) -> usize {
-        self.alloc_used
+        match (self.alloc_base, crate::tracking::live_bytes()) {
+            // Freeing memory that existed before the evaluation can push the live count
+            // below the starting point; that is not negative usage, just zero.
+            (Some(base), Some(now)) => now.saturating_sub(base).max(0) as usize,
+            _ => self.alloc_used,
+        }
     }
 
-    /// Runs `operation` as part of the current evaluation, starting a fresh allocation
-    /// budget when no evaluation is in progress.
+    /// Sets the step limit of one top-level evaluation, or disables it with `None`.
+    /// The default is [`DEFAULT_MAX_STEPS`].
+    ///
+    /// ```
+    /// # use formulas::FormulaEngine;
+    /// let limited = FormulaEngine::new(None).with_max_steps(1_000_000);
+    /// let unlimited = FormulaEngine::new(None).with_max_steps(None);
+    /// ```
+    ///
+    /// The memory limit cannot stop a formula that runs for a long time in little memory,
+    /// for example deep recursion that branches at every level, or (with the tracking
+    /// allocator) a fold that keeps replacing one value with another. The step limit does:
+    /// evaluating any expression node costs one step, entering any function costs one, and
+    /// a builtin that loops internally (like rolling dice) costs one per iteration. Past
+    /// the limit, evaluation fails with [`Error::StepLimit`].
+    ///
+    /// Like the memory limit, the count resets at the start of each outermost evaluation.
+    ///
+    /// Known gap: work done inside a single builtin over an existing value is not counted
+    /// element by element. Comparing two deeply nested values that share their contents,
+    /// for example, can take long without taking steps. Such values are bounded by the
+    /// memory limit only when something copies them.
+    pub fn with_max_steps(mut self, max_steps: impl Into<Option<u64>>) -> Self {
+        self.max_steps = max_steps.into();
+        self
+    }
+    /// Returns the step limit of one top-level evaluation (`None` if disabled).
+    pub fn get_max_steps(&self) -> Option<u64> {
+        self.max_steps
+    }
+    /// Returns the steps taken by the current (or last) top-level evaluation.
+    pub fn steps(&self) -> u64 {
+        self.steps
+    }
+
+    /// Runs `operation` as part of the current evaluation, starting fresh budgets when no
+    /// evaluation is in progress.
     fn scoped<T>(&mut self, operation: impl FnOnce(&mut Self) -> T) -> T {
         if self.scope_depth == 0 {
             self.alloc_used = 0;
+            self.steps = 0;
+            // Reading the live count is cheap, but only worth doing when it will be used.
+            self.alloc_base = if self.max_alloc.is_some() {
+                crate::tracking::live_bytes()
+            } else {
+                None
+            };
         }
         self.scope_depth += 1;
         let result = operation(self);
@@ -2455,40 +2541,65 @@ impl FormulaEngine {
         result
     }
 
-    /// Charges `bytes` against the evaluation's allocation budget.
+    /// Checks that `bytes` more can be allocated within the evaluation's memory limit.
     ///
     /// Host builtins that build large values should call this (or
-    /// [`try_vec`](Self::try_vec)) before allocating.
+    /// [`try_vec`](Self::try_vec)) with the size they are about to allocate, before
+    /// allocating it. With the limit disabled this always succeeds.
     ///
     /// # Errors
     ///
-    /// Returns [`Error::AllocationLimit`] when the budget would be exceeded; nothing is charged then.
+    /// Returns [`Error::AllocationLimit`] when the allocation would exceed the limit;
+    /// nothing is charged then.
     pub fn charge_alloc(&mut self, bytes: usize) -> Result<()> {
-        match self.alloc_used.checked_add(bytes) {
-            Some(total) if total <= self.max_alloc => {
-                self.alloc_used = total;
-                Ok(())
-            }
-            _ => Err(Error::AllocationLimit {
-                requested: bytes,
-                used: self.alloc_used,
-                limit: self.max_alloc,
-            }),
+        let Some(limit) = self.max_alloc else {
+            return Ok(());
+        };
+        let used = self.allocated();
+        if used.checked_add(bytes).is_none_or(|total| total > limit) {
+            return Err(Error::AllocationLimit { requested: bytes, used, limit });
+        }
+        // In live mode the allocation itself will raise the measured usage once it
+        // happens, so there is nothing to record. In cumulative mode the charge *is*
+        // the record.
+        if self.alloc_base.is_none() {
+            self.alloc_used = used + bytes;
+        }
+        Ok(())
+    }
+
+    /// Counts `count` steps of work against the evaluation's step limit.
+    ///
+    /// Host builtins that loop many times without evaluating formula code should call
+    /// this, for example once per element processed. With the limit disabled this always
+    /// succeeds (the count is still kept for [`steps`](Self::steps)).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::StepLimit`] once the evaluation has taken more steps than allowed.
+    pub fn charge_steps(&mut self, count: u64) -> Result<()> {
+        self.steps = self.steps.saturating_add(count);
+        match self.max_steps {
+            Some(limit) if self.steps > limit => Err(Error::StepLimit { limit }),
+            _ => Ok(()),
         }
     }
 
-    /// Charges `count` values of type `T`.
+    /// Checks `count` values of type `T` against the memory limit.
     fn charge_items<T>(&mut self, count: usize) -> Result<()> {
+        // An overflowing size can never fit, so treat it as "everything".
         let bytes = count.checked_mul(size_of::<T>().max(1)).unwrap_or(usize::MAX);
         self.charge_alloc(bytes)
     }
 
-    /// Returns an empty vector with room for `capacity` values, charged to the budget.
+    /// Returns an empty vector with room for `capacity` values, checked against the
+    /// memory limit.
     ///
     /// # Errors
     ///
-    /// Returns [`Error::AllocationLimit`] when over budget, or [`Error::AllocationFailed`]
-    /// when the system allocator refuses the reservation.
+    /// Returns [`Error::AllocationLimit`] when over the limit, or [`Error::AllocationFailed`]
+    /// when the system allocator refuses the reservation (this can happen even with the
+    /// limit disabled).
     pub fn try_vec<T>(&mut self, capacity: usize) -> Result<Vec<T>> {
         self.charge_items::<T>(capacity)?;
         let mut values = Vec::new();
@@ -2498,7 +2609,7 @@ impl FormulaEngine {
         Ok(values)
     }
 
-    /// Returns an empty string with room for `capacity` bytes, charged to the budget.
+    /// Returns an empty string with room for `capacity` bytes, checked against the limit.
     fn try_string(&mut self, capacity: usize) -> Result<String> {
         self.charge_alloc(capacity)?;
         let mut text = String::new();
@@ -2507,8 +2618,9 @@ impl FormulaEngine {
         Ok(text)
     }
 
-    /// Returns an empty dictionary with room for `capacity` entries, charged to the budget.
+    /// Returns an empty dictionary with room for `capacity` entries, checked against the limit.
     fn try_map(&mut self, capacity: usize) -> Result<IndexMap<EvalKey, EvalValue>> {
+        // IndexMap stores each entry with its hash, hence the extra u64.
         self.charge_items::<(EvalKey, EvalValue, u64)>(capacity)?;
         let mut map = IndexMap::new();
         map.try_reserve_exact(capacity).map_err(|_| Error::AllocationFailed {
@@ -2517,7 +2629,7 @@ impl FormulaEngine {
         Ok(map)
     }
 
-    /// Charges one more element pushed into a growing vector, then reserves room for it.
+    /// Checks one more element pushed into a growing vector, then reserves room for it.
     fn grow<T>(&mut self, values: &mut Vec<T>) -> Result<()> {
         self.charge_items::<T>(1)?;
         values.try_reserve(1).map_err(|_| Error::AllocationFailed {
@@ -2525,13 +2637,18 @@ impl FormulaEngine {
         })
     }
 
-    /// Charges the text that converting `value` to a string would produce.
+    /// Checks the text that converting `value` to a string would produce against the
+    /// memory limit, and returns its estimated length.
     ///
     /// Values share their contents, so a small value can stand for an enormous text.
-    /// The walk stops as soon as the estimate exceeds what is left of the budget, so it
-    /// never does more work than the text it guards against.
+    /// The walk stops as soon as the estimate exceeds what is left under the limit, so it
+    /// never does more work than the text it guards against. With the limit disabled
+    /// the walk is still bounded, by the largest string Rust can allocate.
     fn charge_text(&mut self, value: &EvalValue) -> Result<usize> {
-        let remaining = self.max_alloc.saturating_sub(self.alloc_used);
+        let remaining = match self.max_alloc {
+            Some(limit) => limit.saturating_sub(self.allocated()),
+            None => isize::MAX as usize,
+        };
         let estimate = text_size_bound(value, remaining.saturating_add(1));
         self.charge_alloc(estimate)?;
         Ok(estimate)
@@ -2562,6 +2679,9 @@ impl FormulaEngine {
         name: Arc<str>,
         operation: impl FnOnce(&mut Self) -> Result<EvalValue>,
     ) -> Result<EvalValue> {
+        // Entering a function is a step of its own, so that calls which do no other
+        // work (an empty body, a cheap builtin) still count.
+        self.charge_steps(1)?;
         if self.call_stack.len() >= self.max_rec {
             let mut chain = self.call_stack.clone();
             chain.push(name);
@@ -2815,6 +2935,9 @@ impl FormulaEngine {
 
     /// Evaluates one parsed expression against the supplied environment.
     fn evaluate_ast(&mut self, expression: &Expr, env: &Env) -> Result<EvalValue> {
+        // Every node visited is one step. All formula code goes through here, so loops,
+        // comprehensions and recursion are all bounded by the step limit.
+        self.charge_steps(1)?;
         match expression {
             Expr::Literal(value) => Ok(value.clone()),
             Expr::Variable(jkr) if jkr.as_ref() == "_" => Err(Error::InvalidJoker),
@@ -6590,8 +6713,12 @@ use rand::{Rng, RngExt};
             bail!(InvalidArgument, "dice requires a nonnegative dice count and a positive number of sides")
         }
         if number > DICE_EXACT_LIMIT {
+            // Constant time, so a single step whatever the number of dice.
+            formula.charge_steps(1)?;
             return Ok(EvalValue::Int(approximate_dice_sum(number, sides, formula)?));
         }
+        // One step per die actually rolled.
+        formula.charge_steps(number as u64)?;
         let mut total = 0_i64;
         for _ in 0..number {
             total = total
