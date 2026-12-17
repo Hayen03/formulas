@@ -17,32 +17,53 @@ use serde::de::{Error as DeError};
 use std::sync::LazyLock as Lazy;
 use std::hash::Hash;
 
+/// Interned name of the `int` type, shared to avoid allocating it for every type error.
 pub static INT: Lazy<Arc<str>> = Lazy::new(|| Arc::from("int"));
+/// Interned name of the `float` type.
 pub static FLOAT: Lazy<Arc<str>> = Lazy::new(|| Arc::from("float"));
+/// Interned name of the `bool` type.
 pub static BOOL: Lazy<Arc<str>> = Lazy::new(|| Arc::from("bool"));
+/// Interned name of the `str` type.
 pub static STR: Lazy<Arc<str>> = Lazy::new(|| Arc::from("str"));
+/// Interned name of the `list` type.
 pub static LIST: Lazy<Arc<str>> = Lazy::new(|| Arc::from("list"));
+/// Interned name of the `dict` type.
 pub static DICT: Lazy<Arc<str>> = Lazy::new(|| Arc::from("dict"));
+/// Interned name of the `null` type.
 pub static NULL: Lazy<Arc<str>> = Lazy::new(|| Arc::from("null"));
+/// Interned name of the function type. The formula language spells it `func`.
 pub static FUNCTION: Lazy<Arc<str>> = Lazy::new(|| Arc::from("func"));
+/// Interned name of the `type` type (the type of type values such as `int`).
 pub static TYPE: Lazy<Arc<str>> = Lazy::new(|| Arc::from("type"));
 
 /// A first-class formula type. Calling a type converts one value to that type.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum EvalType {
+    /// The type of `null`. It has no literal of its own (`null` is the value); it prints as `type(null)`.
     Null,
+    /// `true` and `false`.
     Bool,
+    /// 64-bit signed integers.
     Int,
+    /// 64-bit IEEE floats, including `inf`, `-inf` and `nan`.
     Float,
+    /// Immutable UTF-8 text.
     Str,
+    /// Ordered sequences of values.
     List,
+    /// Insertion-ordered maps from any hashable value to a value.
     Dict,
+    /// Built-in functions and user closures.
     Func,
+    /// Type values themselves, so that `type(int) == type`.
     Type,
 }
 
 impl EvalType {
+    /// Returns the name of the type as written in formulas (`"int"`, `"func"`, ...).
+    ///
+    /// Unlike [`Display`](std::fmt::Display), the null type is named plainly `"null"`.
     pub const fn name(self) -> &'static str {
         match self {
             Self::Null => "null",
@@ -108,6 +129,8 @@ impl EvalType {
     }
 }
 
+/// Writes the type as formula source: its name, except the null type, which is written
+/// `type(null)` so that a formatted AST does not turn it into the null *value*.
 impl std::fmt::Display for EvalType {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         // Keep the null type distinct from the null value in formatted ASTs.
@@ -124,12 +147,16 @@ impl std::fmt::Display for EvalType {
 /// Also that +0.0 == -0.0 for hashing and equality purposes.
 #[derive(Debug, Clone)]
 pub struct EvalKey(pub EvalValue);
+/// Hashes the wrapped value consistently with [`EvalKey`]'s equality: all NaNs hash alike,
+/// and so do `0.0` and `-0.0`.
 impl Hash for EvalKey {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
         self.0.hash(state);
     }
 }
 
+/// Key equality is *strict* ([`EvalValue::total_strict_eq`]): `1`, `1.0` and `true` are
+/// three different keys, while NaN equals NaN.
 impl PartialEq for EvalKey {
     fn eq(&self, other: &Self) -> bool {
         self.0.total_strict_eq(&other.0)
@@ -137,6 +164,13 @@ impl PartialEq for EvalKey {
 }
 impl Eq for EvalKey {}
 impl EvalValue {
+    /// Feeds the value into `state` for use as a dictionary key.
+    ///
+    /// Each variant writes a distinct tag byte first, so values of different types never
+    /// collide by construction. NaNs and signed zeros are normalized to match
+    /// [`total_strict_eq`](Self::total_strict_eq). Dictionaries hash their entries in sorted
+    /// key order, so two dictionaries with the same entries hash alike whatever their insertion
+    /// order. Functions hash by identity (the address of their shared allocation).
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
         match self {
             EvalValue::Null => {
@@ -191,12 +225,14 @@ impl EvalValue {
         }
     }
 }
+/// Writes the key as formula source ([`EvalValue::repr`]), so string keys appear quoted.
 impl std::fmt::Display for EvalKey {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{}", self.0.repr())
     }
 }
 
+/// Builds a key from anything that converts into an [`EvalValue`], e.g. `EvalKey::from("name")`.
 impl<T> From<T> for EvalKey where EvalValue: From<T> {
     fn from(value: T) -> Self {
         EvalKey(EvalValue::from(value))
@@ -233,16 +269,31 @@ fn cmp_int_float(i: i64, f: f64) -> Ordering {
 /// Represents a value understood by the formula language at runtime.
 #[derive(Clone, Debug)]
 pub enum EvalValue {
+    /// The absence of a value. Falsy.
     Null,
+    /// A boolean. In arithmetic and comparisons it behaves like `0` or `1`.
     Bool(bool),
+    /// A 64-bit signed integer. Arithmetic is checked and fails with an overflow error.
     Int(i64),
+    /// A 64-bit float. Compares exactly against integers (see `cmp_int_float`).
     Float(f64),
+    /// Immutable text, shared so that cloning a value never copies the characters.
     String(Arc<str>),
+    /// An immutable list. Operations that "modify" a list build a new one.
     Array(Arc<[EvalValue]>),
+    /// An immutable dictionary that remembers insertion order.
     Object(Arc<IndexMap<EvalKey, EvalValue>>),
+    /// A callable: a built-in or a user closure.
     Func(Arc<Function>),
+    /// A type value such as `int`, which converts its argument when called.
     Type(EvalType),
 }
+/// Formula equality (`==`): numbers compare by value across `int`, `float` and `bool`
+/// (so `1 == 1.0 == true`), NaN is not equal to itself, lists and dictionaries compare
+/// element by element, and functions compare by definition. Values of otherwise unrelated
+/// types are never equal.
+///
+/// For the stricter equality used by dictionary keys, see [`EvalValue::total_strict_eq`].
 impl PartialEq for EvalValue {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
@@ -269,6 +320,12 @@ impl PartialEq for EvalValue {
         }
     }
 }
+/// Formula ordering (`<`, `<=`, ...): numbers (including booleans) compare by value,
+/// strings lexicographically by Unicode scalar value, and lists lexicographically.
+/// `null` equals `null` and types compare in declaration order. Dictionaries, functions
+/// and mixed types are unordered (`None`), which comparison operators report as a type
+/// error. For a total order used by sorting, see
+/// [`EvalValue::total_cmp`].
 impl PartialOrd for EvalValue {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
         match (self, other) {
@@ -293,6 +350,8 @@ impl PartialOrd for EvalValue {
         }
     }
 }
+/// Lets host code compare a value directly with an integer, e.g. `value > 3`.
+/// Only numbers and booleans are comparable; anything else gives `None`.
 impl PartialOrd<i64> for EvalValue {
     fn partial_cmp(&self, other: &i64) -> Option<Ordering> {
         match self {
@@ -304,16 +363,21 @@ impl PartialOrd<i64> for EvalValue {
         }
     }
 }
+/// Mirror of `PartialOrd<i64> for EvalValue`, so the integer can be on the left.
 impl PartialOrd<EvalValue> for i64 {
     fn partial_cmp(&self, other: &EvalValue) -> Option<Ordering> {
         return other.partial_cmp(self).map(|o| o.reverse());
     }
 }
+/// Mirror of `PartialEq<i64> for EvalValue`.
 impl PartialEq<EvalValue> for i64 {
     fn eq(&self, other: &EvalValue) -> bool {
         other == self
     }
 }
+/// `value == 3` from host code. Numbers compare by value, but a boolean equals every
+/// integer with the same truthiness: `EvalValue::Bool(true) == 5` holds here, whereas in a
+/// formula only `1` equals `true`.
 impl PartialEq<i64> for EvalValue {
     fn eq(&self, other: &i64) -> bool {
         match self {
@@ -325,6 +389,7 @@ impl PartialEq<i64> for EvalValue {
         }
     }
 }
+/// Lets host code compare a value directly with a float, e.g. `value < 0.5`.
 impl PartialOrd<f64> for EvalValue {
     fn partial_cmp(&self, other: &f64) -> Option<Ordering> {
         match self {
@@ -336,6 +401,8 @@ impl PartialOrd<f64> for EvalValue {
         }
     }
 }
+/// `value == 0.5` from host code. Numbers compare by value, but a boolean equals every
+/// float with the same truthiness (`true` equals `2.5`), unlike formula `==`.
 impl PartialEq<f64> for EvalValue {
     fn eq(&self, other: &f64) -> bool {
         match self {
@@ -347,16 +414,20 @@ impl PartialEq<f64> for EvalValue {
         }
     }
 }
+/// Mirror of `PartialOrd<f64> for EvalValue`.
 impl PartialOrd<EvalValue> for f64 {
     fn partial_cmp(&self, other: &EvalValue) -> Option<Ordering> {
         return other.partial_cmp(self).map(|o| o.reverse());
     }
 }
+/// Mirror of `PartialEq<f64> for EvalValue`.
 impl PartialEq<EvalValue> for f64 {
     fn eq(&self, other: &EvalValue) -> bool {
         other == self
     }
 }
+/// Lets host code compare a value directly with a boolean. Numbers are compared by their
+/// truthiness (`false < true`), so `5` compares equal to `true`. Other values give `None`.
 impl PartialOrd<bool> for EvalValue {
     fn partial_cmp(&self, other: &bool) -> Option<Ordering> {
         match self {
@@ -367,6 +438,8 @@ impl PartialOrd<bool> for EvalValue {
         }
     }
 }
+/// `value == true` from host code. Numbers are compared by truthiness, so every nonzero
+/// number equals `true`. This is looser than formula `==`, where only `1` equals `true`.
 impl PartialEq<bool> for EvalValue {
     fn eq(&self, other: &bool) -> bool {
         match self {
@@ -377,16 +450,19 @@ impl PartialEq<bool> for EvalValue {
         }
     }
 }
+/// Mirror of `PartialOrd<bool> for EvalValue`.
 impl PartialOrd<EvalValue> for bool {
     fn partial_cmp(&self, other: &EvalValue) -> Option<Ordering> {
         return other.partial_cmp(self).map(|o| o.reverse());
     }
 }
+/// Mirror of `PartialEq<bool> for EvalValue`.
 impl PartialEq<EvalValue> for bool {
     fn eq(&self, other: &EvalValue) -> bool {
         other == self
     }
 }
+/// Lets host code compare a string value with a `&str`; other values give `None`.
 impl PartialOrd<str> for EvalValue {
     fn partial_cmp(&self, other: &str) -> Option<Ordering> {
         match self {
@@ -395,6 +471,7 @@ impl PartialOrd<str> for EvalValue {
         }
     }
 }
+/// `value == *"text"` from host code; only string values can be equal.
 impl PartialEq<str> for EvalValue {
     fn eq(&self, other: &str) -> bool {
         match self {
@@ -403,16 +480,24 @@ impl PartialEq<str> for EvalValue {
         }
     }
 }
+/// Mirror of `PartialOrd<str> for EvalValue`.
 impl PartialOrd<EvalValue> for str {
     fn partial_cmp(&self, other: &EvalValue) -> Option<Ordering> {
         return other.partial_cmp(self).map(|o| o.reverse());
     }
 }
+/// Mirror of `PartialEq<str> for EvalValue`.
 impl PartialEq<EvalValue> for str {
     fn eq(&self, other: &EvalValue) -> bool {
         other == self
     }
 }
+/// A readable rendering close to formula syntax: strings in double quotes (without
+/// escaping), floats always with a decimal point (`2.0`), `inf`/`-inf`/`nan` by name,
+/// lists as `[a, b]` and dictionaries as `{"key": value}`.
+///
+/// This is not guaranteed to parse back. Use [`EvalValue::repr`] for valid, escaped
+/// formula source and [`EvalValue::display`] for user-facing text without quotes.
 impl std::fmt::Display for EvalValue {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -479,6 +564,8 @@ fn diagnostic_expression(expression: &Expr) -> String {
         shortened
     }
 }
+/// Deserializes through [`EvalValueSerializer`], then rebuilds the runtime value. Built-in
+/// functions are looked up by name in the current registry, so an unknown name fails.
 impl<'de> Deserialize<'de> for EvalValue {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
@@ -488,6 +575,8 @@ impl<'de> Deserialize<'de> for EvalValue {
         Self::try_from(deser).map_err(|err| <D as serde::Deserializer<'de>>::Error::custom(err))
     }
 }
+/// Serializes through [`EvalValueSerializer`], which represents non-finite floats
+/// explicitly and stores built-ins by name, so every value round-trips with any serde format.
 impl Serialize for EvalValue {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
     where
@@ -497,21 +586,40 @@ impl Serialize for EvalValue {
     }
 }
 
+/// Serde-friendly mirror of [`EvalValue`].
+///
+/// It exists because the runtime representation is not directly serializable: values share
+/// data through `Arc`, dictionaries can have any value as key (which many formats like JSON
+/// cannot express), built-in functions are Rust pointers, and formats like JSON have no
+/// `NaN` or infinity. Here, keys become [`EvalObjSerializer`] pairs, non-finite floats get
+/// their own variants and built-ins are stored by name.
+///
+/// It also implements a total order and hashing, so serialized values can be compared or
+/// deduplicated without rebuilding them.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum EvalValueSerializer {
     Null,
     Bool(bool),
     Int(i64),
+    /// A finite float. Non-finite floats use `Nan`, `PosInf` or `NegInf` instead.
     Float(f64),
+    /// A float NaN (formats like JSON cannot represent it as a number).
     Nan,
+    /// Positive float infinity.
     PosInf,
+    /// Negative float infinity.
     NegInf,
     String(String),
     Array(Box<[EvalValueSerializer]>),
+    /// A dictionary as an ordered list of key/value pairs, so non-string keys survive formats
+    /// whose maps only accept string keys.
     Object(Box<[EvalObjSerializer]>),
+    /// A function: either a closure with its captures, or a built-in by name.
     Func(Box<FunctionSerializer>),
     Type(EvalType),
 }
+/// Converts a runtime value, splitting non-finite floats into their own variants and
+/// replacing built-in function pointers by their names. This copies the whole value.
 impl From<&EvalValue> for EvalValueSerializer {
     fn from(value: &EvalValue) -> Self {
         match value {
@@ -549,6 +657,12 @@ impl From<&EvalValue> for EvalValueSerializer {
         }
     }
 }
+/// Rebuilds a runtime value.
+///
+/// # Errors
+///
+/// Fails when a serialized built-in function is not registered in [`builtins::ALL_BUILTINS`],
+/// or when a serialized closure body is not a valid expression.
 impl TryFrom<EvalValueSerializer> for EvalValue {
     type Error = crate::err::Error;
     fn try_from(value: EvalValueSerializer) -> Result<Self, crate::err::Error> {
@@ -582,18 +696,25 @@ impl TryFrom<EvalValueSerializer> for EvalValue {
     }
 }
 
+/// One dictionary entry of an [`EvalValueSerializer::Object`].
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct EvalObjSerializer {
+    /// The entry's key, which can be any value.
     pub key: EvalValueSerializer,
+    /// The entry's value.
     pub value: EvalValueSerializer,
 }
 
+/// Equality defined by the total order ([`Ord`]), so it is consistent with sorting and
+/// hashing: NaN equals NaN, `0.0` equals `-0.0`, and all functions are equal.
 impl PartialEq for EvalValueSerializer {
     fn eq(&self, other: &Self) -> bool {
         self.cmp(other) == std::cmp::Ordering::Equal
     }
 }
 impl Eq for EvalValueSerializer {}
+/// Hashing consistent with [`Ord`]: each variant writes a distinct tag, dictionaries hash
+/// their entries in sorted order, and functions hash only their tag (they are all equal).
 impl std::hash::Hash for EvalValueSerializer {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
         match self {
@@ -649,6 +770,12 @@ impl std::hash::Hash for EvalValueSerializer {
         }
     }
 }
+/// A total order over serialized values, used to sort and deduplicate them.
+///
+/// Values of different kinds are ordered by kind:
+/// `null < bool < -inf < finite floats < +inf < nan < int < str < list < dict < func < type`.
+/// Within a kind: numbers by value, strings lexicographically, lists first by length and
+/// then element by element, dictionaries by their sorted entries. All functions are equal.
 impl Ord for EvalValueSerializer {
     fn cmp(&self, other: &Self) -> Ordering {
         use std::cmp::Ordering;
@@ -716,6 +843,7 @@ impl Ord for EvalValueSerializer {
         }
     }
 }
+/// Always `Some`, from the total order.
 impl PartialOrd for EvalValueSerializer {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
         Some(self.cmp(other))
@@ -725,7 +853,9 @@ impl PartialOrd for EvalValueSerializer {
 /// Classifies formula evaluation and conversion failures.
 #[derive(Clone, Debug, PartialEq)]
 pub enum EvalError {
+    /// A value could not be read as a number.
     InvalidNumber,
+    /// A value cannot be serialized.
     NonSerializableValue,
 }
 impl std::fmt::Display for EvalError {
@@ -879,6 +1009,7 @@ impl EvalValue {
     /// Writes approximately the first `limit` bytes of [`repr`](Self::repr) to `out`,
     /// without building the rest. Returns `true` once `limit` is reached.
     fn write_repr_prefix(&self, out: &mut String, limit: usize) -> bool {
+        /// Appends `text` as a single-quoted, escaped literal, stopping once `out` reaches `limit` bytes.
         fn quoted(out: &mut String, text: &str, limit: usize) {
             let room = limit.saturating_sub(out.len());
             let end = text.char_indices().nth(room).map_or(text.len(), |(index, _)| index);
@@ -958,6 +1089,7 @@ impl EvalValue {
         }
     }
 
+    /// Returns `true` for values that can be called with `value(...)`: functions and types.
     pub fn is_callable(&self) -> bool {
         matches!(self, Self::Func(_) | Self::Type(_))
     }
@@ -1116,14 +1248,20 @@ impl EvalValue {
         }
     }
 
-    /// Attempts to add using formula-language semantics.
+    /// Formula `+`.
     ///
-    /// Implements formula-language coercion rules and rejects unsupported operand types or
-    /// arithmetic domain errors instead of falling back to string conversion.
+    /// - Two integers add with overflow checking; mixing an integer and a float gives a float.
+    /// - A boolean with a boolean or an integer gives the boolean *or* of their truthiness
+    ///   (`true + 0 == true`), not a number.
+    /// - Two strings, or two lists, are concatenated.
+    /// - Two dictionaries are merged: the right-hand entries win, and keep the position of
+    ///   the left-hand key when they replace one.
+    ///
+    /// Nothing is ever converted to text implicitly, so `"a" + 1` is an error.
     ///
     /// # Errors
     ///
-    /// Returns an error when the operand types do not support addition.
+    /// A type error for any other pair of operands; an overflow error when integers overflow.
     pub fn try_add(&self, other: &Self) -> Result<Self> {
         match (self, other) {
             (Self::Int(a), Self::Int(b)) => Ok(Self::Int(a.checked_add(*b).ok_or_else(|| Error::Overflow("Integer addition overflow".into()))?)),
@@ -1149,14 +1287,13 @@ impl EvalValue {
             ),
         }
     }
-    /// Attempts to sub using formula-language semantics.
-    ///
-    /// Implements formula-language coercion rules and rejects unsupported operand types or
-    /// arithmetic domain errors instead of falling back to string conversion.
+    /// Formula `-` on numbers. Two integers subtract with overflow checking; any float makes
+    /// the result a float.
     ///
     /// # Errors
     ///
-    /// Returns an error unless both operands are numeric.
+    /// A type error unless both operands are integers or floats (booleans are refused); an
+    /// overflow error when integers overflow.
     pub fn try_sub(&self, other: &Self) -> Result<Self> {
         match (self, other) {
             (Self::Int(a), Self::Int(b)) => Ok(Self::Int(a.checked_sub(*b).ok_or_else(|| Error::Overflow("Integer subtraction overflow".into()))?)),
@@ -1170,14 +1307,20 @@ impl EvalValue {
             ),
         }
     }
-    /// Attempts to mul using formula-language semantics.
+    /// Formula `*`.
     ///
-    /// Implements formula-language coercion rules and rejects unsupported operand types or
-    /// arithmetic domain errors instead of falling back to string conversion.
+    /// - Numbers multiply as for [`try_add`](Self::try_add): checked for integers, float as
+    ///   soon as one side is a float.
+    /// - A boolean with a boolean or an integer gives the boolean *and* of their truthiness.
+    /// - A string and an integer, in either order, repeat the string (`"ab" * 3 == "ababab"`).
+    ///
+    /// When called from a formula, the size of a repeated string is checked against the
+    /// engine's memory limit before this runs. Called directly from Rust, it is not.
     ///
     /// # Errors
     ///
-    /// Returns an error when the operand types do not support multiplication.
+    /// A type error for other operands, an invalid-argument error for a negative repetition
+    /// count, and an overflow error when integers overflow.
     pub fn try_mul(&self, other: &Self) -> Result<Self> {
         match (self, other) {
             (Self::Int(a), Self::Bool(b)) => Ok(Self::Bool((*a != 0) && *b)),
@@ -1222,14 +1365,13 @@ impl EvalValue {
             ),
         }
     }
-    /// Attempts to div using formula-language semantics.
-    ///
-    /// Implements formula-language coercion rules and rejects unsupported operand types or
-    /// arithmetic domain errors instead of falling back to string conversion.
+    /// Formula `/`: true division. The result is always a float, even for two integers
+    /// (`7 / 2 == 3.5`). Use [`try_floor_div`](Self::try_floor_div) for integer division.
     ///
     /// # Errors
     ///
-    /// Returns an error for non-numeric operands or division by zero.
+    /// A type error unless both operands are integers or floats; a division-by-zero error when
+    /// the divisor is zero (`0` or `0.0`), rather than producing an infinity.
     pub fn try_div(&self, other: &Self) -> Result<Self> {
         match (self, other) {
             (Self::Int(a), Self::Int(b)) => {
@@ -1263,14 +1405,16 @@ impl EvalValue {
             ),
         }
     }
-    /// Attempts to mod using formula-language semantics.
+    /// Formula `%`: the remainder of a division.
     ///
-    /// Implements formula-language coercion rules and rejects unsupported operand types or
-    /// arithmetic domain errors instead of falling back to string conversion.
+    /// The sign convention depends on the operand types. Two integers, or an integer and a float,
+    /// give a remainder with the sign of the *dividend*, like Rust (`-7 % 2 == -1`). Two floats
+    /// give a remainder with the sign of the *divisor*, like Python (`-7.0 % 2.0 == 1.0`).
     ///
     /// # Errors
     ///
-    /// Returns an error for non-numeric operands or a zero divisor.
+    /// A type error unless both operands are integers or floats; a division-by-zero error for a
+    /// zero divisor; an overflow error for `i64::MIN % -1`.
     pub fn try_mod(&self, other: &Self) -> Result<Self> {
         match (self, other) {
             (Self::Int(a), Self::Int(b)) => {
@@ -1304,14 +1448,13 @@ impl EvalValue {
             ),
         }
     }
-    /// Attempts to floor div using formula-language semantics.
-    ///
-    /// Implements formula-language coercion rules and rejects unsupported operand types or
-    /// arithmetic domain errors instead of falling back to string conversion.
+    /// Formula `//`: division rounded down, towards negative infinity, as in Python
+    /// (`-7 // 2 == -4`). Two integers give an integer; any float gives a float.
     ///
     /// # Errors
     ///
-    /// Returns an error for non-numeric operands or division by zero.
+    /// A type error unless both operands are integers or floats; a division-by-zero error for a
+    /// zero divisor; an overflow error for `i64::MIN // -1`.
     pub fn try_floor_div(&self, other: &Self) -> Result<Self> {
         match (self, other) {
             (Self::Int(a), Self::Int(b)) => {
@@ -1599,11 +1742,26 @@ impl EvalValue {
         }
     }
 
+    /// Wraps a Rust function as a named built-in, returning `(name, value)` ready to insert
+    /// into an environment or method registry.
+    ///
+    /// ```
+    /// # use formulas::{Env, EvalValue, FormulaEngine, Result};
+    /// fn double(arguments: &[EvalValue], _: &mut FormulaEngine, _: &Env) -> Result<EvalValue> {
+    ///     arguments[0].try_mul(&EvalValue::Int(2))
+    /// }
+    /// let (name, value) = EvalValue::func("double", double);
+    /// assert_eq!(name.as_ref(), "double");
+    /// assert!(value.is_callable());
+    /// ```
     pub fn func(name: &str, func: fn(&[EvalValue], &mut FormulaEngine, &Env) -> Result<EvalValue>) -> (Arc<str>, Self) {
         let key: Arc<str> = Arc::from(name);
         (key.clone(), EvalValue::Func(Function::Builtin(key, Arc::new(func)).into()))
     }
 
+    /// Renders the value on several lines, indented with tabs. `idt` is the current depth;
+    /// `first_indent` says whether the first line needs indenting (it does not when the value
+    /// follows a dictionary key on the same line).
     fn pretty_print_inner(&self, idt: usize, first_indent: bool) -> String {
         let indent = if first_indent { "\t".repeat(idt) } else { String::new() };
         match self {
@@ -1650,9 +1808,16 @@ impl EvalValue {
             EvalValue::Type(value_type) => format!("{indent}{value_type}"),
         }
     }
+    /// Renders the value over several lines, with each list element and dictionary entry on
+    /// its own line, indented with tabs. Scalars render as in [`Display`](std::fmt::Display).
+    /// Meant for debugging and logs.
     pub fn pretty_print(&self) -> String {
         self.pretty_print_inner(0, true)
     }
+    /// Renders the value as text for an end user: strings without quotes, at any depth.
+    ///
+    /// This is what string interpolation and `fmt` produce. Unlike
+    /// [`Display`](std::fmt::Display), floats keep Rust's shortest form (`2` rather than `2.0`).
     pub fn display(&self) -> String {
         match self {
             EvalValue::Null => "null".to_string(),
@@ -1674,36 +1839,47 @@ impl EvalValue {
     }
 }
 
+/// Wraps text as a string value.
 impl From<String> for EvalValue {
     fn from(value: String) -> Self {
         EvalValue::String(value.into())
     }
 }
+/// Wraps shared text as a string value without copying it.
 impl From<Arc<str>> for EvalValue {
     fn from(value: Arc<str>) -> Self {
         EvalValue::String(value)
     }
 }
+/// Copies text into a string value.
 impl From<&str> for EvalValue {
     fn from(value: &str) -> Self {
         EvalValue::String(value.into())
     }
 }
+/// Wraps an integer.
 impl From<i64> for EvalValue {
     fn from(value: i64) -> Self {
         EvalValue::Int(value)
     }
 }
+/// Wraps a float.
 impl From<f64> for EvalValue {
     fn from(value: f64) -> Self {
         EvalValue::Float(value)
     }
 }
+/// Wraps a boolean.
 impl From<bool> for EvalValue {
     fn from(value: bool) -> Self {
         EvalValue::Bool(value)
     }
 }
+/// Extracts the text of a string value without copying it.
+///
+/// # Errors
+///
+/// A type error for any other value; nothing is converted to text implicitly.
 impl TryFrom<EvalValue> for Arc<str> {
     type Error = crate::err::Error;
 
@@ -1717,6 +1893,11 @@ impl TryFrom<EvalValue> for Arc<str> {
         }
     }
 }
+/// Extracts the text of a string value as an owned `String`.
+///
+/// # Errors
+///
+/// A type error for any other value; nothing is converted to text implicitly.
 impl TryFrom<EvalValue> for String {
     type Error = crate::err::Error;
 
@@ -1730,6 +1911,8 @@ impl TryFrom<EvalValue> for String {
         }
     }
 }
+/// Extracts an integer value. Strict: floats, booleans and numeric strings are refused.
+/// Use [`EvalValue::to_i64`] for the lenient conversion.
 impl TryFrom<EvalValue> for i64 {
     type Error = crate::err::Error;
 
@@ -1743,6 +1926,8 @@ impl TryFrom<EvalValue> for i64 {
         }
     }
 }
+/// Extracts a float value. Strict: integers are refused. Use [`EvalValue::to_f64`] for the
+/// lenient conversion.
 impl TryFrom<EvalValue> for f64 {
     type Error = crate::err::Error;
 
@@ -1756,6 +1941,8 @@ impl TryFrom<EvalValue> for f64 {
         }
     }
 }
+/// Extracts a boolean value. Strict: other values are refused, even though every value has a
+/// truthiness. Use [`EvalValue::truthy`] for that.
 impl TryFrom<EvalValue> for bool {
     type Error = crate::err::Error;
 
@@ -1773,14 +1960,20 @@ impl TryFrom<EvalValue> for bool {
 /// Origin of the binding selected by environment lookup, independent of its value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BindingOrigin {
+    /// Defined by the formula or by the environment the host passed to the evaluation.
     Local,
+    /// One of the engine's globals: built-ins or values set with [`FormulaEngine::with_globals`].
+    /// Closures do not capture these; they are looked up when the closure runs.
     EngineGlobal,
 }
 
 /// Stores named values exposed to formula evaluation.
 #[derive(Clone, Debug, Default)]
 pub struct Env<'a> {
+    /// Enclosing scopes, searched in order after this one's own bindings. Borrowed, so a child
+    /// scope is cheap to create and drop.
     parent: Vec<&'a Env<'a>>,
+    /// This scope's own bindings. Shared, so cloning an environment does not copy them.
     pub vars: Arc<IndexMap<Arc<str>, EvalValue>>,
     /// Origins of direct global bindings. An absent entry means a local binding.
     origins: Arc<IndexMap<Arc<str>, BindingOrigin>>,
@@ -1884,6 +2077,8 @@ impl<'a> Env<'a> {
             names.join(", ")
         }
     }
+    /// Collects every name visible from this scope (its own and its parents'), skipping the
+    /// built-in global table so that "unknown variable" errors list the names the user defined.
     pub(crate) fn visible_names_for_error_inner(&self) -> HashSet<String> {
         let mut set = HashSet::new();
         if !Arc::ptr_eq(&self.vars, &GLOBAL_ENV.vars) {
@@ -1975,13 +2170,21 @@ impl<'a> Env<'a> {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(from = "BindingPatternRepr", into = "BindingPatternRepr")]
 pub enum BindingPattern {
+    /// `_`: matches any value and binds nothing.
     Joker,
+    /// `*_` inside a list pattern: skips any number of elements without binding them.
     RestJoker,
+    /// A plain name: binds the whole value.
     Name(String),
+    /// `[a, b, *rest]`: destructures a list, matching each element against a sub-pattern.
     List(Vec<BindingPattern>),
+    /// `*name` inside a list pattern: binds the elements not matched by the others, as a list.
     Rest { rest: String },
 }
 
+/// Serialized form of [`BindingPattern`]: a plain string for a name, a list for a list
+/// pattern and `{"rest": name}` for a rest capture. Jokers are stored as the names `_` and
+/// `*_`, which keeps older saves (from before jokers existed) readable.
 #[derive(Serialize, Deserialize)]
 #[serde(untagged)]
 enum BindingPatternRepr {
@@ -1990,6 +2193,7 @@ enum BindingPatternRepr {
     Rest{rest: String }
 }
 
+/// Restores jokers from their serialized names `_` and `*_`.
 impl From<BindingPatternRepr> for BindingPattern {
     fn from(repr: BindingPatternRepr) -> Self {
         match repr {
@@ -2001,6 +2205,7 @@ impl From<BindingPatternRepr> for BindingPattern {
         }
     }
 }
+/// Stores jokers under their source names `_` and `*_`.
 impl From<BindingPattern> for BindingPatternRepr {
     fn from(pattern: BindingPattern) -> Self {
         match pattern {
@@ -2013,6 +2218,7 @@ impl From<BindingPattern> for BindingPatternRepr {
     }
 }
 
+/// Parses a single name: `_` is the joker, `*_` the rest joker, anything else a name.
 impl From<&str> for BindingPattern {
     fn from(name: &str) -> Self {
         if name == "_" {
@@ -2024,6 +2230,7 @@ impl From<&str> for BindingPattern {
         Self::Name(name.to_owned())
     }
 }
+/// Same as `From<&str>`, without copying the name.
 impl From<String> for BindingPattern {
     fn from(name: String) -> Self {
         if name == "_" {
@@ -2035,6 +2242,7 @@ impl From<String> for BindingPattern {
         Self::Name(name)
     }
 }
+/// Same as `From<&str>`.
 impl From<Arc<str>> for BindingPattern {
     fn from(name: Arc<str>) -> Self {
         if name.as_ref() == "_" {
@@ -2046,6 +2254,7 @@ impl From<Arc<str>> for BindingPattern {
         Self::Name(name.to_string())
     }
 }
+/// Writes the pattern as formula source, e.g. `[first, *rest]`.
 impl std::fmt::Display for BindingPattern {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -2057,6 +2266,7 @@ impl std::fmt::Display for BindingPattern {
         }
     }
 }
+/// Joins patterns with `", "`, as in a parameter list or a list pattern.
 fn format_patterns(patterns: &[BindingPattern]) -> String {
     patterns
         .iter()
@@ -2065,6 +2275,8 @@ fn format_patterns(patterns: &[BindingPattern]) -> String {
         .join(", ")
 }
 impl BindingPattern {
+    /// Adds every name this pattern binds to `names` (jokers bind none). Used to work out which
+    /// variables a closure must not capture because its parameters shadow them.
     fn collect_names(&self, names: &mut IndexSet<Arc<str>>) {
         match self {
             Self::Name(name) | Self::Rest { rest: name } if name != "_" => {
@@ -2084,6 +2296,17 @@ impl BindingPattern {
         }
     }
 
+    /// Matches `value` against this pattern and inserts the resulting bindings into `env`.
+    ///
+    /// A list pattern requires a list with exactly as many elements as it has sub-patterns, or
+    /// at least as many when it contains a rest capture, which then receives the elements in
+    /// between (possibly none).
+    ///
+    /// # Errors
+    ///
+    /// Fails when a list pattern meets a non-list or a list of the wrong length, when a list
+    /// pattern has more than one rest capture, or when a rest capture appears outside a list.
+    /// Bindings made before the failure stay in `env`.
     fn bind(&self, value: EvalValue, env: &mut Env) -> Result<()> {
         match self {
             Self::Name(name) if name != "_" => {
@@ -2156,6 +2379,8 @@ pub struct FormulaFunction {
     /// Complete `${...}` formula resolved once for each call.
     pub body: Arc<Expr>,
 }
+/// Writes the function as formula source: `fn a, b -> body`, or `fn -> body` when it takes
+/// its arguments only through `args`.
 impl std::fmt::Display for FormulaFunction {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         if let Some(parameters) = &self.parameters {
@@ -2181,11 +2406,13 @@ impl FormulaFunction {
     }
 }
 
+/// Serde-friendly mirror of [`FormulaFunction`]; the body is stored as an [`ExprSerializer`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FormulaFunctionSerializer {
     parameters: Option<Vec<BindingPattern>>,
     body: Box<ExprSerializer>,
 }
+/// Copies the function's parameters and converts its body.
 impl From<&FormulaFunction> for FormulaFunctionSerializer {
     fn from(function: &FormulaFunction) -> Self {
         Self {
@@ -2197,6 +2424,11 @@ impl From<&FormulaFunction> for FormulaFunctionSerializer {
         }
     }
 }
+/// Rebuilds the function.
+///
+/// # Errors
+///
+/// Fails when the stored body is not a valid expression (see [`ExprSerializer`]).
 impl TryFrom<FormulaFunctionSerializer> for FormulaFunction {
     type Error = crate::err::Error;
     fn try_from(serializer: FormulaFunctionSerializer) -> Result<Self, Self::Error> {
@@ -2219,11 +2451,13 @@ pub struct FormulaClosure {
     pub captures: Arc<IndexMap<Arc<str>, EvalValue>>,
 }
 
+/// Serde-friendly mirror of [`FormulaClosure`]: the definition and its captured values by name.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FormulaClosureSerializer {
     definition: FormulaFunctionSerializer,
     captures: IndexMap<String, EvalValue>,
 }
+/// Copies the definition and every captured value.
 impl From<&FormulaClosure> for FormulaClosureSerializer {
     fn from(closure: &FormulaClosure) -> Self {
         Self {
@@ -2236,6 +2470,11 @@ impl From<&FormulaClosure> for FormulaClosureSerializer {
         }
     }
 }
+/// Rebuilds the closure.
+///
+/// # Errors
+///
+/// Fails when the stored definition is invalid.
 impl TryFrom<FormulaClosureSerializer> for FormulaClosure {
     type Error = crate::err::Error;
     fn try_from(serializer: FormulaClosureSerializer) -> Result<Self, Self::Error> {
@@ -2261,6 +2500,7 @@ impl FormulaClosure {
         }
     }
 }
+/// Writes the definition, preceded by its captures as `|name: value, ...|` when it has any.
 impl std::fmt::Display for FormulaClosure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         if self.captures.is_empty() {
@@ -2278,14 +2518,23 @@ impl std::fmt::Display for FormulaClosure {
     }
 }
 
+/// Signature of a built-in function.
+///
+/// It receives the already-evaluated arguments (for a method, the receiver comes first), the
+/// engine (for randomness, limits and calling back into formulas) and the caller's
+/// environment. It must be `Send + Sync` so that registries can be shared between threads.
 pub type BuiltinFn = dyn Fn(&[EvalValue], &mut FormulaEngine, &Env) -> Result<EvalValue> + Send + Sync + 'static;
 
 /// Callable formula value backed by either a lexical closure or a registered built-in.
 #[derive(Clone)]
 pub enum Function {
+    /// A function written in the formula language, with its captured variables.
     User(FormulaClosure),
+    /// A function implemented in Rust, with the name it is registered under. The name is what
+    /// gets serialized and shown in errors.
     Builtin(Arc<str>, Arc<BuiltinFn>),
 }
+/// Writes `<closure source>` for user functions and `<builtin name>` for built-ins.
 impl std::fmt::Display for Function {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -2295,6 +2544,7 @@ impl std::fmt::Display for Function {
     }
 }
 
+/// Like the derived `Debug`, except that built-ins show their name instead of a pointer.
 impl std::fmt::Debug for Function {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -2304,6 +2554,8 @@ impl std::fmt::Debug for Function {
     }
 }
 
+/// User functions are equal when their definitions and captures are; built-ins when they
+/// have the same name.
 impl PartialEq for Function {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
@@ -2314,11 +2566,15 @@ impl PartialEq for Function {
     }
 }
 
+/// Serde-friendly mirror of [`Function`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum FunctionSerializer {
+    /// A user closure, stored in full.
     User(FormulaClosureSerializer),
+    /// A built-in, stored by its registered name and looked up again when deserialized.
     Builtin(String),
 }
+/// Stores closures in full and built-ins by name.
 impl From<&Function> for FunctionSerializer {
     fn from(function: &Function) -> Self {
         match function {
@@ -2327,6 +2583,12 @@ impl From<&Function> for FunctionSerializer {
         }
     }
 }
+/// Rebuilds a function, looking built-ins up by name in [`builtins::ALL_BUILTINS`].
+///
+/// # Errors
+///
+/// [`Error::InvalidBuiltin`] when no built-in has that name, or when the registry entry
+/// is not a built-in function.
 impl TryFrom<FunctionSerializer> for Function {
     type Error = crate::err::Error;
     fn try_from(serializer: FunctionSerializer) -> Result<Self, Self::Error> {
@@ -2357,11 +2619,21 @@ impl TryFrom<FunctionSerializer> for Function {
 
 /// Parses, formats, and evaluates formulas with deterministic random support.
 pub struct FormulaEngine {
+    /// Source of every random number (`dice`, `random`, `shuffle`, ...). Seeded from
+    /// [`FormulaEngine::new`], so a fixed seed replays the same rolls.
     rng: ChaCha8Rng,
+    /// Parsed formulas keyed by their source text, so a formula evaluated repeatedly is only
+    /// tokenized and parsed once. Never evicted: it grows with the number of distinct formulas.
     cache: HashMap<Arc<str>, Expr>,
+    /// Engine globals: the built-ins plus anything set with [`FormulaEngine::with_globals`].
+    /// Every evaluation uses them as the outermost scope.
     globals: Env<'static>,
+    /// Names of the functions currently being called, innermost last. Used to enforce
+    /// `max_rec` and to show the call chain in recursion errors.
     call_stack: Vec<Arc<str>>,
+    /// Maximum depth of nested function calls. See [`FormulaEngine::with_max_rec`].
     max_rec: usize,
+    /// Names that closures never capture. See [`FormulaEngine::with_capture_ignore`].
     capture_ignore: Arc<[Arc<str>]>,
     /// Memory limit of one top-level evaluation, in bytes; `None` disables it.
     /// See [`FormulaEngine::with_max_alloc`].
@@ -2674,6 +2946,9 @@ impl FormulaEngine {
         self.scoped(|engine| engine.with_call_frame_inner(name, operation))
     }
 
+    /// The body of [`with_call_frame`](Self::with_call_frame), run inside the evaluation scope.
+    /// Counts one step, refuses the call past `max_rec`, and pushes `name` on the call stack for
+    /// the duration of `operation`.
     fn with_call_frame_inner(
         &mut self,
         name: Arc<str>,
@@ -2716,6 +2991,11 @@ impl FormulaEngine {
         self.scoped(|engine| engine.evaluate_inner(expression, env))
     }
 
+    /// The body of [`evaluate`](Self::evaluate), run inside the evaluation scope.
+    ///
+    /// Strips an outer `${...}` and the `$` sigils of `$name` variables, then parses the text
+    /// (or reuses the cached AST) and evaluates it with the engine globals as the outermost
+    /// scope. Errors are wrapped with the formula's source text for context.
     fn evaluate_inner(&mut self, expression: &str, env: &Env) -> Result<EvalValue> {
         let expression = full_formula(expression).unwrap_or(expression);
         let expression: Arc<str> = Arc::from(strip_formula_dollars(expression));
@@ -2801,6 +3081,18 @@ impl FormulaEngine {
         self.scoped(|engine| engine.format_inner(text, env))
     }
 
+    /// The body of [`format`](Self::format), run inside the evaluation scope.
+    ///
+    /// Scans `text` once, left to right:
+    /// - `$$` becomes a literal `$`;
+    /// - `${expression}` is evaluated and replaced by the result's [`Display`](std::fmt::Display)
+    ///   form, so strings appear in double quotes (use `fmt` or [`EvalValue::display`] for bare
+    ///   text);
+    /// - `$name` is replaced by the variable's `Display` form, or by the type name when `name` is
+    ///   a type; an unknown name is left as written;
+    /// - an unterminated `${` and a lone `$` are copied unchanged.
+    ///
+    /// Returns the original `Arc` when nothing was substituted, so plain text costs no allocation.
     fn format_inner(&mut self, text: Arc<str>, env: &Env) -> Result<Arc<str>> {
         let chars: Vec<char> = text.chars().collect();
         let mut output = String::new();
@@ -2870,10 +3162,25 @@ impl FormulaEngine {
         }
         Ok(Arc::from(output))
     }
+    /// Turns `value` into user-facing text: a function is first called with no arguments
+    /// (see [`resolve_formula`](Self::resolve_formula)), then the result is rendered with
+    /// [`EvalValue::display`], so strings appear without quotes.
+    ///
+    /// # Errors
+    ///
+    /// Propagates errors from calling the function.
     pub fn fmt_value(&mut self, value: &EvalValue, env: &Env) -> Result<Arc<str>> {
         Ok(self.resolve_formula(value, env)?.display().into())
     }
-    /// Resolves `value` once and evaluates it if it is a formula function.
+    /// Evaluates a stored formula: a function value is called with no arguments and its
+    /// result returned; any other value is returned unchanged.
+    ///
+    /// This is how a host stores a formula as a value (for example `fn -> 2d6 + bonus`) and
+    /// evaluates it later. Unlike [`resolve`](Self::resolve), strings are *not* evaluated.
+    ///
+    /// # Errors
+    ///
+    /// Propagates errors from calling the function.
     pub fn resolve_formula(&mut self, value: &EvalValue, env: &Env) -> Result<EvalValue> {
         match value {
             EvalValue::Func(_) => {
@@ -2884,7 +3191,13 @@ impl FormulaEngine {
             _ => Ok(value.clone()),
         }
     }
-    /// Resolves `value` once and evaluates it if it is a formula function.
+    /// Resolves `value` with [`resolve_formula`](Self::resolve_formula) and converts the
+    /// result to an integer with [`EvalValue::to_i64`] (floats are truncated; booleans and
+    /// numeric strings are accepted).
+    ///
+    /// # Errors
+    ///
+    /// Fails when calling the function fails or the result is not integer-compatible.
     pub fn resolve_formula_int(&mut self, value: &EvalValue, env: &Env) -> Result<i64> {
         let resolved = self
             .resolve_formula(value, env)
@@ -2893,6 +3206,13 @@ impl FormulaEngine {
             .to_i64()
             .with_context(|| format!("The formula produced {}", resolved.diagnostic()))
     }
+    /// Resolves `value` with [`resolve_formula`](Self::resolve_formula) and converts the result
+    /// to a float with [`EvalValue::to_f64`] (integers, booleans and numeric strings are
+    /// accepted).
+    ///
+    /// # Errors
+    ///
+    /// Fails when calling the function fails or the result is not numeric.
     pub fn resolve_formula_float(&mut self, value: &EvalValue, env: &Env) -> Result<f64> {
         let resolved = self
             .resolve_formula(value, env)
@@ -2901,6 +3221,12 @@ impl FormulaEngine {
             .to_f64()
             .with_context(|| format!("The formula produced {}", resolved.diagnostic()))
     }
+    /// Resolves `value` with [`resolve_formula`](Self::resolve_formula) and returns the result's
+    /// truthiness.
+    ///
+    /// # Errors
+    ///
+    /// Propagates errors from calling the function.
     pub fn resolve_formula_bool(&mut self, value: &EvalValue, env: &Env) -> Result<bool> {
         Ok(self.resolve_formula(value, env)?.truthy())
     }
@@ -3441,6 +3767,11 @@ fn expect_arity(name: &str, arguments: &[EvalValue], expected: usize) -> Result<
     Ok(())
 }
 
+/// Checks that a call to `name` received between `min` and `max` arguments, inclusive.
+///
+/// # Errors
+///
+/// [`Error::Arity`] with the accepted range when `actual` is outside it.
 fn expect_arity_between(name: &str, actual: usize, min: usize, max: usize) -> Result<()> {
     if !(min..=max).contains(&actual) {
         return Err(Error::Arity {
@@ -3450,6 +3781,12 @@ fn expect_arity_between(name: &str, actual: usize, min: usize, max: usize) -> Re
     Ok(())
 }
 
+/// Computes `base ** exponent % modulo` by square-and-multiply, in `O(log exponent)` steps
+/// and without building the full power. Backs the three-argument form of `pow`.
+///
+/// # Errors
+///
+/// [`Error::NumericDomain`] when `modulo` is zero or negative, or `exponent` is negative.
 fn pow_mod(base: i64, exponent: i64, modulo: i64) -> Result<i64> {
     if modulo == 0 {
         return Err(Error::NumericDomain("modulo by zero".into()));
@@ -3614,6 +3951,8 @@ fn mul_values(values: &[EvalValue]) -> Result<EvalValue> {
     }
 }
 
+/// Returns the position of the first occurrence of `needle` in `haystack`, counted in
+/// characters (not bytes), or `null` when it does not occur.
 fn indexof_str(haystack: &str, needle: &str) -> EvalValue {
     if let Some(index) = haystack.find(needle) {
         let scalar_index = haystack[..index].chars().count();
@@ -3622,6 +3961,8 @@ fn indexof_str(haystack: &str, needle: &str) -> EvalValue {
         EvalValue::Null
     }
 }
+/// Returns the key of the first entry (in insertion order) whose value equals `needle` with
+/// formula `==`, or `null` when there is none.
 fn indexof_object(haystack: &IndexMap<EvalKey, EvalValue>, needle: &EvalValue) -> EvalValue {
     for (key, value) in haystack.iter() {
         if value == needle {
@@ -3630,6 +3971,9 @@ fn indexof_object(haystack: &IndexMap<EvalKey, EvalValue>, needle: &EvalValue) -
     }
     EvalValue::Null
 }
+/// Pairs up the lists element by element: the result's `i`-th row is a list of the `i`-th
+/// element of every input. It stops at the shortest input, and an empty input list of lists
+/// gives an empty result.
 fn zip_arrays(arrays: &[Arc<[EvalValue]>]) -> EvalValue {
     let mut res = Vec::new();
     let mut its = arrays.iter().map(|array| array.iter()).collect::<Vec<_>>();
@@ -3646,6 +3990,14 @@ fn zip_arrays(arrays: &[Arc<[EvalValue]>]) -> EvalValue {
     }
 }
 
+/// Follows `path` into nested lists and dictionaries: a segment that parses as a
+/// non-negative integer indexes a list, any other segment is a dictionary key.
+///
+/// # Errors
+///
+/// When a segment is missing, returns `default` if one was given, and otherwise
+/// [`Error::IndexOutOfBounds`] or [`Error::UnknownKey`]. A type error when a segment meets a
+/// value it cannot index (including a numeric segment on a dictionary).
 fn get_path(obj: &EvalValue, path: &[&str], default: Option<EvalValue>) -> Result<EvalValue> {
     if path.is_empty() {
         return Ok(obj.clone());
@@ -3673,6 +4025,7 @@ fn get_path(obj: &EvalValue, path: &[&str], default: Option<EvalValue>) -> Resul
         ),
     }
 }
+/// Returns whether [`get_path`] would find a value at `path`. Never fails.
 fn has_path(obj: &EvalValue, path: &[&str]) -> bool {
     if path.is_empty() {
         return true;
@@ -3687,12 +4040,21 @@ fn has_path(obj: &EvalValue, path: &[&str]) -> bool {
         _ => false,
     }
 }
+/// Shuffles `values` in place with the Fisher-Yates algorithm, so every order is equally
+/// likely and the result depends only on the engine's RNG state.
 fn shuffle(values: &mut [EvalValue], rng: &mut impl Rng) {
     for i in (1..values.len()).rev() {
         let j = rng.random_range(0..=i);
         values.swap(i, j);
     }
 }
+/// Returns the smallest (`ord == Less`) or largest (`ord == Greater`) of `values` by formula
+/// ordering. On ties the first one wins. A value that cannot be compared with the current
+/// best (NaN, or a value of another type) is skipped rather than reported.
+///
+/// # Errors
+///
+/// Fails when `values` is empty.
 fn minmax(values: &[EvalValue], ord: Ordering) -> Result<EvalValue> {
     let mut iter = values.iter();
     let first = iter
@@ -4129,6 +4491,17 @@ fn evaluate_binary(
 fn add_values(left: EvalValue, right: EvalValue) -> Result<EvalValue> {
     left.try_add(&right)
 }
+/// Implements `range(stop)`, `range(start, stop)` and `range(start, stop, step)`, with
+/// Python's semantics: integers from `start` (default 0) up to but excluding `stop`, every
+/// `step` (default 1, may be negative). An empty range is not an error.
+///
+/// The length is computed first, in 128-bit arithmetic so it cannot overflow, and checked
+/// against the memory limit before anything is allocated.
+///
+/// # Errors
+///
+/// Fails for a zero step, a wrong number of arguments, non-integer arguments, or a range too
+/// large for the memory limit.
 fn range_values(args: &[&EvalValue], formula: &mut FormulaEngine) -> Result<EvalValue> {
     let (start, stop, step) = match args.len() {
         1 => (0_i64, args[0].to_i64()?, 1_i64),
@@ -4175,6 +4548,13 @@ fn range_values(args: &[&EvalValue], formula: &mut FormulaEngine) -> Result<Eval
     }
     Ok(EvalValue::Array(values.into()))
 }
+/// Implements `list.pop(index)`: returns `[rest, popped]`, where `popped` is the element at
+/// `i` (the last one by default) and `rest` a new list without it. Lists are immutable, so
+/// the original is unchanged.
+///
+/// # Errors
+///
+/// Fails on an empty list or an index past the end.
 fn pop_values(array: &[&EvalValue], i: Option<usize>) -> Result<EvalValue> {
     if array.is_empty() {
         bail!(InvalidArgument, "pop cannot be called on an empty list")
@@ -4443,12 +4823,17 @@ pub fn split_fmt_str(text: &str) -> Result<EvalValue>{
     }
 }
 
+/// The member named after a dot in `value.member`: an identifier (`stats.hp`) or a
+/// non-negative integer literal (`pair.0`).
 #[derive(Clone, Debug, PartialEq)]
 pub enum Index {
+    /// A numeric member, `list.0`: indexes a list or string, or looks up an integer dictionary key.
     Int(i64),
+    /// A named member, `dict.key`: looks up a string key, or a method of the value's type.
     String(Arc<str>),
 }
 
+/// Writes the member as it appears after the dot.
 impl std::fmt::Display for Index {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -4457,16 +4842,19 @@ impl std::fmt::Display for Index {
         }
     }
 }
+/// A named member.
 impl From<&str> for Index {
     fn from(s: &str) -> Self {
         Index::String(Arc::from(s))
     }
 }
+/// A named member.
 impl From<String> for Index {
     fn from(s: String) -> Self {
         Index::String(Arc::from(s))
     }
 }
+/// A numeric member.
 impl From<i64> for Index {
     fn from(i: i64) -> Self {
         Index::Int(i)
@@ -4476,45 +4864,71 @@ impl From<i64> for Index {
 /// Abstract syntax tree node for a parsed formula expression.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Expr {
+    /// A constant: number, string, boolean, `null`, or a value folded in by the host.
     Literal(EvalValue),
+    /// A name looked up in the environment when evaluated.
     Variable(Arc<str>),
     /// Anonymous user-defined function created by `fn ... -> ...`.
     Function(FormulaFunction),
+    /// `let pattern = value, ... for body`: evaluates each binding in order (later bindings
+    /// see earlier ones), then the body in the extended scope.
     Let {
         bindings: Arc<[(BindingPattern, Expr)]>,
         body: Arc<Expr>,
     },
+    /// A list literal, `[a, b, c]`.
     Array(Arc<[Expr]>),
+    /// A dictionary literal, `{key: value, ...}`. Keys are expressions, evaluated in order.
     Object(Arc<[(Expr, Expr)]>),
+    /// `[value for pattern in iterable if filter]`.
     ListComprehension {
         value: Arc<Expr>,
         comprehension: Comprehension,
     },
+    /// `{key: value for pattern in iterable if filter}`.
     ObjectComprehension {
         key: Arc<Expr>,
         value: Arc<Expr>,
         comprehension: Comprehension,
     },
+    /// A prefix operator applied to an operand: `-x`, `not x`, `~x`, `+x`.
     Unary(UnaryOperator, Arc<Expr>),
+    /// An infix operator. `and`, `or` and `??` short-circuit; the others evaluate both sides.
     Binary(Arc<Expr>, BinaryOperator, Arc<Expr>),
+    /// A chain of comparisons such as `0 <= x < 10`, which means `0 <= x and x < 10` with each
+    /// operand evaluated once and evaluation stopping at the first false comparison.
     CompareChain(Arc<Expr>, Arc<[(BinaryOperator, Expr)]>),
+    /// `then_expression if condition else else_expression`. Only the chosen branch is evaluated.
     Ternary {
         then_expression: Arc<Expr>,
         condition: Arc<Expr>,
         else_expression: Arc<Expr>,
     },
+    /// A call, `callee(arguments...)`. When the callee is a method looked up with `.`
+    /// (`list.map(f)`), the receiver is passed as the first argument.
     Call(Arc<Expr>, Arc<[Expr]>),
+    /// Member access with a dot, `value.member`. See [`EvalValue::get_member`].
     Get(Arc<Expr>, Index),
+    /// Indexing with brackets, `value[expression]`: list and string positions (negative ones
+    /// count from the end) or dictionary keys of any type.
     Index(Arc<Expr>, Arc<Expr>),
+    /// `value[start:end:step]`, with Python's slicing rules. Every part is optional.
     Slice {
         object: Arc<Expr>,
         start: Option<Arc<Expr>>,
         end: Option<Arc<Expr>>,
         step: Option<Arc<Expr>>,
     },
+    /// `_` in expression position: a placeholder that [`Expr::replace_joker`] substitutes.
+    /// Evaluating it directly is an error ([`Error::InvalidJoker`]).
     Joker,
 }
 
+/// Serde-friendly mirror of [`Expr`], used to save parsed formulas (for example closures
+/// stored in a value) and load them back without reparsing.
+///
+/// Shared `Arc` children become boxes, and literals use [`EvalValueSerializer`]. Each
+/// variant has the same meaning as the [`Expr`] variant of the same name.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum ExprSerializer {
     Literal(EvalValueSerializer),
@@ -4545,6 +4959,8 @@ pub enum ExprSerializer {
         else_expression: Box<ExprSerializer>,
     },
     Call(Box<ExprSerializer>, Box<[ExprSerializer]>),
+    /// Member access. The member is stored as text, so a numeric member (`pair.0`) comes back
+    /// as the *named* member `"0"`.
     Get(Box<ExprSerializer>, String),
     Index(Box<ExprSerializer>, Box<ExprSerializer>),
     Slice {
@@ -4555,6 +4971,7 @@ pub enum ExprSerializer {
     },
     Joker,
 }
+/// Converts an expression tree, recursively. This copies the whole tree.
 impl From<&Expr> for ExprSerializer {
     fn from(value: &Expr) -> Self {
         match value {
@@ -4622,6 +5039,11 @@ impl From<&Expr> for ExprSerializer {
         }
     }
 }
+/// Rebuilds an expression tree. A variable named `_` is restored as [`Expr::Joker`].
+///
+/// # Errors
+///
+/// Fails when a literal contains a built-in function that is no longer registered.
 impl TryFrom<ExprSerializer> for Expr {
     type Error = crate::err::Error;
     fn try_from(value: ExprSerializer) -> Result<Self, Self::Error> {
@@ -4703,8 +5125,11 @@ impl TryFrom<ExprSerializer> for Expr {
 /// Stores the shared loop clause used by list and dictionary comprehensions.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Comprehension {
+    /// The loop variables, `x` or `k, v`, possibly destructuring patterns.
     targets: Arc<[BindingPattern]>,
+    /// What is iterated over: a list, a dictionary or a string.
     iterable: Arc<Expr>,
+    /// The optional `if` condition; rows for which it is falsy are skipped.
     filter: Option<Arc<Expr>>,
 }
 
@@ -4747,12 +5172,14 @@ impl Comprehension {
         }
     }
 }
+/// Serde-friendly mirror of [`Comprehension`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ComprehensionSerializer {
     targets: Box<[BindingPattern]>,
     iterable: Box<ExprSerializer>,
     filter: Option<Box<ExprSerializer>>,
 }
+/// Converts the clause and its expressions.
 impl From<&Comprehension> for ComprehensionSerializer {
     fn from(value: &Comprehension) -> Self {
         Self {
@@ -4762,6 +5189,11 @@ impl From<&Comprehension> for ComprehensionSerializer {
         }
     }
 }
+/// Rebuilds the clause.
+///
+/// # Errors
+///
+/// Fails when one of its expressions cannot be rebuilt (see [`ExprSerializer`]).
 impl TryFrom<ComprehensionSerializer> for Comprehension {
     type Error = crate::err::Error;
     fn try_from(value: ComprehensionSerializer) -> Result<Self, Self::Error> {
@@ -4787,8 +5219,12 @@ impl FormulaFunction {
     }
 }
 
+/// Result of a joker replacement that avoids copying unchanged subtrees: only the path from
+/// the root to a replaced joker is rebuilt, and every other subtree is shared.
 enum ReplaceJokerResult<T> {
+    /// At least one joker was replaced; this is the rebuilt node.
     Replaced(T),
+    /// No joker in this subtree; the caller keeps (and shares) the original node.
     Unchanged,
 }
 
@@ -4921,6 +5357,8 @@ impl Expr {
             ReplaceJokerResult::Unchanged => self.clone(),
         }
     }
+    /// Recursive worker of [`replace_joker`](Self::replace_joker). Function bodies and
+    /// comprehension clauses are searched too.
     fn replace_joker_inner(&self, replacement: &Self) -> ReplaceJokerResult<Self> {
         match self {
             Self::Joker => {
@@ -5258,41 +5696,76 @@ impl std::fmt::Display for Expr {
 /// Lists unary operators supported by the formula language.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Copy)]
 pub enum UnaryOperator {
+    /// `+x`: requires a number and returns it unchanged.
     Positive,
+    /// `-x`: arithmetic negation, checked for integer overflow.
     Negative,
+    /// `not x` or `!x`: the opposite of the operand's truthiness, always a boolean.
     Not,
+    /// `~x`: flips every bit of an integer.
     BitwiseNot,
 }
 
 /// Lists binary operators supported by the formula language.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Copy)]
 pub enum BinaryOperator {
+    /// `+`, see [`EvalValue::try_add`].
     Add,
+    /// `-`, see [`EvalValue::try_sub`].
     Subtract,
+    /// `*`, see [`EvalValue::try_mul`].
     Multiply,
+    /// `/`, always a float; see [`EvalValue::try_div`].
     Divide,
+    /// `//`, rounded towards negative infinity; see [`EvalValue::try_floor_div`].
     FloorDivide,
+    /// `%`, see [`EvalValue::try_mod`].
     Modulo,
+    /// `**`, right-associative (`2 ** 3 ** 2 == 2 ** 9`).
     Power,
+    /// `==`, numeric across `int`, `float` and `bool`.
     Equal,
+    /// `!=`, the negation of `==`.
     NotEqual,
+    /// `<`. Comparing values without a common ordering is a type error.
     Less,
+    /// `<=`.
     LessEqual,
+    /// `>`.
     Greater,
+    /// `>=`.
     GreaterEqual,
+    /// `x in container`: an element of a list (by `==`), a substring of a string, or a key of a
+    /// dictionary.
     In,
+    /// `not in`, the negation of `in`.
     NotIn,
+    /// `&` on integers.
     BitAnd,
+    /// `^` on integers.
     BitXor,
+    /// `|` on integers.
     BitOr,
+    /// `and` / `&&`: short-circuits and returns one of its operands (the left one when it is
+    /// falsy, else the right one), not necessarily a boolean.
     And,
+    /// `or` / `||`: short-circuits and returns the left operand when it is truthy, else the
+    /// right one.
     Or,
+    /// `<<` on integers. The shift must be non-negative; bits shifted past the top are lost.
     LeftShift,
+    /// `>>` on integers: arithmetic shift, which keeps the sign.
     RightShift,
+    /// `>>>` on integers: logical shift, which fills with zeros as if the value were unsigned.
     LogicRightShift,
+    /// `xor`: logical exclusive or of the operands' truthiness, always a boolean.
     Xor,
+    /// `a ?? b`: `a` unless it is `null`, in which case `b`. Short-circuits, and unlike `or`,
+    /// keeps falsy values such as `0` and `""`.
     Coalesce,
+    /// `===`: equal *and* of the same type (`1 === 1.0` is false). See [`EvalValue::strict_eq`].
     StrictEqual,
+    /// `!==`, the negation of `===`.
     StrictNotEqual,
 }
 
@@ -5335,9 +5808,14 @@ impl BinaryOperator {
 /// Represents one lexical token emitted by the formula tokenizer.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Token {
+    /// An integer literal, decimal or with a `0x`, `0o` or `0b` prefix.
     Int(i64),
+    /// A float literal: digits, a dot and more digits (`1.5`). There is no exponent form,
+    /// and both sides of the dot are required.
     Float(f64),
+    /// A string literal with its escapes already processed.
     String(String),
+    /// A name or keyword (`let`, `fn`, `if`, `in`, ...); the parser tells them apart.
     Identifier(String),
     Plus,
     Minus,
@@ -5372,14 +5850,17 @@ pub enum Token {
     Colon,
     Dot,
     Arrow,
+    /// End of the input. Always the last token.
     End,
     Tilde,
     LeftShift,
     RightShift,
     LogicRightShift,
+    /// A lone `_`.
     Joker,
 }
 
+/// Writes the token as it appears in source, for syntax error messages.
 impl std::fmt::Display for Token {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -5432,8 +5913,12 @@ impl std::fmt::Display for Token {
 
 /// Converts a formula source string into a token stream.
 pub struct Tokenizer {
+    /// The source split into characters, so positions are character offsets.
     chars: Vec<char>,
+    /// Offset of the next character to read.
     position: usize,
+    /// Tokens already produced but not yet returned. Dice notation needs it: `2d6` is
+    /// returned as the five tokens of `dice(2, 6)`, one at a time.
     pending: VecDeque<Token>,
 }
 
@@ -5733,6 +6218,8 @@ impl Tokenizer {
         Ok(Token::Int(Self::parse_integer(&integer_text, start)?))
     }
 
+    /// Parses decimal digits into an `i64`, reporting `position` (the literal's start) on failure,
+    /// which happens when the literal does not fit in 64 bits.
     fn parse_integer(literal: &str, position: usize) -> Result<i64> {
         literal.parse().map_err(|source| Error::Lexical {
             position, kind: LexError::InvalidInteger { literal: literal.to_owned(), source },
@@ -5817,10 +6304,17 @@ impl Tokenizer {
 
 /// Builds a formula expression tree from a token stream.
 pub struct Parser {
+    /// Tokens read so far. With an attached tokenizer, more are pulled in on demand.
     tokens: Vec<Token>,
+    /// Index of the next token to consume.
     position: usize,
+    /// Source of further tokens when parsing incrementally (see [`parse_next`]); `None` when all
+    /// tokens were supplied up front.
     tokenizer: Option<Tokenizer>,
+    /// For incremental parsing: the source offset just after each token, so the caller learns
+    /// where the parsed expression stopped.
     token_ends: Vec<usize>,
+    /// A tokenizer error met while pulling tokens on demand, kept until the parser reaches it.
     lexical_error: Option<crate::err::Error>,
 }
 
@@ -6614,14 +7108,19 @@ pub mod builtins {
 use rand::{Rng, RngExt};
     use std::sync::LazyLock as Lazy;
 
+    /// Registers `func` as a global built-in called `name`.
     fn build_env(env: &mut Env, name: &str, func: fn(&[EvalValue], &mut FormulaEngine, &Env) -> Result<EvalValue>) {
         let (key, f) = EvalValue::func(name, func);
         env.insert(key, f);
     }
+    /// Registers `func` as the method `name` of the type `typ`. The built-in's own name is
+    /// `{typ}_{name}` (for example `list_sum`), which keeps it unique in [`ALL_BUILTINS`] and is
+    /// the name used when the function is serialized.
     fn build_dict(dict: &mut IndexMap<Arc<str>, EvalValue>, typ: &str, name: &str, func: fn(&[EvalValue], &mut FormulaEngine, &Env) -> Result<EvalValue>) {
         let key: Arc<str> = Arc::from(format!("{typ}_{name}"));
         dict.insert(name.into(), EvalValue::Func(Function::Builtin(key, Arc::new(func)).into()));
     }
+    /// Copies every built-in of a registry into `dict`, keyed by its unique built-in name.
     fn insert_registry(dict: &mut IndexMap<Arc<str>, EvalValue>, reg: &IndexMap<Arc<str>, EvalValue>) {
         for value in reg.values() {
             if let EvalValue::Func(function) = value {
@@ -6632,8 +7131,13 @@ use rand::{Rng, RngExt};
         }
     }
 
-    /////// GLOBALS \\\\\\\
+    // ---- Globals ----
+
+    /// The functions and type names available to every formula: `dice`, `min`, `range`, `sum`,
+    /// the math functions, `int`, `str`, and so on.
     ///
+    /// [`FormulaEngine::new`] uses it as its globals; [`FormulaEngine::with_globals`] replaces
+    /// it, so pass an environment whose parent is `GLOBAL_ENV` to keep the built-ins.
     pub static GLOBAL_ENV: Lazy<Env<'static>> = Lazy::new(|| {
         let mut env = Env::new();
 
@@ -6701,6 +7205,16 @@ use rand::{Rng, RngExt};
         env
     });
 
+    /// `dice(count, sides)`, also written `2d6` in formulas: the sum of `count` rolls of a die
+    /// with `sides` faces.
+    ///
+    /// Up to [`DICE_EXACT_LIMIT`] dice, every die is rolled, one step each. Above it, the sum is
+    /// sampled in constant time from a normal approximation (see `approximate_dice_sum`).
+    /// Arguments are converted with [`EvalValue::to_i64`].
+    ///
+    /// # Errors
+    ///
+    /// Fails for a negative count, fewer than one side, or a sum too large for an integer.
     pub fn dice(
         arguments: &[EvalValue],
         formula: &mut FormulaEngine,
@@ -6754,6 +7268,13 @@ use rand::{Rng, RngExt};
         }
         Ok(total as i64)
     }
+    /// `min(a, b, ...)`, or the method `x.min(y, ...)` on numbers: the smallest argument by
+    /// formula ordering. Arguments that cannot be compared with the current smallest are
+    /// skipped. For the smallest element of a list, use `list.min()`.
+    ///
+    /// # Errors
+    ///
+    /// Fails with no arguments.
     pub fn min(
         arguments: &[EvalValue],
         formula: &mut FormulaEngine,
@@ -6761,6 +7282,13 @@ use rand::{Rng, RngExt};
     ) -> Result<EvalValue> {
         minmax(&arguments, Ordering::Less)
     }
+    /// `max(a, b, ...)`, or the method `x.max(y, ...)` on numbers: the largest argument by
+    /// formula ordering. Arguments that cannot be compared with the current largest are
+    /// skipped. For the largest element of a list, use `list.max()`.
+    ///
+    /// # Errors
+    ///
+    /// Fails with no arguments.
     pub fn max(
         arguments: &[EvalValue],
         formula: &mut FormulaEngine,
@@ -6802,6 +7330,12 @@ use rand::{Rng, RngExt};
         Ok(EvalValue::Bool(arguments[0].truthy()))
     }
     */
+    /// `zip(list1, list2, ...)`: pairs up lists element by element, as a list of rows. Stops at
+    /// the shortest list. `zip([1, 2], ['a', 'b']) == [[1, 'a'], [2, 'b']]`.
+    ///
+    /// # Errors
+    ///
+    /// Fails with no arguments or when an argument is not a list.
     pub fn zip(
         arguments: &[EvalValue],
         formula: &mut FormulaEngine,
@@ -6819,6 +7353,12 @@ use rand::{Rng, RngExt};
         }
         Ok(zip_arrays(&args))
     }
+    /// `len(value)`: the number of elements of a list, entries of a dictionary, or characters
+    /// (not bytes) of a string.
+    ///
+    /// # Errors
+    ///
+    /// A type error for any other value.
     pub fn len(
         arguments: &[EvalValue],
         formula: &mut FormulaEngine,
@@ -6854,6 +7394,12 @@ use rand::{Rng, RngExt};
             _ => bail!(Type, "exists requires a string"),
         }
     }
+    /// `fromentries([[key, value], ...])`: builds a dictionary from key/value pairs, the inverse
+    /// of `dict.entries()`. Later pairs overwrite earlier ones with the same key.
+    ///
+    /// # Errors
+    ///
+    /// Fails unless the argument is a list of two-element lists.
     pub fn fromentries(
         arguments: &[EvalValue],
         formula: &mut FormulaEngine,
@@ -6877,6 +7423,8 @@ use rand::{Rng, RngExt};
             _ => bail!(Type, "fromentries requires a list"),
         }
     }
+    /// `random()`: a uniformly distributed float between `0.0` and `1.0`, both included, drawn
+    /// from the engine's RNG.
     pub fn random(
         arguments: &[EvalValue],
         formula: &mut FormulaEngine,
@@ -6885,6 +7433,9 @@ use rand::{Rng, RngExt};
         expect_arity("random", &arguments, 0)?;
         Ok(EvalValue::Float(formula.rng.random_range(0.0..=1.0)))
     }
+    /// `range(stop)`, `range(start, stop)`, `range(start, stop, step)`: the list of integers from
+    /// `start` (default 0) up to but excluding `stop`, every `step` (default 1, may be negative).
+    /// See `range_values` for the details and errors.
     pub fn range(
         arguments: &[EvalValue],
         formula: &mut FormulaEngine,
@@ -6892,6 +7443,17 @@ use rand::{Rng, RngExt};
     ) -> Result<EvalValue> {
         range_values(&arguments.iter().collect::<Vec<_>>(), formula)
     }
+    /// `eval(text)` or `eval(text, variables)`: evaluates text as a formula at run time.
+    ///
+    /// A text that is entirely `${...}` is evaluated and its result returned with its own type;
+    /// any other text is formatted like a string with `${...}` substitutions, and the result is a
+    /// string. A non-string argument is returned unchanged. The optional dictionary adds
+    /// variables, which shadow the caller's.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the text does not parse or evaluate, or when `variables` is not a dictionary
+    /// with string keys.
     pub fn eval(
         arguments: &[EvalValue],
         formula: &mut FormulaEngine,
@@ -6927,6 +7489,8 @@ use rand::{Rng, RngExt};
             Ok(EvalValue::String(formula.format(expression, &local_env)?))
         }
     }
+    /// `error(message)`: fails on purpose with [`Error::User`] carrying the message (rendered
+    /// as formula source). Without a message, the text is `Error!`. Catch it with `try`.
     pub fn error(
         arguments: &[EvalValue],
         formula: &mut FormulaEngine,
@@ -7097,6 +7661,7 @@ use rand::{Rng, RngExt};
         Ok(EvalValue::Array(list.into()))
     }
 
+    /// `sin(x)`, or `x.sin()`: the sine of `x` radians, as a float.
     pub fn sin(
         arguments: &[EvalValue],
         formula: &mut FormulaEngine,
@@ -7109,6 +7674,7 @@ use rand::{Rng, RngExt};
             _ => bail!(Type, "sin requires a number as its argument"),
         }
     }
+    /// `cos(x)`, or `x.cos()`: the cosine of `x` radians, as a float.
     pub fn cos(
         arguments: &[EvalValue],
         formula: &mut FormulaEngine,
@@ -7121,6 +7687,11 @@ use rand::{Rng, RngExt};
             _ => bail!(Type, "cos requires a number as its argument"),
         }
     }
+    /// `tan(x)`, or `x.tan()`: the tangent of `x` radians, as a float.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the result is not finite (an infinite or NaN argument).
     pub fn tan(
         arguments: &[EvalValue],
         formula: &mut FormulaEngine,
@@ -7137,6 +7708,11 @@ use rand::{Rng, RngExt};
         }
         Ok(EvalValue::Float(res))
     }
+    /// `cot(x)`, or `x.cot()`: the cotangent of `x` radians, `cos(x) / sin(x)`.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the result is not finite, for example at `x = 0`.
     pub fn cot(
         arguments: &[EvalValue],
         formula: &mut FormulaEngine,
@@ -7156,6 +7732,11 @@ use rand::{Rng, RngExt};
         }
         Ok(EvalValue::Float(res))
     }
+    /// `asin(x)`, or `x.asin()`: the arcsine of `x`, in radians between `-pi/2` and `pi/2`.
+    ///
+    /// # Errors
+    ///
+    /// Fails when `x` is outside `[-1, 1]`.
     pub fn asin(
         arguments: &[EvalValue],
         formula: &mut FormulaEngine,
@@ -7172,6 +7753,11 @@ use rand::{Rng, RngExt};
         }
         Ok(EvalValue::Float(x.asin()))
     }
+    /// `acos(x)`, or `x.acos()`: the arccosine of `x`, in radians between `0` and `pi`.
+    ///
+    /// # Errors
+    ///
+    /// Fails when `x` is outside `[-1, 1]`.
     pub fn acos(
         arguments: &[EvalValue],
         formula: &mut FormulaEngine,
@@ -7188,6 +7774,7 @@ use rand::{Rng, RngExt};
         }
         Ok(EvalValue::Float(x.acos()))
     }
+    /// `atan(x)`, or `x.atan()`: the arctangent of `x`, in radians between `-pi/2` and `pi/2`.
     pub fn atan(
         arguments: &[EvalValue],
         formula: &mut FormulaEngine,
@@ -7200,6 +7787,8 @@ use rand::{Rng, RngExt};
             _ => bail!(Type, "atan requires a number as its argument"),
         }
     }
+    /// `atan2(y, x)`, or `y.atan2(x)`: the angle in radians of the point `(x, y)`, between
+    /// `-pi` and `pi`. Note the argument order: `y` comes first.
     pub fn atan2(
         arguments: &[EvalValue],
         formula: &mut FormulaEngine,
@@ -7218,6 +7807,11 @@ use rand::{Rng, RngExt};
         };
         Ok(EvalValue::Float(y.atan2(x)))
     }
+    /// `sec(x)`, or `x.sec()`: the secant of `x` radians, `1 / cos(x)`.
+    ///
+    /// # Errors
+    ///
+    /// Fails for a non-finite argument.
     pub fn sec(
         arguments: &[EvalValue],
         formula: &mut FormulaEngine,
@@ -7235,6 +7829,12 @@ use rand::{Rng, RngExt};
         // error or nan when cos(x) is zero?
         Ok(EvalValue::Float(1.0 / x.cos()))
     }
+    /// `csc(x)`, or `x.csc()`: the cosecant of `x` radians, `1 / sin(x)`. At `x = 0` the result
+    /// is infinite rather than an error.
+    ///
+    /// # Errors
+    ///
+    /// Fails for a non-finite argument.
     pub fn csc(
         arguments: &[EvalValue],
         formula: &mut FormulaEngine,
@@ -7252,6 +7852,7 @@ use rand::{Rng, RngExt};
         // error or nan when sin(x) is zero?
         Ok(EvalValue::Float(1.0 / x.sin()))
     }
+    /// `pi()`: the constant π. Also available as `float.pi()`.
     pub fn pi(
         arguments: &[EvalValue],
         formula: &mut FormulaEngine,
@@ -7260,6 +7861,7 @@ use rand::{Rng, RngExt};
         expect_arity("pi", arguments, 0)?;
         Ok(EvalValue::Float(std::f64::consts::PI))
     }
+    /// `e()`: Euler's number. Also available as `float.e()`.
     pub fn e(
         arguments: &[EvalValue],
         formula: &mut FormulaEngine,
@@ -7268,6 +7870,8 @@ use rand::{Rng, RngExt};
         expect_arity("e", arguments, 0)?;
         Ok(EvalValue::Float(std::f64::consts::E))
     }
+    /// `eps()`: the machine epsilon of floats, the gap between `1.0` and the next float. Also
+    /// available as `float.eps()`.
     pub fn eps(
         arguments: &[EvalValue],
         formula: &mut FormulaEngine,
@@ -7276,6 +7880,11 @@ use rand::{Rng, RngExt};
         expect_arity("eps", arguments, 0)?;
         Ok(EvalValue::Float(f64::EPSILON))
     }
+    /// `radians(degrees)`, or `x.radians()`: converts an angle from degrees to radians.
+    ///
+    /// # Errors
+    ///
+    /// Fails for a non-finite argument.
     pub fn radians(
         arguments: &[EvalValue],
         formula: &mut FormulaEngine,
@@ -7292,6 +7901,11 @@ use rand::{Rng, RngExt};
         }
         Ok(EvalValue::Float(x.to_radians()))
     }
+    /// `degrees(radians)`, or `x.degrees()`: converts an angle from radians to degrees.
+    ///
+    /// # Errors
+    ///
+    /// Fails for a non-finite argument.
     pub fn degrees(
         arguments: &[EvalValue],
         formula: &mut FormulaEngine,
@@ -7308,6 +7922,7 @@ use rand::{Rng, RngExt};
         }
         Ok(EvalValue::Float(x.to_degrees()))
     }
+    /// `hypot(x, y)`, or `x.hypot(y)`: `sqrt(x² + y²)`, computed without intermediate overflow.
     pub fn hypot(
         arguments: &[EvalValue],
         formula: &mut FormulaEngine,
@@ -7326,6 +7941,11 @@ use rand::{Rng, RngExt};
         };
         Ok(EvalValue::Float(x.hypot(y)))
     }
+    /// `log(x, base)`, or `x.log(base)`: the logarithm of `x` in the given base.
+    ///
+    /// # Errors
+    ///
+    /// Fails unless both arguments are finite and positive and the base is not 1.
     pub fn log(
         arguments: &[EvalValue],
         formula: &mut FormulaEngine,
@@ -7353,6 +7973,11 @@ use rand::{Rng, RngExt};
         }
         Ok(EvalValue::Float(x.log(base)))
     }
+    /// `ln(x)`, or `x.ln()`: the natural logarithm of `x`.
+    ///
+    /// # Errors
+    ///
+    /// Fails unless `x` is finite and positive.
     pub fn ln(
         arguments: &[EvalValue],
         formula: &mut FormulaEngine,
@@ -7372,6 +7997,11 @@ use rand::{Rng, RngExt};
         }
         Ok(EvalValue::Float(x.ln()))
     }
+    /// `log2(x)`, or `x.log2()`: the base-2 logarithm of `x`.
+    ///
+    /// # Errors
+    ///
+    /// Fails unless `x` is finite and positive.
     pub fn log2(
         arguments: &[EvalValue],
         formula: &mut FormulaEngine,
@@ -7391,6 +8021,11 @@ use rand::{Rng, RngExt};
         }
         Ok(EvalValue::Float(x.log2()))
     }
+    /// `log10(x)`, or `x.log10()`: the base-10 logarithm of `x`.
+    ///
+    /// # Errors
+    ///
+    /// Fails unless `x` is finite and positive.
     pub fn log10(
         arguments: &[EvalValue],
         formula: &mut FormulaEngine,
@@ -7410,6 +8045,11 @@ use rand::{Rng, RngExt};
         }
         Ok(EvalValue::Float(x.log10()))
     }
+    /// `exp(x)`, or `x.exp()`: e raised to the power `x`. Large arguments give `inf`.
+    ///
+    /// # Errors
+    ///
+    /// Fails for a non-finite argument.
     pub fn exp(
         arguments: &[EvalValue],
         formula: &mut FormulaEngine,
@@ -7426,6 +8066,11 @@ use rand::{Rng, RngExt};
         }
         Ok(EvalValue::Float(x.exp()))
     }
+    /// `expm1(x)`, or `x.expm1()`: `exp(x) - 1`, accurate even when `x` is close to zero.
+    ///
+    /// # Errors
+    ///
+    /// Fails for a non-finite argument.
     pub fn expm1(
         arguments: &[EvalValue],
         formula: &mut FormulaEngine,
@@ -7442,6 +8087,11 @@ use rand::{Rng, RngExt};
         }
         Ok(EvalValue::Float(x.exp_m1()))
     }
+    /// `ln1p(x)`, or `x.ln1p()`: `ln(1 + x)`, accurate even when `x` is close to zero.
+    ///
+    /// # Errors
+    ///
+    /// Fails unless `x` is finite and greater than `-1`.
     pub fn ln1p(
         arguments: &[EvalValue],
         formula: &mut FormulaEngine,
@@ -7461,6 +8111,11 @@ use rand::{Rng, RngExt};
         }
         Ok(EvalValue::Float(x.ln_1p()))
     }
+    /// `sqrt(x)`, or `x.sqrt()`: the square root of `x`, as a float.
+    ///
+    /// # Errors
+    ///
+    /// Fails unless `x` is finite and non-negative.
     pub fn sqrt(
         arguments: &[EvalValue],
         formula: &mut FormulaEngine,
@@ -7480,6 +8135,11 @@ use rand::{Rng, RngExt};
         }
         Ok(EvalValue::Float(x.sqrt()))
     }
+    /// `cbrt(x)`, or `x.cbrt()`: the cube root of `x`, defined for negative numbers too.
+    ///
+    /// # Errors
+    ///
+    /// Fails for a non-finite argument.
     pub fn cbrt(
         arguments: &[EvalValue],
         formula: &mut FormulaEngine,
@@ -7496,6 +8156,14 @@ use rand::{Rng, RngExt};
         }
         Ok(EvalValue::Float(x.cbrt()))
     }
+    /// `isclose(a, b, rel_tol = 1e-9, abs_tol = 0)`, or `a.isclose(b, ...)`: whether two numbers
+    /// are equal up to rounding errors, with the same rule as Python's `math.isclose`:
+    /// `|a - b| <= max(rel_tol * max(|a|, |b|), abs_tol)`. Pass `null` for a tolerance to keep
+    /// its default. Equal infinities are close; NaN is close to nothing.
+    ///
+    /// # Errors
+    ///
+    /// Fails for non-numeric arguments or a NaN tolerance.
     pub fn isclose(
         arguments: &[EvalValue],
         formula: &mut FormulaEngine,
@@ -7564,7 +8232,9 @@ use rand::{Rng, RngExt};
         ))
     }
 
-    ////// ARRAY METHODS \\\\\\\
+    // ---- Array Methods ----
+    /// Methods of lists, called as `list.name(...)`: `sum`, `sort`, `map`, `filter`, `join`, ...
+    /// Each built-in receives the list as its first argument.
     pub static ARRAY_METHODS: Lazy<IndexMap<Arc<str>, EvalValue>> = Lazy::new(|| {
         let mut map = IndexMap::new();
         build_dict(&mut map, "list", "sum", array_sum);
@@ -7609,6 +8279,8 @@ use rand::{Rng, RngExt};
         map
     });
 
+    /// `sum(list)`, or `list.sum()`: the sum of the elements. Integers stay integers (with
+    /// overflow checking) until a float appears; the sum of an empty list is `0`.
     pub fn array_sum(
         arguments: &[EvalValue],
         formula: &mut FormulaEngine,
@@ -7620,6 +8292,8 @@ use rand::{Rng, RngExt};
             _ => bail!(Type, "sum requires a list"),
         }
     }
+    /// `mul(list)`, or `list.mul()`: the product of the elements. The product of an empty list
+    /// is `1`.
     pub fn array_mul(
         arguments: &[EvalValue],
         formula: &mut FormulaEngine,
@@ -7631,6 +8305,8 @@ use rand::{Rng, RngExt};
             _ => bail!(Type, "mul requires a list"),
         }
     }
+    /// `list.indexof(value)`: the position of the first element equal to `value` (by formula
+    /// `==`), or `null` when there is none.
     pub fn array_indexof(
         arguments: &[EvalValue],
         formula: &mut FormulaEngine,
@@ -7650,6 +8326,8 @@ use rand::{Rng, RngExt};
             _ => bail!(Type, "indexof requires a list as its first argument"),
         }
     }
+    /// `enum(list)`, or `list.enum()`: the list of `[index, element]` pairs, for
+    /// `for i, x in list.enum()`.
     pub fn array_enum(
         arguments: &[EvalValue],
         formula: &mut FormulaEngine,
@@ -7670,6 +8348,9 @@ use rand::{Rng, RngExt};
             _ => bail!(Type, "enum requires a list"),
         }
     }
+    /// `flatten(list)`, or `list.flatten()`: flattens one level of nesting. Elements that are
+    /// lists are spliced in; other elements are kept as they are.
+    /// `flatten([1, [2, [3]]]) == [1, 2, [3]]`.
     pub fn array_flatten(
         arguments: &[EvalValue],
         formula: &mut FormulaEngine,
@@ -7728,6 +8409,7 @@ use rand::{Rng, RngExt};
         Ok(EvalValue::Array(flattened.into()))
     }
 
+    /// `list.len()`: the number of elements.
     pub fn array_len(
         arguments: &[EvalValue],
         formula: &mut FormulaEngine,
@@ -7739,6 +8421,9 @@ use rand::{Rng, RngExt};
             _ => bail!(Type, "len requires a list"),
         }
     }
+    /// `list.unique()`: the elements without duplicates, keeping the first occurrence of each.
+    /// Duplicates are found with formula `==`, so `1`, `1.0` and `true` count as the same value.
+    /// Takes time proportional to the square of the length.
     pub fn array_unique(
         arguments: &[EvalValue],
         formula: &mut FormulaEngine,
@@ -7758,6 +8443,8 @@ use rand::{Rng, RngExt};
             _ => bail!(Type, "unique requires a list"),
         }
     }
+    /// `list.sort()`: a sorted copy of the list, using the total order of
+    /// [`EvalValue::total_cmp`], so lists mixing types can still be sorted. The sort is stable.
     pub fn array_sort(
         arguments: &[EvalValue],
         formula: &mut FormulaEngine,
@@ -7821,6 +8508,12 @@ use rand::{Rng, RngExt};
         Ok(result)
     }
 
+    /// `list.sortby(key)`: a copy sorted by `key(element)` (stable). The keys must be mutually
+    /// comparable with formula ordering.
+    ///
+    /// # Errors
+    ///
+    /// Fails when `key` fails or the keys cannot be compared with each other.
     pub fn array_sort_by(
         arguments: &[EvalValue],
         formula: &mut FormulaEngine,
@@ -7859,6 +8552,12 @@ use rand::{Rng, RngExt};
         Ok(best.1)
     }
 
+    /// `list.extremeby(key)`: `[smallest, largest]`, the elements with the smallest and largest
+    /// `key(element)`, by total order. On ties, the first one wins.
+    ///
+    /// # Errors
+    ///
+    /// Fails on an empty list or when `key` fails.
     pub fn array_extreme_by(
         arguments: &[EvalValue],
         formula: &mut FormulaEngine,
@@ -7881,6 +8580,7 @@ use rand::{Rng, RngExt};
         Ok(EvalValue::Array(Arc::from(vec![mn.1, mx.1])))
     }
 
+    /// `list.minby(key)`: the element with the smallest `key(element)`.
     pub fn array_min_by(
         arguments: &[EvalValue],
         formula: &mut FormulaEngine,
@@ -7889,6 +8589,7 @@ use rand::{Rng, RngExt};
         array_extreme_by_inner("minby", Ordering::Less, arguments, formula, env)
     }
 
+    /// `list.maxby(key)`: the element with the largest `key(element)`.
     pub fn array_max_by(
         arguments: &[EvalValue],
         formula: &mut FormulaEngine,
@@ -7897,6 +8598,8 @@ use rand::{Rng, RngExt};
         array_extreme_by_inner  ("maxby", Ordering::Greater, arguments, formula, env)
     }
 
+    /// `list.groupby(key)`: a dictionary from each distinct `key(element)` to the list of
+    /// elements with that key, in order of first appearance.
     pub fn array_group_by(
         arguments: &[EvalValue],
         formula: &mut FormulaEngine,
@@ -7916,6 +8619,7 @@ use rand::{Rng, RngExt};
         )))
     }
 
+    /// `list.reverse()`: a copy of the list in reverse order.
     pub fn array_reverse(
         arguments: &[EvalValue],
         formula: &mut FormulaEngine,
@@ -7931,6 +8635,11 @@ use rand::{Rng, RngExt};
             _ => bail!(Type, "reverse requires a list"),
         }
     }
+    /// `list.take(n)`: the first `n` elements (all of them if the list is shorter).
+    ///
+    /// # Errors
+    ///
+    /// Fails when `n` is negative or not an integer.
     pub fn array_take(
         arguments: &[EvalValue],
         formula: &mut FormulaEngine,
@@ -7952,6 +8661,11 @@ use rand::{Rng, RngExt};
             values.iter().take(count as usize).cloned().collect(),
         ))
     }
+    /// `list.skip(n)`: the list without its first `n` elements (empty if it is shorter).
+    ///
+    /// # Errors
+    ///
+    /// Fails when `n` is negative or not an integer.
     pub fn array_skip(
         arguments: &[EvalValue],
         formula: &mut FormulaEngine,
@@ -7973,6 +8687,13 @@ use rand::{Rng, RngExt};
             values.iter().skip(count as usize).cloned().collect(),
         ))
     }
+    /// `list.slice(start, end)`: the elements from `start` up to but excluding `end`. A negative
+    /// `end` counts from the end of the list; `start` cannot be negative. Bounds past the end are
+    /// clamped. For Python-style slices with steps, use `list[start:end:step]`.
+    ///
+    /// # Errors
+    ///
+    /// Fails when `start` is negative or `end` comes before `start`.
     pub fn array_slice(
         arguments: &[EvalValue],
         formula: &mut FormulaEngine,
@@ -8005,6 +8726,12 @@ use rand::{Rng, RngExt};
                 .collect(),
         ))
     }
+    /// `list.chunks(size)`: splits the list into consecutive pieces of `size` elements; the last
+    /// piece may be shorter. `[1, 2, 3].chunks(2) == [[1, 2], [3]]`.
+    ///
+    /// # Errors
+    ///
+    /// Fails unless `size` is a positive integer.
     pub fn array_chunks(
         arguments: &[EvalValue],
         formula: &mut FormulaEngine,
@@ -8029,6 +8756,13 @@ use rand::{Rng, RngExt};
                 .collect(),
         ))
     }
+    /// `list.windows(size)`: every run of `size` consecutive elements, overlapping.
+    /// `[1, 2, 3].windows(2) == [[1, 2], [2, 3]]`. Empty when the list is shorter than `size`.
+    /// The result grows with length × size, which is checked against the memory limit first.
+    ///
+    /// # Errors
+    ///
+    /// Fails unless `size` is a positive integer.
     pub fn array_windows(
         arguments: &[EvalValue],
         formula: &mut FormulaEngine,
@@ -8057,6 +8791,8 @@ use rand::{Rng, RngExt};
                 .collect(),
         ))
     }
+    /// `list.all()` or `list.all(predicate)`: whether every element is truthy, or satisfies
+    /// `predicate(element, index)`. Stops at the first failure; `true` for an empty list.
     pub fn array_all(
         arguments: &[EvalValue],
         formula: &mut FormulaEngine,
@@ -8064,6 +8800,8 @@ use rand::{Rng, RngExt};
     ) -> Result<EvalValue> {
         array_quantify("all", true, arguments, formula, env)
     }
+    /// `list.any()` or `list.any(predicate)`: whether some element is truthy, or satisfies
+    /// `predicate(element, index)`. Stops at the first success; `false` for an empty list.
     pub fn array_any(
         arguments: &[EvalValue],
         formula: &mut FormulaEngine,
@@ -8072,6 +8810,8 @@ use rand::{Rng, RngExt};
         array_quantify("any", false, arguments, formula, env)
     }
 
+    /// Shared body of `all` (`all == true`) and `any` (`all == false`): scans until an element's
+    /// truth differs from `all`, then returns the opposite of `all`.
     fn array_quantify(
         name: &str,
         all: bool,
@@ -8103,6 +8843,11 @@ use rand::{Rng, RngExt};
         }
         Ok(EvalValue::Bool(all))
     }
+    /// `list.join(separator)`: one string made of the elements separated by `separator`.
+    ///
+    /// Each element is written as formula source ([`EvalValue::repr`]), so string elements keep
+    /// their quotes: `['a', 'b'].join(', ')` gives the text `"a", "b"`. The size of the result is checked
+    /// against the memory limit before it is built.
     pub fn array_join(
         arguments: &[EvalValue],
         formula: &mut FormulaEngine,
@@ -8132,6 +8877,11 @@ use rand::{Rng, RngExt};
         }
         Ok(EvalValue::String(joined.into()))
     }
+    /// `list.choice()`: one element picked uniformly at random.
+    ///
+    /// # Errors
+    ///
+    /// Fails on an empty list.
     pub fn array_choice(
         arguments: &[EvalValue],
         formula: &mut FormulaEngine,
@@ -8149,6 +8899,13 @@ use rand::{Rng, RngExt};
             _ => bail!(Type, "choice requires a list"),
         }
     }
+    /// `[[value, weight], ...].weighted()`: one value picked at random, each with probability
+    /// proportional to its weight. Weights are converted to floats and may be zero.
+    ///
+    /// # Errors
+    ///
+    /// Fails unless the list is a non-empty list of pairs with finite, non-negative weights and a
+    /// positive total.
     pub fn array_weighted(
         arguments: &[EvalValue],
         formula: &mut FormulaEngine,
@@ -8196,6 +8953,7 @@ use rand::{Rng, RngExt};
             _ => bail!(Type, "weighted_choice requires a list"),
         }
     }
+    /// `list.shuffle()`: a copy of the list in random order, every order equally likely.
     pub fn array_shuffle(
         arguments: &[EvalValue],
         formula: &mut FormulaEngine,
@@ -8210,6 +8968,7 @@ use rand::{Rng, RngExt};
         shuffle(Arc::make_mut(&mut shuffled), &mut formula.rng);
         Ok(EvalValue::Array(shuffled))
     }
+    /// `list.coalesce()`: the first element that is not `null`, or `null` if there is none.
     pub fn array_coalesce(
         arguments: &[EvalValue],
         formula: &mut FormulaEngine,
@@ -8227,6 +8986,9 @@ use rand::{Rng, RngExt};
         }
         Ok(EvalValue::Null)
     }
+    /// `list.tryget(index)` or `list.tryget(index, default)`: the element at `index` (negative
+    /// counts from the end), or `default` (`null` if omitted) when the index is out of range,
+    /// instead of failing like `list[index]`.
     pub fn array_tryget(
         arguments: &[EvalValue],
         formula: &mut FormulaEngine,
@@ -8252,6 +9014,12 @@ use rand::{Rng, RngExt};
             Ok(values[index as usize].clone())
         }
     }
+    /// `list.pop()` or `list.pop(index)`: `[rest, popped]`, the list without the element at
+    /// `index` (the last one by default; negative counts from the end) and that element.
+    ///
+    /// # Errors
+    ///
+    /// Fails on an empty list or an index out of range.
     pub fn array_pop(
         arguments: &[EvalValue],
         formula: &mut FormulaEngine,
@@ -8480,6 +9248,12 @@ use rand::{Rng, RngExt};
         Ok(EvalValue::String(final_string.into()))
     }
 
+    /// `list.max()`: the largest element by formula ordering. Incomparable elements are treated
+    /// as equal, so the result is unspecified for lists mixing types or containing NaN.
+    ///
+    /// # Errors
+    ///
+    /// Fails on an empty list.
     pub fn array_max(
         arguments: &[EvalValue],
         formula: &mut FormulaEngine,
@@ -8498,6 +9272,12 @@ use rand::{Rng, RngExt};
             .unwrap();
         Ok(max_value.clone())
     }
+    /// `list.min()`: the smallest element by formula ordering. Incomparable elements are treated
+    /// as equal, so the result is unspecified for lists mixing types or containing NaN.
+    ///
+    /// # Errors
+    ///
+    /// Fails on an empty list.
     pub fn array_min(
         arguments: &[EvalValue],
         formula: &mut FormulaEngine,
@@ -8517,7 +9297,10 @@ use rand::{Rng, RngExt};
         Ok(min_value.clone())
     }
 
-    //////// OBJECT METHODS \\\\\\\
+    // ---- Object Methods ----
+    /// Methods of dictionaries, called as `dict.name(...)`: `keys`, `values`, `getpath`, ...
+    /// A key stored in the dictionary takes precedence over a method of the same name
+    /// for `dict.name`.
     pub static OBJECT_METHODS: Lazy<IndexMap<Arc<str>, EvalValue>> = Lazy::new(|| {
         let mut map = IndexMap::new();
         build_dict(&mut map, "dict", "len", object_len);
@@ -8534,6 +9317,11 @@ use rand::{Rng, RngExt};
         map
     });
 
+    /// Returns the method's receiver as a dictionary.
+    ///
+    /// # Errors
+    ///
+    /// A type error naming the method `name` when the receiver is not a dictionary.
     fn object_argument<'a>(
         name: &str,
         arguments: &'a [EvalValue],
@@ -8544,6 +9332,7 @@ use rand::{Rng, RngExt};
         }
     }
 
+    /// `dict.len()`: the number of entries.
     pub fn object_len(
         arguments: &[EvalValue],
         _formula: &mut FormulaEngine,
@@ -8555,6 +9344,7 @@ use rand::{Rng, RngExt};
         ))
     }
 
+    /// `dict.indexof(value)`: the key of the first entry whose value equals `value`, or `null`.
     pub fn object_indexof(
         arguments: &[EvalValue],
         _formula: &mut FormulaEngine,
@@ -8567,6 +9357,7 @@ use rand::{Rng, RngExt};
         ))
     }
 
+    /// `dict.keys()`: the keys, in insertion order.
     pub fn object_keys(
         arguments: &[EvalValue],
         _formula: &mut FormulaEngine,
@@ -8582,6 +9373,7 @@ use rand::{Rng, RngExt};
         ))
     }
 
+    /// `dict.values()`: the values, in insertion order.
     pub fn object_values(
         arguments: &[EvalValue],
         _formula: &mut FormulaEngine,
@@ -8596,6 +9388,8 @@ use rand::{Rng, RngExt};
         ))
     }
 
+    /// `dict.entries()`: the `[key, value]` pairs, in insertion order. The inverse of
+    /// `fromentries`.
     pub fn object_entries(
         arguments: &[EvalValue],
         _formula: &mut FormulaEngine,
@@ -8612,6 +9406,11 @@ use rand::{Rng, RngExt};
         ))
     }
 
+    /// Splits a dotted path such as `"stats.hp"` into its segments.
+    ///
+    /// # Errors
+    ///
+    /// A type error when the path is not a string.
     fn object_path<'a>(name: &str, value: &'a EvalValue) -> Result<Vec<&'a str>> {
         let EvalValue::String(path) = value else {
             bail!(Type, "{name} requires a string path")
@@ -8619,6 +9418,8 @@ use rand::{Rng, RngExt};
         Ok(path.split('.').collect())
     }
 
+    /// `dict.haspath("a.b.0")`: whether the dotted path leads to a value. Numeric segments index
+    /// lists; other segments are string keys. Never fails on a missing segment.
     pub fn object_haspath(
         arguments: &[EvalValue],
         _formula: &mut FormulaEngine,
@@ -8632,6 +9433,13 @@ use rand::{Rng, RngExt};
         )))
     }
 
+    /// `dict.getpath("a.b.0")` or `dict.getpath(path, default)`: the value at a dotted path.
+    /// Numeric segments index lists; other segments are string keys.
+    ///
+    /// # Errors
+    ///
+    /// Without a default, fails when a segment is missing; also fails when a segment meets a
+    /// value it cannot index.
     pub fn object_getpath(
         arguments: &[EvalValue],
         _formula: &mut FormulaEngine,
@@ -8646,6 +9454,8 @@ use rand::{Rng, RngExt};
         )
     }
 
+    /// `dict.tryget(key)` or `dict.tryget(key, default)`: the value for `key`, or `default`
+    /// (`null` if omitted) when the key is absent.
     pub fn object_tryget(
         arguments: &[EvalValue],
         _formula: &mut FormulaEngine,
@@ -8660,6 +9470,8 @@ use rand::{Rng, RngExt};
             .unwrap_or_else(|| arguments.get(2).cloned().unwrap_or(EvalValue::Null)))
     }
 
+    /// `dict.remove(key)`: a copy of the dictionary without `key` (unchanged if it was absent).
+    /// The remaining entries keep their order.
     pub fn object_remove(
         arguments: &[EvalValue],
         _formula: &mut FormulaEngine,
@@ -8722,7 +9534,8 @@ use rand::{Rng, RngExt};
         Ok(EvalValue::Object(result.into()))
     }
 
-    //////// STRING METHODS \\\\\\\
+    // ---- String Methods ----
+    /// Methods of strings, called as `str.name(...)`: `upper`, `split`, `replace`, `fmt`, ...
     pub static STRING_METHODS: Lazy<IndexMap<Arc<str>, EvalValue>> = Lazy::new(|| {
         let mut map = IndexMap::new();
         build_dict(&mut map, "str", "len", string_len);
@@ -8743,6 +9556,11 @@ use rand::{Rng, RngExt};
         map
     });
 
+    /// Returns the method's receiver as a string.
+    ///
+    /// # Errors
+    ///
+    /// A type error naming the method `name` when the receiver is not a string.
     fn string_argument<'a>(name: &str, arguments: &'a [EvalValue]) -> Result<&'a Arc<str>> {
         match arguments.first() {
             Some(EvalValue::String(value)) => Ok(value),
@@ -8750,6 +9568,7 @@ use rand::{Rng, RngExt};
         }
     }
 
+    /// `str.len()`: the number of characters (Unicode scalar values, not bytes).
     pub fn string_len(
         arguments: &[EvalValue],
         _formula: &mut FormulaEngine,
@@ -8761,6 +9580,7 @@ use rand::{Rng, RngExt};
         ))
     }
 
+    /// `str.indexof(substring)`: the character position of the first occurrence, or `null`.
     pub fn string_indexof(
         arguments: &[EvalValue],
         _formula: &mut FormulaEngine,
@@ -8774,6 +9594,7 @@ use rand::{Rng, RngExt};
         Ok(indexof_str(value, needle))
     }
 
+    /// `str.lower()`: the string in lower case, following Unicode rules.
     pub fn string_lower(
         arguments: &[EvalValue],
         _formula: &mut FormulaEngine,
@@ -8785,6 +9606,7 @@ use rand::{Rng, RngExt};
         ))
     }
 
+    /// `str.upper()`: the string in upper case, following Unicode rules (`'ß'.upper() == 'SS'`).
     pub fn string_upper(
         arguments: &[EvalValue],
         _formula: &mut FormulaEngine,
@@ -8796,6 +9618,7 @@ use rand::{Rng, RngExt};
         ))
     }
 
+    /// `str.trim()`: the string without leading and trailing whitespace.
     pub fn string_trim(
         arguments: &[EvalValue],
         _formula: &mut FormulaEngine,
@@ -8811,6 +9634,9 @@ use rand::{Rng, RngExt};
         }))
     }
 
+    /// `str.replace(from, to)`: every occurrence of `from` replaced by `to`. An empty `from`
+    /// matches between every character and at both ends. When the result can grow, its size is
+    /// checked against the memory limit first.
     pub fn string_replace(
         arguments: &[EvalValue],
         formula: &mut FormulaEngine,
@@ -8838,6 +9664,8 @@ use rand::{Rng, RngExt};
         ))
     }
 
+    /// `str.split(separator)`: the pieces between occurrences of `separator`, including empty
+    /// pieces. `'a,,b'.split(',') == ['a', '', 'b']`.
     pub fn string_split(
         arguments: &[EvalValue],
         _formula: &mut FormulaEngine,
@@ -8856,6 +9684,7 @@ use rand::{Rng, RngExt};
         ))
     }
 
+    /// `str.startswith(prefix)`: whether the string starts with `prefix`.
     pub fn string_startswith(
         arguments: &[EvalValue],
         _formula: &mut FormulaEngine,
@@ -8869,6 +9698,7 @@ use rand::{Rng, RngExt};
         Ok(EvalValue::Bool(value.starts_with(prefix.as_ref())))
     }
 
+    /// `str.endswith(suffix)`: whether the string ends with `suffix`.
     pub fn string_endswith(
         arguments: &[EvalValue],
         _formula: &mut FormulaEngine,
@@ -8882,6 +9712,8 @@ use rand::{Rng, RngExt};
         Ok(EvalValue::Bool(value.ends_with(suffix.as_ref())))
     }
 
+    /// `str.capitalize()`: the string with its first character in upper case. The rest is left
+    /// unchanged (unlike Python, it is not lowered).
     pub fn string_capitalize(
         arguments: &[EvalValue],
         _formula: &mut FormulaEngine,
@@ -8896,6 +9728,8 @@ use rand::{Rng, RngExt};
         Ok(EvalValue::String(result.into()))
     }
 
+    /// `str.title()`: every whitespace-separated word with its first character in upper case.
+    /// Runs of whitespace are collapsed into single spaces.
     pub fn string_title(
         arguments: &[EvalValue],
         _formula: &mut FormulaEngine,
@@ -8916,6 +9750,9 @@ use rand::{Rng, RngExt};
         Ok(EvalValue::String(result.into()))
     }
 
+    /// `str.slug()`: an identifier-friendly version of the string: lower case, with every
+    /// character other than an ASCII letter or digit replaced by `_`
+    /// (`'Fire Bolt!'.slug() == 'fire_bolt_'`). Accented letters become `_` as well.
     pub fn string_slug(
         arguments: &[EvalValue],
         _formula: &mut FormulaEngine,
@@ -8936,6 +9773,12 @@ use rand::{Rng, RngExt};
         Ok(EvalValue::String(result.into()))
     }
 
+    /// `str.zfill(width)` or `str.zfill(width, fill)`: pads the string on the left with `fill`
+    /// (default `'0'`) to at least `width` characters. Longer strings are unchanged.
+    ///
+    /// # Errors
+    ///
+    /// Fails for a negative width or a fill that is not exactly one character.
     pub fn string_zfill(
         arguments: &[EvalValue],
         formula: &mut FormulaEngine,
@@ -8965,6 +9808,15 @@ use rand::{Rng, RngExt};
         Ok(EvalValue::String(result.into()))
     }
 
+    /// `text.fmt()` or `text.fmt(variables)`: expands `${...}` and `$name` substitutions in the
+    /// text, like [`FormulaEngine::format`]. The optional dictionary adds variables that shadow
+    /// the caller's. Substituted values are written in their `Display` form, so string values
+    /// appear in double quotes.
+    ///
+    /// # Errors
+    ///
+    /// Fails when an embedded formula fails, or when `variables` is not a dictionary with string
+    /// keys.
     pub fn string_fmt(arguments: &[EvalValue], formula: &mut FormulaEngine, env: &Env) -> Result<EvalValue> {
         let Some(EvalValue::String(fmtstr)) = arguments.get(0) else {
             bail!(Type, "The first argument to fmt must be a string.");
@@ -9005,7 +9857,9 @@ use rand::{Rng, RngExt};
         Ok(EvalValue::String(result.into()))
     }
 
-    //////// NUMBER METHODS \\\\\\\
+    // ---- Number Methods ----
+    /// Methods of integers, called as `n.name(...)`: `abs`, `pow`, `divmod`, the math
+    /// functions, ...
     pub static INT_METHODS: Lazy<IndexMap<Arc<str>, EvalValue>> = Lazy::new(|| {
         let mut map = IndexMap::new();
         build_dict(&mut map, "int", "abs", number_abs);
@@ -9053,6 +9907,8 @@ use rand::{Rng, RngExt};
         build_dict(&mut map, "int", "isclose", isclose);
         map
     });
+    /// Methods of floats, called as `x.name(...)`: `round`, `floor`, `isnan`, the math
+    /// functions, ...
     pub static FLOAT_METHODS: Lazy<IndexMap<Arc<str>, EvalValue>> = Lazy::new(|| {
         let mut map = IndexMap::new();
         build_dict(&mut map, "float", "round", number_round);
@@ -9097,6 +9953,7 @@ use rand::{Rng, RngExt};
         map
     });
 
+    /// Returns the method's receiver as an integer (strictly: floats are refused).
     fn int_argument(name: &str, arguments: &[EvalValue]) -> Result<i64> {
         match arguments.first() {
             Some(EvalValue::Int(value)) => Ok(*value),
@@ -9104,6 +9961,7 @@ use rand::{Rng, RngExt};
         }
     }
 
+    /// Returns the method's receiver as a float (strictly: integers are refused).
     fn float_argument(name: &str, arguments: &[EvalValue]) -> Result<f64> {
         match arguments.first() {
             Some(EvalValue::Float(value)) => Ok(*value),
@@ -9111,6 +9969,11 @@ use rand::{Rng, RngExt};
         }
     }
 
+    /// `abs(x)`, or `x.abs()`: the absolute value, keeping the type.
+    ///
+    /// # Errors
+    ///
+    /// Overflows for the smallest integer, whose absolute value does not fit.
     pub fn number_abs(
         arguments: &[EvalValue],
         _formula: &mut FormulaEngine,
@@ -9123,6 +9986,8 @@ use rand::{Rng, RngExt};
             _ => bail!(Type, "abs requires a number as its first argument"),
         }
     }
+    /// `x.sign()`: `-1`, `0` or `1` as an integer. For floats, `0.0` and `-0.0` give `1` and
+    /// `-1` (the sign bit), and NaN gives `0`.
     pub fn number_sign(
         arguments: &[EvalValue],
         _formula: &mut FormulaEngine,
@@ -9136,6 +10001,12 @@ use rand::{Rng, RngExt};
         }
     }
 
+    /// `x.clamp(low, high)`: `x` limited to the range between the bounds. The bounds may be
+    /// given in either order. Integers stay integers; any float makes the result a float.
+    ///
+    /// # Errors
+    ///
+    /// Fails when a value is NaN, or an integer cannot be converted to a float exactly.
     pub fn number_clamp(
         arguments: &[EvalValue],
         _formula: &mut FormulaEngine,
@@ -9214,6 +10085,8 @@ use rand::{Rng, RngExt};
             _ => bail!(Type, "clamp requires a numbers as arguments"),
         }
     }
+    /// `t.lerp(start, end)`: linear interpolation, `start + (end - start) * t`, as a float.
+    /// `t` is not clamped, so values outside `[0, 1]` extrapolate.
     pub fn number_lerp(
         arguments: &[EvalValue],
         _formula: &mut FormulaEngine,
@@ -9238,6 +10111,9 @@ use rand::{Rng, RngExt};
         Ok(EvalValue::Float(start + (end - start) * factor))
     }
 
+    /// `pow(base, exponent)` or `pow(base, exponent, modulo)`, or `x.pow(...)`: `base ** exponent`,
+    /// optionally reduced modulo `modulo` (integers only, computed without building the full
+    /// power).
     pub fn number_pow(
         arguments: &[EvalValue],
         _formula: &mut FormulaEngine,
@@ -9250,6 +10126,13 @@ use rand::{Rng, RngExt};
         power_values(&arguments[0], &arguments[1], modulo)
     }
 
+    /// `n.divmod(divisor)`: `[quotient, remainder]` of floor division, as in Python: the
+    /// quotient is rounded down and the remainder has the sign of the divisor, so
+    /// `(-7).divmod(2) == [-4, 1]`. See `tdivmod` for the truncating version.
+    ///
+    /// # Errors
+    ///
+    /// Fails for a zero divisor, or `i64::MIN` divided by `-1`.
     pub fn int_divmod(
         arguments: &[EvalValue],
         _formula: &mut FormulaEngine,
@@ -9299,6 +10182,12 @@ use rand::{Rng, RngExt};
             .into(),
         ))
     }
+    /// `n.rotr(shift)`: rotates the 64 bits of `n` right by `shift` places (bits leaving on the
+    /// right come back on the left).
+    ///
+    /// # Errors
+    ///
+    /// Fails for a negative shift.
     pub fn int_rotr(
         arguments: &[EvalValue],
         _formula: &mut FormulaEngine,
@@ -9316,6 +10205,11 @@ use rand::{Rng, RngExt};
         let result = value.rotate_right(shift as u32);
         Ok(EvalValue::Int(result))
     }
+    /// `n.rotl(shift)`: rotates the 64 bits of `n` left by `shift` places.
+    ///
+    /// # Errors
+    ///
+    /// Fails for a negative shift.
     pub fn int_rotl(
         arguments: &[EvalValue],
         _formula: &mut FormulaEngine,
@@ -9334,6 +10228,16 @@ use rand::{Rng, RngExt};
         Ok(EvalValue::Int(result))
     }
 
+    /// `round(x)`, `round(x, digits)`, or `x.round(...)`: rounds to `digits` decimal places
+    /// (default 0), with ties to even like Python (`round(2.5) == 2`).
+    ///
+    /// With `digits <= 0` the result is an integer; with positive `digits` it is a float. An
+    /// integer argument is returned unchanged but converted to a float.
+    ///
+    /// # Errors
+    ///
+    /// Fails for non-numeric values and for a number of digits so large that the scaling factor
+    /// overflows.
     pub fn number_round(
         arguments: &[EvalValue],
         _formula: &mut FormulaEngine,
@@ -9357,6 +10261,8 @@ use rand::{Rng, RngExt};
             Ok(EvalValue::Float(rounded))
         }
     }
+    /// `x.ceil()`: the smallest integer not less than `x`, as an integer. Integers are returned
+    /// unchanged. Floats outside the integer range saturate, and NaN gives `0`.
     pub fn number_ceil(
         arguments: &[EvalValue],
         _formula: &mut FormulaEngine,
@@ -9370,6 +10276,8 @@ use rand::{Rng, RngExt};
             float_argument("ceil", arguments)?.ceil() as i64
         ))
     }
+    /// `x.floor()`: the largest integer not greater than `x`, as an integer. Integers are
+    /// returned unchanged. Floats outside the integer range saturate, and NaN gives `0`.
     pub fn number_floor(
         arguments: &[EvalValue],
         _formula: &mut FormulaEngine,
@@ -9383,6 +10291,8 @@ use rand::{Rng, RngExt};
             float_argument("floor", arguments)?.floor() as i64
         ))
     }
+    /// `x.bits()`: the raw IEEE-754 bit pattern of a float, as an integer. Integers are returned
+    /// unchanged.
     pub fn number_bits(
         arguments: &[EvalValue],
         _formula: &mut FormulaEngine,
@@ -9395,6 +10305,7 @@ use rand::{Rng, RngExt};
         let value = float_argument("bits", arguments)?;
         Ok(EvalValue::Int(value.to_bits() as i64))
     }
+    /// `x.isnan()`: whether `x` is NaN. Always `false` for integers.
     pub fn number_isnan(
         arguments: &[EvalValue],
         _formula: &mut FormulaEngine,
@@ -9408,6 +10319,7 @@ use rand::{Rng, RngExt};
         };
         Ok(EvalValue::Bool(x.is_nan()))
     }
+    /// `x.isinf()`: whether `x` is `inf` or `-inf`. Always `false` for integers.
     pub fn number_isinf(
         arguments: &[EvalValue],
         _formula: &mut FormulaEngine,
@@ -9421,6 +10333,7 @@ use rand::{Rng, RngExt};
         };
         Ok(EvalValue::Bool(x.is_infinite()))
     }
+    /// `x.isfin()`: whether `x` is neither infinite nor NaN. Always `true` for integers.
     pub fn number_isfin(
         arguments: &[EvalValue],
         _formula: &mut FormulaEngine,
@@ -9434,6 +10347,7 @@ use rand::{Rng, RngExt};
         };
         Ok(EvalValue::Bool(x.is_finite()))
     }
+    /// `x.trunc()`: `x` rounded towards zero. Floats stay floats; integers are unchanged.
     pub fn number_trunc(
         arguments: &[EvalValue],
         _formula: &mut FormulaEngine,
@@ -9447,6 +10361,8 @@ use rand::{Rng, RngExt};
         };
         Ok(EvalValue::Float(x.trunc()))
     }
+    /// `x.fract()`: the fractional part of `x`, with the sign of `x` (`-1.25` gives `-0.25`).
+    /// `0.0` for integers.
     pub fn number_fract(
         arguments: &[EvalValue],
         _formula: &mut FormulaEngine,
@@ -9461,13 +10377,16 @@ use rand::{Rng, RngExt};
         Ok(EvalValue::Float(x.fract()))
     }
 
-    /////////// TYPE METHODS \\\\\\\\\\\\\
+    // ---- Type Methods ----
+    /// Methods of the `int` type value: `int.min()` and `int.max()`, the integer bounds.
     pub static T_INT_METHODS: Lazy<Arc<IndexMap<Arc<str>, EvalValue>>> = Lazy::new(|| {
         let mut map = IndexMap::new();
         build_dict(&mut map, "inttype", "min", t_int_min);
         build_dict(&mut map, "inttype", "max", t_int_max);
         Arc::new(map)
     });
+    /// Methods of the `float` type value: the constants `float.pi()`, `float.e()`,
+    /// `float.eps()`, `float.inf()`, `float.nan()`, `float.min()` and `float.max()`.
     pub static T_FLOAT_METHODS: Lazy<Arc<IndexMap<Arc<str>, EvalValue>>> = Lazy::new(|| {
         let mut map = IndexMap::new();
         build_dict(&mut map, "floattype", "pi", t_float_pi);
@@ -9479,31 +10398,39 @@ use rand::{Rng, RngExt};
         build_dict(&mut map, "floattype", "max", t_float_max);
         Arc::new(map)
     });
+    /// Methods of the `str` type value. None yet.
     pub static T_STR_METHODS: Lazy<Arc<IndexMap<Arc<str>, EvalValue>>> = Lazy::new(|| {
         let mut map = IndexMap::new();
         Arc::new(map)
     });
+    /// Methods of the `bool` type value. None yet.
     pub static T_BOOL_METHODS: Lazy<Arc<IndexMap<Arc<str>, EvalValue>>> = Lazy::new(|| {
         let mut map = IndexMap::new();
         Arc::new(map)
     });
+    /// Methods of the `list` type value: `list.gen(n, f)`.
     pub static T_LIST_METHODS: Lazy<Arc<IndexMap<Arc<str>, EvalValue>>> = Lazy::new(|| {
         let mut map = IndexMap::new();
         build_dict(&mut map, "listtype", "gen", t_list_gen);
         Arc::new(map)
     });
+    /// Methods of the `dict` type value. None yet.
     pub static T_DICT_METHODS: Lazy<Arc<IndexMap<Arc<str>, EvalValue>>> = Lazy::new(|| {
         let mut map = IndexMap::new();
         Arc::new(map)
     });
+    /// Methods of the null type. None yet.
     pub static T_NULL_METHODS: Lazy<Arc<IndexMap<Arc<str>, EvalValue>>> = Lazy::new(|| {
         let mut map = IndexMap::new();
         Arc::new(map)
     });
+    /// Methods of the `type` type value. None yet.
     pub static T_TYPE_METHODS: Lazy<Arc<IndexMap<Arc<str>, EvalValue>>> = Lazy::new(|| {
         let mut map = IndexMap::new();
         Arc::new(map)
     });
+    /// Registry of "static" methods, called on a type value rather than an instance
+    /// (`float.pi()`, `list.gen(...)`). The type value itself is passed as the first argument.
     pub static T_METHODS: Lazy<IndexMap<EvalType, Arc<IndexMap<Arc<str>, EvalValue>>>> = Lazy::new(|| {
         let mut map = IndexMap::new();
         map.insert(EvalType::Int, Arc::clone(&T_INT_METHODS));
@@ -9517,43 +10444,57 @@ use rand::{Rng, RngExt};
         map
     });
 
+    /// `float.pi()`: the constant π.
     pub fn t_float_pi(arguments: &[EvalValue], _engine: &mut FormulaEngine, _env: &Env) -> Result<EvalValue> {
         expect_arity("pi", arguments, 1)?;
         Ok(EvalValue::Float(std::f64::consts::PI))
     }
+    /// `float.e()`: Euler's number.
     pub fn t_float_e(arguments: &[EvalValue], _engine: &mut FormulaEngine, _env: &Env) -> Result<EvalValue> {
         expect_arity("e", arguments, 1)?;
         Ok(EvalValue::Float(std::f64::consts::E))
     }
+    /// `float.eps()`: the machine epsilon of floats.
     pub fn t_float_eps(arguments: &[EvalValue], _engine: &mut FormulaEngine, _env: &Env) -> Result<EvalValue> {
         expect_arity("eps", arguments, 1)?;
         Ok(EvalValue::Float(f64::EPSILON))
     }
+    /// `float.inf()`: positive infinity.
     pub fn t_float_inf(arguments: &[EvalValue], _engine: &mut FormulaEngine, _env: &Env) -> Result<EvalValue> {
         expect_arity("inf", arguments, 1)?;
         Ok(EvalValue::Float(f64::INFINITY))
     }
+    /// `float.nan()`: a NaN value.
     pub fn t_float_nan(arguments: &[EvalValue], _engine: &mut FormulaEngine, _env: &Env) -> Result<EvalValue> {
         expect_arity("nan", arguments, 1)?;
         Ok(EvalValue::Float(f64::NAN))
     }
+    /// `float.min()`: the most negative finite float (not the smallest positive one).
     pub fn t_float_min(arguments: &[EvalValue], _engine: &mut FormulaEngine, _env: &Env) -> Result<EvalValue> {
         expect_arity("min", arguments, 1)?;
         Ok(EvalValue::Float(f64::MIN))
     }
+    /// `float.max()`: the largest finite float.
     pub fn t_float_max(arguments: &[EvalValue], _engine: &mut FormulaEngine, _env: &Env) -> Result<EvalValue> {
         expect_arity("max", arguments, 1)?;
         Ok(EvalValue::Float(f64::MAX))
     }
+    /// `int.min()`: the smallest integer, `-2**63`.
     pub fn t_int_min(arguments: &[EvalValue], _engine: &mut FormulaEngine, _env: &Env) -> Result<EvalValue> {
         expect_arity("min", arguments, 1)?;
         Ok(EvalValue::Int(i64::MIN))
     }
+    /// `int.max()`: the largest integer, `2**63 - 1`.
     pub fn t_int_max(arguments: &[EvalValue], _engine: &mut FormulaEngine, _env: &Env) -> Result<EvalValue> {
         expect_arity("max", arguments, 1)?;
         Ok(EvalValue::Int(i64::MAX))
     }
     // TODO gen for lists
+    /// `list.gen(n, f)`: `[f(0), f(1), ..., f(n - 1)]`, like the global `genlist(n, f)`.
+    ///
+    /// # Errors
+    ///
+    /// Fails when `n` is negative or not an integer, `f` is not a function, or a call to `f` fails.
     pub fn t_list_gen(arguments: &[EvalValue], engine: &mut FormulaEngine, env: &Env) -> Result<EvalValue> {
         expect_arity("gen", arguments, 3)?;
         let EvalValue::Int(n) = arguments[1] else {
@@ -9571,6 +10512,13 @@ use rand::{Rng, RngExt};
         genlist(&arguments[1..], engine, env)
     }
 
+    /// Every built-in function, keyed by its unique built-in name: globals under their own
+    /// name (`sum`), methods as `{type}_{method}` (`list_sum`), type methods as
+    /// `{type}type_{method}` (`floattype_pi`).
+    ///
+    /// Used to restore built-ins when deserializing values ([`super::FunctionSerializer::Builtin`]).
+    /// A built-in registered by a host is not in it, so a value holding one cannot be
+    /// deserialized.
     pub static ALL_BUILTINS: Lazy<IndexMap<Arc<str>, EvalValue>> = Lazy::new(|| {
         let mut map = IndexMap::new();
         insert_registry(&mut map, &GLOBAL_ENV.vars);
