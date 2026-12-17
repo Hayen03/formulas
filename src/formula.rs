@@ -3202,7 +3202,7 @@ impl FormulaEngine {
     ///
     /// Propagates errors from calling the function.
     pub fn fmt_value(&mut self, value: &EvalValue, env: &Env) -> Result<Arc<str>> {
-        Ok(self.resolve_formula(value, env)?.display().into())
+        Ok(self.resolve_formula(value, env)?.display_raw().into())
     }
     /// Evaluates a stored formula: a function value is called with no arguments and its
     /// result returned; any other value is returned unchanged.
