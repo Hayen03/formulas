@@ -1835,8 +1835,6 @@ impl EvalValue {
         self.pretty_print_inner(0, true)
     }
     /// Renders the value as text for an end user: strings without quotes, at any depth.
-    ///
-    /// This is what string interpolation and `fmt` produce.
     pub fn display(&self) -> String {
         match self {
             EvalValue::Null => "null".to_string(),
