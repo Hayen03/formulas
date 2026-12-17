@@ -1929,7 +1929,7 @@ fn allocation_budget_is_per_evaluation() {
 
 fn engine_with_default_budget() -> FormulaEngine {
     let engine = FormulaEngine::new(Some(1));
-    assert_eq!(engine.get_max_alloc(), Some(DEFAULT_MAX_ALLOC));
+    assert_eq!(engine.get_max_alloc(), Some(FormulaEngine::DEFAULT_MAX_ALLOC));
     engine
 }
 /// Error messages show a short preview of a huge value without rendering all of it.
