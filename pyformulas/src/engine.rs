@@ -40,7 +40,7 @@ impl Engine {
             EnvInner::Owned { inner, .. } => &inner.bind(py).borrow().inner,
         };
         let result = self.inner.evalexpr(&expr.bind(py).borrow().compiled, env_ref)
-            .map_err(|err| PyValueError::new_err(err.to_string()))?;
+            .map_err(|err| PyValueError::new_err(format!("{:#}", err)))?;
         ev_to_py(py, result)
     }
 }

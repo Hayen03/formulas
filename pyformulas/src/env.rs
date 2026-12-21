@@ -39,7 +39,7 @@ impl Env {
                 let key: Arc<str> = Arc::from(key);
                 let val = crate::values::py_to_ev(py, val.unbind())?;
                 inner.insert(key, val)
-                    .map_err(|err| PyValueError::new_err(err.to_string()))?;
+                    .map_err(|err| PyValueError::new_err(format!("{:#}", err)))?;
             }
         }
         let inner = EnvInner::Owned{
@@ -58,7 +58,7 @@ impl Env {
                     let val = crate::values::py_to_ev(py, val.unbind())?;
                     Ok((key, val))
                 }).collect::<Result<IndexMap<_, _>, PyErr>>()?;
-                inner.bind(py).borrow_mut().inner.extend(&to_add).map_err(|err| PyValueError::new_err(err.to_string()))?;
+                inner.bind(py).borrow_mut().inner.extend(&to_add).map_err(|err| PyValueError::new_err(format!("{:#}", err)))?;
             }
         } else {
             return Err(PyValueError::new_err("Cannot add to a static environment"));

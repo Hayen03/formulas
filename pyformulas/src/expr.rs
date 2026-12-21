@@ -13,14 +13,14 @@ impl Expr {
     pub fn compile_expr(source: String) -> PyResult<Self> {
         match formulas::compile_expr(&source) {
             Ok(compiled) => Ok(Self { source, compiled }),
-            Err(err) => Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(format!("{:?}", err))),
+            Err(err) => Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(format!("{:#}", err))),
         }
     }
     #[staticmethod]
     pub fn compile_fmt(source: String) -> PyResult<Self> {
         match formulas::compile_fmt(&source) {
             Ok(compiled) => Ok(Self { source, compiled }),
-            Err(err) => Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(format!("{:?}", err))),
+            Err(err) => Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(format!("{:#}", err))),
         }
     }
 
