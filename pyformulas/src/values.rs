@@ -1,6 +1,6 @@
 use std::{sync::Arc};
 
-use pyo3::{IntoPyObjectExt, prelude::*, types::{PyDict, PyList, PyTuple, PyType}};
+use pyo3::{IntoPyObjectExt, prelude::*, types::{PyBool, PyDict, PyInt, PyList, PyTuple, PyType}};
 use indexmap::IndexMap;
 
 #[pyclass]
@@ -133,14 +133,20 @@ pub fn ev_to_py(py: Python<'_>, value: formulas::EvalValue) -> PyResult<Py<PyAny
 
 pub fn py_to_ev<'py>(py: Python<'py>, value: Py<PyAny>) -> PyResult<formulas::EvalValue> {
     let value = value.bind(py);
-    if let Ok(i) = value.extract::<i64>() {
-        Ok(formulas::EvalValue::Int(i))
+    if let Ok(b) = value.cast::<PyBool>() {
+        Ok(formulas::EvalValue::Bool(b.is_true()))
+    } else if let Ok(i) = value.cast::<PyInt>() {
+        if i.compare(i64::MAX)? == std::cmp::Ordering::Greater {
+            return Err(PyErr::new::<pyo3::exceptions::PyOverflowError, _>("Integer overflow"));
+        }
+        if i.compare(i64::MIN)? == std::cmp::Ordering::Less {
+            return Err(PyErr::new::<pyo3::exceptions::PyOverflowError, _>("Integer underflow"));
+        }
+        Ok(formulas::EvalValue::Int(i.extract()?))
     } else if let Ok(f) = value.extract::<f64>() {
         Ok(formulas::EvalValue::Float(f))
     } else if let Ok(s) = value.extract::<String>() {
         Ok(formulas::EvalValue::String(s.into()))
-    } else if let Ok(b) = value.extract::<bool>() {
-        Ok(formulas::EvalValue::Bool(b))
     } else if value.is_none() {
         Ok(formulas::EvalValue::Null)
     } else if let Ok(list) = value.extract::<Vec<Py<PyAny>>>() {
@@ -149,11 +155,11 @@ pub fn py_to_ev<'py>(py: Python<'py>, value: Py<PyAny>) -> PyResult<formulas::Ev
             vec.push(py_to_ev(py, item.clone_ref(py))?);
         }
         Ok(formulas::EvalValue::Array(vec.into()))
-    } else if let Ok(dict) = value.extract::<Vec<(Py<PyAny>, Py<PyAny>)>>() {
+    } else if let Ok(dict) = value.cast::<PyDict>() {
         let mut map = IndexMap::new();
         for (k, v) in dict.iter() {
-            let key = py_to_ev(py, k.clone_ref(py))?;
-            let val = py_to_ev(py, v.clone_ref(py))?;
+            let key = py_to_ev(py, k.unbind())?;
+            let val = py_to_ev(py, v.unbind())?;
             map.insert(formulas::EvalKey(key), val);
         }
         Ok(formulas::EvalValue::Object(map.into()))
