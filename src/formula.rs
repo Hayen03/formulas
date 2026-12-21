@@ -7347,8 +7347,8 @@ pub fn compile_fmt(formula: &str) -> Result<Expr> {
                     return Err(Error::UnclosedFormula)
                 }
                 // build the function from the parsed expression
-                let expr = &formula[start..pos - 1];
-                let tokens = Tokenizer::new(expr);
+                let expr = formula.chars().skip(start).take(pos - start - 1).collect::<String>();
+                let tokens = Tokenizer::new(&expr);
                 let parser = Parser::new(tokens.tokenize()?);
                 let expr = parser.parse()?;
                 let func = FormulaFunction {
