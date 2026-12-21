@@ -7320,8 +7320,8 @@ pub fn compile_fmt(formula: &str) -> Result<Expr> {
         let mut end = 0;
         let len = formula.chars().count();
         while pos + end < len {
-            let c = formula.chars().nth(pos).unwrap();
-            if c == '$' && formula.chars().nth(pos + 1) == Some('{') {
+            let c = formula.chars().nth(pos+end).unwrap();
+            if c == '$' && formula.chars().nth(pos + end + 1) == Some('{') {
                 if end > 0 {
                     let slice = formula.chars().skip(pos).take(end).collect::<String>();
                     parts.push(EvalValue::String(slice.into()));
@@ -7329,7 +7329,7 @@ pub fn compile_fmt(formula: &str) -> Result<Expr> {
                     end = 0;
                 }
                 // Skip the `${`
-                pos += 2;
+                pos += end + 2;
                 // Find the closing `}`
                 let mut brace_count = 1;
                 let start = pos;
