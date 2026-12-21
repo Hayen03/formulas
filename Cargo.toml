@@ -1,9 +1,15 @@
+[workspace]
+members = ["pyformulas"]
+
+[workspace.package]
+authors = ["Hayen"]
+
 [package]
 name = "formulas"
-authors = ["Hayen"]
-version = "1.0.0"
+authors.workspace = true
+version = "2.0.0"
 edition = "2024"
-description = "Engine for an embedded formula language."
+description = "Engine for an embedded formula language"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/Hayen03/formulas"
 readme = "./readme.md"

@@ -397,13 +397,26 @@ pub enum Error {
     },
     /// The joker `_` used outside of a partial application, or as a `$_` substitution.
     InvalidJoker,
+    InvalidIdentifier {
+        value: String,
+    },
+    /// An unclosed spliced formula in a format string, such as `${...` without a closing `}`.
+    UnclosedFormula,
     /// An error explicitly raised by the formula's `error` builtin.
     User(String),
+    MissingBuiltin {
+        name: String,
+        message: String,
+    },
     /// Wraps another error with a description of where it happened ("in function foo", "in
     /// argument 2", ...). [`Error::without_context`] strips these layers.
     Context {
         message: String,
         source: Box<Error>,
+    },
+    /// A miscellaneous error with a custom message.
+    Misc {
+        message: String,
     },
 }
 
@@ -540,10 +553,26 @@ impl Error {
             Error::InvalidJoker => {
                 "InvalidJoker"
             },
+            Error::InvalidIdentifier { value } => {
+                data.insert(EvalKey("value".into()), EvalValue::String(value.clone().into()));
+                "InvalidIdentifier"
+            },
+            Error::UnclosedFormula => {
+                "UnclosedFormula"
+            },
+            Error::MissingBuiltin { name, message } => {
+                data.insert(EvalKey("name".into()), EvalValue::String(name.clone().into()));
+                data.insert(EvalKey("message".into()), EvalValue::String(message.clone().into()));
+                "MissingBuiltin"
+            },
             Error::Context { message: _, source } => {
                 data.insert(EvalKey("source".into()), source.to_dict());
                 "Context"
             },
+            Error::Misc { message } => {
+                data.insert(EvalKey("message".into()), EvalValue::String(message.clone().into()));
+                "Misc"
+            }
         };
         dict.insert(EvalKey("kind".into()), EvalValue::String(kind.into()));
         dict.insert(EvalKey("msg".into()), EvalValue::String(self.to_string().into()));
@@ -620,7 +649,20 @@ impl fmt::Display for Error {
                 f,
                 "Invalid use of joker"
             )?,
+            Self::InvalidIdentifier { value } => write!(
+                f,
+                "Invalid identifier: `{value}`"
+            )?,
+            Self::UnclosedFormula => write!(
+                f,
+                "Unclosed spliced formula: missing closing `}}`"
+            )?,
+            Self::MissingBuiltin { name, message } => write!(
+                f,
+                "Missing builtin `{name}`: {message}"
+            )?,
             Self::Context { message, .. } => f.write_str(message)?,
+            Self::Misc { message } => write!(f, "Error: {message}")?,
         }
         if f.alternate() {
             if let Some(source) = self.source() {

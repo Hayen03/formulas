@@ -1,0 +1,21 @@
+[package]
+name = "pyformulas"
+authors.workspace = true
+version = "0.1.0"
+edition = "2024"
+description = "Python bindings for a formula engine"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/Hayen03/formulas"
+readme = "./readme.md"
+rust-version = "1.87"
+documentation = "https://hayen.ca/docs/formulas/formulas/index.html"
+keywords = ["engine", "formula"]
+
+[lib]
+name = "pyformulas"
+crate-type = ["cdylib"]
+
+[dependencies]
+pyo3 = { version = "0.30", features = ["extension-module", "py-clone"] }
+formulas = { path = "../" }
+indexmap = {version="2",features=["serde"]}

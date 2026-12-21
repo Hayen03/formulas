@@ -11,7 +11,7 @@ use rand::{Rng, SeedableRng, RngExt};
 use rand_chacha::ChaCha8Rng;
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use serde::de::{Error as DeError};
 use std::sync::LazyLock as Lazy;
@@ -1220,6 +1220,17 @@ impl EvalValue {
                             diagnostic_arguments(arguments)
                         )
                     }),
+                Function::Deferred(name) => {
+                    let builtin = formula.find_builtin(name)?;
+                    formula
+                        .with_call_frame(name.clone(), |formula| builtin(arguments, formula, env))
+                        .with_context(|| {
+                            format!(
+                                "Call to builtin `{name}` failed with {}",
+                                diagnostic_arguments(arguments)
+                            )
+                        })
+                },
                 Function::User(function) => {
                     let name: Arc<str> = format!(
                         "fn({})",
@@ -2021,26 +2032,36 @@ impl<'a> Env<'a> {
     }
 
     /// Creates an environment by cloning an existing map of evaluated values.
-    pub fn from_index_map(values: &IndexMap<Arc<str>, EvalValue>) -> Env<'static> {
-        Env {
+    /// Returns an error if any of the keys are not valid identifiers.
+    pub fn from_index_map(values: &IndexMap<Arc<str>, EvalValue>) -> Result<Env<'static>> {
+        Ok(Env {
             parent: Vec::new(),
             vars: Arc::from(
                 values
                     .iter()
-                    .map(|(key, value)| (key.clone(), value.clone()))
-                    .collect::<IndexMap<_, _>>(),
+                    .map(|(key, value)| {
+                        if !is_identifier(key) {
+                            Err(Error::InvalidIdentifier { value: key.to_string() })
+                        } else {
+                            Ok((key.clone(), value.clone()))
+                        }
+                    })
+                    .collect::<Result<IndexMap<_, _>>>()?,
             ),
             origins: Arc::new(IndexMap::new()),
-        }
+        })
     }
 
     /// Creates an owned environment that shares an existing immutable value map.
-    pub fn from_arc(values: Arc<IndexMap<Arc<str>, EvalValue>>) -> Env<'static> {
-        Env {
+    pub fn from_arc(values: Arc<IndexMap<Arc<str>, EvalValue>>) -> Result<Env<'static>> {
+        if let Some(key) = values.keys().find(|key| !is_identifier(key)) {
+            return Err(Error::InvalidIdentifier { value: key.to_string() });
+        }
+        Ok(Env {
             parent: Vec::new(),
             vars: values,
             origins: Arc::new(IndexMap::new()),
-        }
+        })
     }
 
     /// Takes an owned snapshot and marks every visible binding as an engine global.
@@ -2057,21 +2078,32 @@ impl<'a> Env<'a> {
         globals
     }
     /// Creates a local binding, replacing any existing binding even when the value is equal.
-    pub fn insert(&mut self, key: impl Into<Arc<str>>, value: EvalValue) {
+    pub fn insert(&mut self, key: impl Into<Arc<str>>, value: EvalValue) -> Result<()> {
         let key: Arc<str> = key.into();
+        if !is_identifier(&key) {
+            return Err(Error::InvalidIdentifier { value: key.to_string() });
+        }
         let inner = Arc::make_mut(&mut self.vars);
         inner.insert(key.clone(), value);
         Arc::make_mut(&mut self.origins).shift_remove(key.as_ref());
+        Ok(())
     }
 
     /// Extends this environment with values from another environment.
-    pub fn extend(&mut self, values: &IndexMap<Arc<str>, EvalValue>) {
+    pub fn extend(&mut self, values: &IndexMap<Arc<str>, EvalValue>) -> Result<()> {
         let inner = Arc::make_mut(&mut self.vars);
         let origins = Arc::make_mut(&mut self.origins);
+        // Validate all keys before inserting any values.
+        for key in values.keys() {
+            if !is_identifier(key) {
+                return Err(Error::InvalidIdentifier { value: key.to_string() });
+            }
+        }
         for (key, value) in values {
             inner.insert(key.clone(), value.clone());
             origins.shift_remove(key.as_ref());
         }
+        Ok(())
     }
 
     /// Returns the value bound to `key`, or `None` when the name is undefined.
@@ -2195,6 +2227,42 @@ impl<'a> Env<'a> {
             }
         }
         self
+    }
+
+    fn iter(&self) -> EnvIterator<'_> {
+        let mut sources = vec![self.vars.iter()];
+        for parent in &self.parent {
+            sources.push(parent.vars.iter());
+        }
+        EnvIterator {
+            visited: BTreeSet::new(),
+            sources,
+        }
+    }
+}
+
+struct EnvIterator<'a> {
+    visited: BTreeSet<&'a str>,
+    sources: Vec<indexmap::map::Iter<'a, Arc<str>, EvalValue>>,
+}
+
+impl<'a> Iterator for EnvIterator<'a> {
+    type Item = (&'a Arc<str>, &'a EvalValue);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            if self.sources.is_empty() {
+                return None;
+            }
+            let current = &mut self.sources[0];
+            if let Some((key, value)) = current.next() {
+                if self.visited.insert(key.as_ref()) {
+                    return Some((key, value));
+                }
+            } else {
+                self.sources.remove(0);
+            }
+        }
     }
 }
 
@@ -2345,7 +2413,8 @@ impl BindingPattern {
     fn bind(&self, value: EvalValue, env: &mut Env) -> Result<()> {
         match self {
             Self::Name(name) if name != "_" => {
-                env.insert(name.as_str(), value);
+                // can discard the result as we know the name is a valid identifier.
+                let _ = env.insert(name.as_str(), value);
             }
             Self::List(patterns) => {
                 let EvalValue::Array(values) = &value else {
@@ -2378,7 +2447,8 @@ impl BindingPattern {
                     if let Self::Rest { rest: name } = pattern {
                         let end = index + values.len() - required;
                         if name != "_" {
-                            env.insert(name.as_str(), EvalValue::Array(values[index..end].into()));
+                            // can discard the result as we know the name is a valid identifier.
+                            let _ = env.insert(name.as_str(), EvalValue::Array(values[index..end].into()));
                         }
                         index = end;
                     } else {
@@ -2568,13 +2638,15 @@ pub enum Function {
     /// A function implemented in Rust, with the name it is registered under. The name is what
     /// gets serialized and shown in errors.
     Builtin(Arc<str>, Arc<BuiltinFn>),
+    /// A deserialized builtin with just the name it was registered under. Finds the associated builtin at runtime.
+    Deferred(Arc<str>),
 }
 /// Writes `<closure source>` for user functions and `<builtin name>` for built-ins.
 impl std::fmt::Display for Function {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::User(closure) => write!(f, "<{}>", closure),
-            Self::Builtin(name, _) => write!(f, "<builtin {}>", name),
+            Self::Builtin(name, _) | Self::Deferred(name) => write!(f, "<builtin {}>", name),
         }
     }
 }
@@ -2584,7 +2656,7 @@ impl std::fmt::Debug for Function {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::User(closure) => write!(f, "User({:?})", closure),
-            Self::Builtin(name, _) => write!(f, "Builtin({})", name),
+            Self::Builtin(name, _) | Self::Deferred(name) => write!(f, "Builtin({})", name),
         }
     }
 }
@@ -2596,6 +2668,9 @@ impl PartialEq for Function {
         match (self, other) {
             (Self::User(left), Self::User(right)) => left == right,
             (Self::Builtin(keyl, _left), Self::Builtin(keyr, _right)) => keyl == keyr,
+            (Self::Deferred(keyl), Self::Deferred(keyr)) => keyl == keyr,
+            (Self::Builtin(keyl, _), Self::Deferred(keyr)) => keyl == keyr,
+            (Self::Deferred(keyl), Self::Builtin(keyr, _)) => keyl == keyr,
             _ => false,
         }
     }
@@ -2615,6 +2690,7 @@ impl From<&Function> for FunctionSerializer {
         match function {
             Function::User(closure) => Self::User(FormulaClosureSerializer::from(closure)),
             Function::Builtin(name, _) => Self::Builtin(name.to_string()),
+            Function::Deferred(name) => Self::Builtin(name.to_string()),
         }
     }
 }
@@ -2630,23 +2706,7 @@ impl TryFrom<FunctionSerializer> for Function {
         match serializer {
             FunctionSerializer::User(closure) => Ok(Self::User(closure.try_into()?)),
             FunctionSerializer::Builtin(name) => {
-                let name: Arc<str> = name.into();
-                let function = builtins::ALL_BUILTINS
-                    .get(name.as_ref())
-                    .ok_or_else(|| Error::InvalidBuiltin {
-                        name: name.to_string(), reason: "Builtin function not found".into(),
-                    })?;
-                let EvalValue::Func(func) = function else {
-                    return Err(Error::InvalidBuiltin {
-                        name: name.to_string(), reason: "Builtin function was not a function".into(),
-                    });
-                };
-                let Function::Builtin(name, ptr) = func.as_ref() else {
-                    return Err(Error::InvalidBuiltin {
-                        name: name.to_string(), reason: "Builtin function was not a builtin".into(),
-                    });
-                };
-                Ok(Self::Builtin(name.clone(), ptr.clone()))
+                Ok(Function::Deferred(Arc::from(name)))
             }
         }
     }
@@ -3664,7 +3724,8 @@ impl FormulaEngine {
             }
         }
 
-        let captured_env = Env::from_arc(captures);
+        // can unwrap as captures were validated when the closure was created.
+        let captured_env = Env::from_arc(captures).unwrap();
         // Globals are placed before the remaining caller environment. A local value that
         // shadowed one of them at closure creation was captured and therefore still wins.
         let globals = self.globals.clone();
@@ -3672,7 +3733,8 @@ impl FormulaEngine {
             .with_parent(&captured_env)
             .with_parent(&globals)
             .with_parent(env);
-        local_env.insert("args", EvalValue::Array(arguments.to_vec().into()));
+        // can discard the result as we know "args" is a valid identifier.
+        let _ = local_env.insert("args", EvalValue::Array(arguments.to_vec().into()));
         if let Some(parameters) = &function.parameters {
             for (parameter, value) in parameters.iter().zip(arguments.iter()) {
                 parameter.bind(value.clone(), &mut local_env)
@@ -3738,6 +3800,47 @@ impl FormulaEngine {
             })
             .collect()
     }
+
+    /// Finds a builtin function by name in the global environment.
+    /// Returns an error if the builtin is missing or not defined.
+    fn find_builtin(&self, name: &str) -> Result<Arc<dyn Fn(&[EvalValue], &mut FormulaEngine, &Env) -> Result<EvalValue>>> {
+        for (_, builtin) in self.globals.iter() {
+            match builtin {
+                EvalValue::Func(f) => {
+                    match f.as_ref() {
+                        Function::Builtin(builtin_name, code) if builtin_name.as_ref() == name => {
+                            return Ok(code.clone());
+                        },
+                        Function::Deferred(builtin_name) if builtin_name.as_ref() == name => {
+                            return Err(Error::MissingBuiltin { name: name.to_string(), message: "The builtin exists but is not defined".into() });
+                        },
+                        _ => {},
+                    }
+                },
+                _ => {},
+            }
+        }
+        Err(Error::MissingBuiltin { name: name.to_string(), message: "The builtin does not exist".into() })
+    }
+}
+
+/// Checks if the given string is a valid identifier, consisting only of word characters (not starting with a digit) and is non-empty.
+fn is_identifier(s: &str) -> bool {
+    if s.is_empty() {
+        return false;
+    }
+    if s.chars().next().map_or(false, |c| c.is_ascii_digit()) {
+        return false;
+    }
+    for c in s.chars() {
+        if !is_word(c) {
+            return false;
+        }
+    }
+    if is_reserved_binding(s) {
+        return false;
+    }
+    true
 }
 
 /// Estimates the length of `value`'s text form (`Display`, `repr` or `display`),
@@ -7204,6 +7307,85 @@ fn is_reserved_binding(name: &str) -> bool {
     )
 }
 
+/// Compiles a formula format string into an expression delimited with `${...}`. If the string is a full formula, return simply that expression.
+/// If the string is text with spliced expressions, splits it into a list of strings and functions that produce the spliced values, and end with a call to `list.fmt` to format the final output.
+pub fn compile_fmt(formula: &str) -> Result<Expr> {
+    if let Some(expr) = fully_wrapped_formula(formula) {
+        let tokens = Tokenizer::new(expr);
+        let parser = Parser::new(tokens.tokenize()?);
+        parser.parse()
+    } else {
+        let mut parts: Vec<EvalValue> = Vec::new();
+        let mut pos = 0;
+        let mut end = 0;
+        let len = formula.chars().count();
+        while pos + end < len {
+            let c = formula.chars().nth(pos).unwrap();
+            if c == '$' && formula.chars().nth(pos + 1) == Some('{') {
+                if end > 0 {
+                    let slice = formula.chars().skip(pos).take(end).collect::<String>();
+                    parts.push(EvalValue::String(slice.into()));
+                    pos += end;
+                    end = 0;
+                }
+                // Skip the `${`
+                pos += 2;
+                // Find the closing `}`
+                let mut brace_count = 1;
+                let start = pos;
+                while pos < len && brace_count > 0 {
+                    let ch = formula.chars().nth(pos).unwrap();
+                    if ch == '{' {
+                        brace_count += 1;
+                    } else if ch == '}' {
+                        brace_count -= 1;
+                    }
+                    pos += 1;
+                }
+                // test if the formula inside `${...}` is incomplete
+                if brace_count > 0 {
+                    return Err(Error::UnclosedFormula)
+                }
+                // build the function from the parsed expression
+                let expr = &formula[start..pos - 1];
+                let tokens = Tokenizer::new(expr);
+                let parser = Parser::new(tokens.tokenize()?);
+                let expr = parser.parse()?;
+                let func = FormulaFunction {
+                    parameters: None,
+                    body: Arc::new(expr),
+                };
+                let closure = FormulaClosure::without_captures(func);
+                let func = EvalValue::Func(Arc::new(Function::User(closure)));
+                parts.push(func);
+            } else {
+                end += 1;
+            }
+        }
+        if end > 0 {
+            let slice = formula.chars().skip(pos).take(end).collect::<String>();
+            parts.push(EvalValue::String(slice.into()));
+        }
+        // assemble the final expression from the collected parts
+        let list = EvalValue::Array(parts.into());
+        Ok(Expr::Call(
+            Arc::new(Expr::Get(
+                Arc::new(Expr::Literal(list)),
+                "fmt".into(),
+            )),
+            Arc::from([]),
+        ))
+    }
+}
+
+/// Compiles a formula string into an abstract syntax tree (`Expr`).
+/// Returns an error if the formula contains syntax errors.
+pub fn compile_expr(formula: &str) -> Result<Expr> {
+    let tokens = Tokenizer::new(formula);
+    let parser = Parser::new(tokens.tokenize()?);
+    parser.parse()
+}
+
 #[allow(unused)]
 pub mod builtins {
     use std::{cmp::Ordering, sync::Arc};
@@ -7587,7 +7769,7 @@ use rand::{Rng, RngExt};
                     _ => bail!(Type, "eval requires a dictionary with string keys"),
                 }
             }
-            Env::from_index_map(&map)
+            Env::from_index_map(&map)?
         } else {
             Env::new()
         };
@@ -9325,20 +9507,37 @@ use rand::{Rng, RngExt};
         Ok(arguments.get(2).cloned().unwrap_or(EvalValue::Null))
     }
     /// Iter through a list of values, transforming each values into a str. If a value is a func, it is evaluated with no arguments.
+    /// The second argument can be a dict (with string keys) providing additional environment variables for formatting.
     pub fn array_fmt(
         arguments: &[EvalValue],
         formula: &mut FormulaEngine,
         env: &Env,
     ) -> Result<EvalValue> {
-        expect_arity("fmt", arguments, 1)?;
+        expect_arity_between("fmt", arguments.len(), 1, 2)?;
         let EvalValue::Array(values) = &arguments[0] else {
             bail!(Type, "fmt requires a list as its first argument")
         };
+        let env_dict = match arguments.get(1) {
+            Some(EvalValue::Object(d)) => {
+                let mut dict = IndexMap::new();
+                for (k, v) in d.iter() {
+                    match &k.0 {
+                        EvalValue::String(key) => {
+                            dict.insert(key.clone(), v.clone());
+                        },
+                        other => bail!(Type, "fmt requires string keys in the dictionary, got {:?}", other),
+                    }
+                }
+                Env::from_arc(Arc::new(dict))?
+            },
+            Some(_) => bail!(Type, "fmt requires a dictionary as its second argument"),
+            None => Env::default(),
+        }.with_parent(env);
         let mut formatted = formula.try_vec(values.len())?;
         for value in values.iter() {
             let formatted_value = match value {
                 EvalValue::Func(_) => {
-                    let value = value.clone().call(&[], formula, env)?;
+                    let value = value.clone().call(&[], formula, &env_dict)?;
                     formula.charge_text(&value)?;
                     value.display_raw()
                 }
@@ -9942,7 +10141,7 @@ use rand::{Rng, RngExt};
                         _ => bail!(Type, "fmt environment keys must be strings"),
                     }
                 }
-                Env::from_index_map(&map).with_parent(env)
+                Env::from_index_map(&map)?.with_parent(env)
             },
             Some(_) => bail!(Type, "The environment for fmt must be a dictionary."),
         };

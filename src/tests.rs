@@ -12,7 +12,7 @@ fn type_names_are_literals_and_type_returns_types() {
     let mut env = Env::new();
     for name in ["bool", "int", "float", "str", "list", "dict", "func", "type"] {
         let expected = EvalValue::Type(EvalType::from_name(name).unwrap());
-        env.insert(name, EvalValue::Int(99));
+        let _ = env.insert(name, EvalValue::Int(99));
         let ast = Parser::new(Tokenizer::new(name).tokenize().unwrap()).parse().unwrap();
         assert_eq!(ast, Expr::Literal(expected.clone()));
         assert_eq!(engine.evaluate(name, &env).unwrap(), expected);
@@ -116,7 +116,7 @@ fn types_preserve_identity_ordering_and_serialization() {
 fn type_values_survive_closures_and_legacy_builtin_loading() {
     let mut engine = engine();
     let mut env = Env::new();
-    env.insert("int", EvalValue::Int(99));
+    let _ = env.insert("int", EvalValue::Int(99));
     let closure = engine.evaluate("fn x -> int(x)", &env).unwrap();
     let EvalValue::Func(function) = &closure else { panic!("expected function") };
     let Function::User(function) = function.as_ref() else { panic!("expected user function") };
@@ -142,7 +142,7 @@ fn type_values_survive_closures_and_legacy_builtin_loading() {
 fn jokers_are_expressions_but_cannot_be_evaluated() {
     let mut engine = engine();
     let mut env = Env::new();
-    env.insert("_", EvalValue::Int(42));
+    let _ = env.insert("_", EvalValue::Int(42));
     for source in [
         "_", "1 + _", "_ + 1", "-_", "not _", "[_]", "{'a': _}",
         "[1][_]", "[1][_:]", "_(1)", "(fn x -> x)(_)",
@@ -367,10 +367,10 @@ fn pattern_failures_report_shape_and_syntax_errors() {
 fn pattern_bindings_preserve_closure_scope() {
     let mut engine = engine();
     let mut env = Env::new();
-    env.insert("head", EvalValue::Int(100));
-    env.insert("tail", EvalValue::Int(200));
-    env.insert("offset", EvalValue::Int(10));
-    env.insert("rows", engine.evaluate("[[1, 2, 3]]", &Env::new()).unwrap());
+    let _ = env.insert("head", EvalValue::Int(100));
+    let _ = env.insert("tail", EvalValue::Int(200));
+    let _ = env.insert("offset", EvalValue::Int(10));
+    let _ = env.insert("rows", engine.evaluate("[[1, 2, 3]]", &Env::new()).unwrap());
     let closure = engine.evaluate(
         "fn -> [head + tail.sum() + offset for [head, *tail] in rows]", &env,
     ).unwrap();
@@ -791,7 +791,7 @@ fn keyword_operands_preserve_scope_precedence_and_expression_boundaries() {
 
     let mut engine = engine();
     let mut env = Env::new();
-    env.insert("x", EvalValue::Int(10));
+    let _ = env.insert("x", EvalValue::Int(10));
     assert_eq!(engine.evaluate("x + let x = 2, y = x + 1 for x * y", &env).unwrap(), EvalValue::Int(16));
     assert_eq!(env.get("x"), Some(&EvalValue::Int(10)));
     assert!(env.get("y").is_none());
@@ -839,8 +839,8 @@ fn arithmetic_and_floor_division() {
 fn python_ternary_and_membership() {
     let mut engine = engine();
     let mut env = Env::new();
-    env.insert("chance", EvalValue::Int(3));
-    env.insert(
+    let _ = env.insert("chance", EvalValue::Int(3));
+    let _ = env.insert(
         "traits",
         EvalValue::Array(vec![EvalValue::String("danger".into())].into()),
     );
@@ -1060,7 +1060,7 @@ fn hash_hex_literals_reject_invalid_digits_and_overflow() {
 fn bitwise_operators_and_radix_literals() {
     let mut engine = engine();
     let mut env = Env::new();
-    env.insert("flags", EvalValue::Int(5));
+    let _ = env.insert("flags", EvalValue::Int(5));
 
     assert_eq!(
         engine.evaluate("0xF0 & 0b10101100", &env).unwrap(),
@@ -1113,7 +1113,7 @@ fn user_defined_functions() {
     let functions = {
         let mut env = Env::new();
         for (name, value) in functions {
-            env.insert(name, EvalValue::Func(
+            let _ = env.insert(name, EvalValue::Func(
                 Function::User(
                     FormulaClosure::without_captures(value)
                 ).into()
@@ -1123,7 +1123,7 @@ fn user_defined_functions() {
     };
     let mut engine = FormulaEngine::new(Some(1)).with_globals(functions);
     let mut env = Env::new();
-    env.insert("prefix", EvalValue::String("Status: ".into()));
+    let _ = env.insert("prefix", EvalValue::String("Status: ".into()));
 
     assert_eq!(
         engine.evaluate("advance_status('ready')", &env).unwrap(),
@@ -1155,7 +1155,7 @@ fn user_function_recursion_is_bounded() {
     let functions = {
         let mut env = Env::new();
         for (name, value) in functions {
-            env.insert(name, EvalValue::Func(
+            let _ = env.insert(name, EvalValue::Func(
                 Function::User(
                     FormulaClosure::without_captures(value)
                 ).into()
@@ -1176,10 +1176,10 @@ fn builtin_and_mixed_recursion_share_the_call_limit() {
     }
 
     let mut env = Env::new();
-    env.insert("source", "eval(source)".into());
-    env.insert("formatted", "${eval(formatted)}".into());
+    let _ = env.insert("source", "eval(source)".into());
+    let _ = env.insert("formatted", "${eval(formatted)}".into());
     let (name, function) = EvalValue::func("reenter", reenter);
-    env.insert(name, function);
+    let _ = env.insert(name, function);
     let mut engine = engine().with_max_rec(8);
     for (source, frame) in [
         ("eval(source)", "eval"),
@@ -1201,7 +1201,7 @@ fn builtin_and_mixed_recursion_share_the_call_limit() {
 #[test]
 fn try_catches_recursive_eval_and_releases_call_frames() {
     let mut env = Env::new();
-    env.insert("source", "eval(source)".into());
+    let _ = env.insert("source", "eval(source)".into());
     let mut engine = engine().with_max_rec(4);
     for _ in 0..2 {
         assert_eq!(
@@ -1248,7 +1248,7 @@ fn sequential_callbacks_do_not_accumulate_call_depth() {
 fn anonymous_functions_are_first_class_values() {
     let mut engine = engine();
     let mut env = Env::new();
-    env.insert("offset", EvalValue::Int(3));
+    let _ = env.insert("offset", EvalValue::Int(3));
     assert_eq!(
         engine
             .evaluate("(fn value -> value + offset)(4, 99)", &env)
@@ -1297,7 +1297,7 @@ fn nested_call_errors_keep_value_reason_and_context_chain() {
 fn unknown_name_errors_list_visible_bindings() {
     let mut engine = engine();
     let mut env = Env::new();
-    env.insert("settings", EvalValue::Null);
+    let _ = env.insert("settings", EvalValue::Null);
     let error = engine.evaluate("setings", &env).unwrap_err();
     let report = format!("{error:#}");
 
@@ -1342,10 +1342,10 @@ fn nested_functions_capture_outer_bindings() {
 fn closures_capture_only_referenced_lexical_values() {
     let mut engine = engine();
     let mut creation_env = Env::new();
-    creation_env.insert("used", EvalValue::Int(4));
-    creation_env.insert("unused", EvalValue::Int(99));
-    creation_env.insert("label", EvalValue::String("original".into()));
-    creation_env.insert("settings", engine.evaluate("{'enabled': true}", &Env::new()).unwrap());
+    let _ = creation_env.insert("used", EvalValue::Int(4));
+    let _ = creation_env.insert("unused", EvalValue::Int(99));
+    let _ = creation_env.insert("label", EvalValue::String("original".into()));
+    let _ = creation_env.insert("settings", engine.evaluate("{'enabled': true}", &Env::new()).unwrap());
     let closure = engine
         .evaluate("fn value -> [value, used, label, settings]", &creation_env)
         .unwrap();
@@ -1357,9 +1357,9 @@ fn closures_capture_only_referenced_lexical_values() {
     );
 
     let mut call_env = Env::new();
-    call_env.insert("used", EvalValue::Int(100));
-    call_env.insert("label", EvalValue::String("replacement".into()));
-    call_env.insert("settings", EvalValue::Null);
+    let _ = call_env.insert("used", EvalValue::Int(100));
+    let _ = call_env.insert("label", EvalValue::String("replacement".into()));
+    let _ = call_env.insert("settings", EvalValue::Null);
     let expected = engine.evaluate("[7, 4, 'original', {'enabled': true}]", &Env::new()).unwrap();
     for env in [&call_env, &Env::new()] {
         assert_eq!(closure.clone().call(&[EvalValue::Int(7)], &mut engine, env).unwrap(), expected);
@@ -1370,12 +1370,12 @@ fn closures_capture_only_referenced_lexical_values() {
 fn closures_keep_snapshots_and_resolve_unbound_names() {
     let mut engine = engine();
     let mut creation_env = Env::new();
-    creation_env.insert("current", EvalValue::Int(3));
+    let _ = creation_env.insert("current", EvalValue::Int(3));
     let snapshot = engine.evaluate("let saved = current for fn -> saved", &creation_env).unwrap();
     let dynamic = engine.evaluate("fn -> current", &Env::new()).unwrap();
     let mut call_env = Env::new();
-    call_env.insert("current", EvalValue::Int(8));
-    call_env.insert("saved", EvalValue::Int(99));
+    let _ = call_env.insert("current", EvalValue::Int(8));
+    let _ = call_env.insert("saved", EvalValue::Int(99));
     assert_eq!(snapshot.call(&[], &mut engine, &call_env).unwrap(), EvalValue::Int(3));
     assert_eq!(dynamic.clone().call(&[], &mut engine, &call_env).unwrap(), EvalValue::Int(8));
     assert!(matches!(
@@ -1388,7 +1388,7 @@ fn closures_keep_snapshots_and_resolve_unbound_names() {
 fn serialized_closures_preserve_definition_and_captures() {
     let mut engine = engine();
     let mut env = Env::new();
-    env.insert("offset", EvalValue::Int(5));
+    let _ = env.insert("offset", EvalValue::Int(5));
     let EvalValue::Func(function) = engine.evaluate("fn value -> value + offset", &env).unwrap()
         else { panic!("expected a function") };
     let json = serde_json::to_value(FunctionSerializer::from(function.as_ref())).unwrap();
@@ -1408,10 +1408,10 @@ fn binding_origins_survive_environment_merges() {
     let mut local_values = IndexMap::new();
     local_values.insert("x".into(), EvalValue::Int(1));
     local_values.insert("local_only".into(), EvalValue::Int(2));
-    let local = Env::from_index_map(&local_values);
+    let local = Env::from_index_map(&local_values).unwrap();
     let mut global = Env::new();
-    global.insert("x", EvalValue::Int(1));
-    global.insert("engine_only", EvalValue::Int(3));
+    let _ = global.insert("x", EvalValue::Int(1));
+    let _ = global.insert("engine_only", EvalValue::Int(3));
     let global = global.into_engine_globals();
 
     for merged in [
@@ -1459,14 +1459,14 @@ fn binding_origins_survive_environment_merges() {
 #[test]
 fn assigning_equal_values_creates_local_bindings() {
     let values = IndexMap::from([("x".into(), EvalValue::Int(1))]);
-    let global = Env::from_index_map(&values).into_engine_globals();
+    let global = Env::from_index_map(&values).unwrap().into_engine_globals();
     for operation in 0..4 {
         let mut local = global.clone();
         match operation {
-            0 => local.insert("x", EvalValue::Int(1)),
-            1 => local.extend(&values),
-            2 => local = local.expand(Env::from_index_map(&values)),
-            3 => local = local.expand(Env::from_arc(Arc::new(values.clone()))),
+            0 => { let _ = local.insert("x", EvalValue::Int(1)); },
+            1 => { let _ = local.extend(&values); },
+            2 => local = local.expand(Env::from_index_map(&values).unwrap()),
+            3 => local = local.expand(Env::from_arc(Arc::new(values.clone())).unwrap()),
             _ => unreachable!(),
         }
         assert_eq!(local.get_binding("x").unwrap().1, BindingOrigin::Local);
@@ -1475,7 +1475,7 @@ fn assigning_equal_values_creates_local_bindings() {
             BindingOrigin::EngineGlobal
         );
     }
-    let local = Env::from_index_map(&values);
+    let local = Env::from_index_map(&values).unwrap();
     assert_eq!(
         global
             .merged(&local)
@@ -1496,7 +1496,7 @@ fn closures_distinguish_globals_from_lexical_shadows() {
 
     let shadow = engine.evaluate("fn values -> 99", &env).unwrap();
     let mut shadow_env = Env::new();
-    shadow_env.insert("sum", shadow);
+    let _ = shadow_env.insert("sum", shadow);
     let captured_sum = engine
         .evaluate("fn -> sum([1, 2, 3])", &shadow_env)
         .unwrap();
@@ -1511,17 +1511,17 @@ fn closures_distinguish_globals_from_lexical_shadows() {
     );
 
     let mut initial_globals = Env::new();
-    initial_globals.insert("scale", EvalValue::Int(2));
+    let _ = initial_globals.insert("scale", EvalValue::Int(2));
     engine = engine.with_globals(initial_globals.with_parent(&GLOBAL_ENV));
     let global_scale = engine.evaluate("fn -> scale", &Env::new()).unwrap();
 
     // Even an equal-valued local binding is a lexical shadow.
     let mut local_env = Env::new();
-    local_env.insert("scale", EvalValue::Int(2));
+    let _ = local_env.insert("scale", EvalValue::Int(2));
     let captured_scale = engine.evaluate("fn -> scale", &local_env).unwrap();
 
     let mut current_globals = Env::new();
-    current_globals.insert("scale", EvalValue::Int(3));
+    let _ = current_globals.insert("scale", EvalValue::Int(3));
     engine = engine.with_globals(current_globals.with_parent(&GLOBAL_ENV));
     assert_eq!(global_scale.call(&[], &mut engine, &local_env).unwrap(), EvalValue::Int(3));
     assert_eq!(captured_scale.call(&[], &mut engine, &Env::new()).unwrap(), EvalValue::Int(2));
@@ -1596,8 +1596,8 @@ fn formula_substitution_detection() {
 fn formatting_and_escaped_dollar() {
     let mut engine = engine();
     let mut env = Env::new();
-    env.insert("name", EvalValue::String("Violet".into()));
-    env.insert("count", EvalValue::Int(7));
+    let _ = env.insert("name", EvalValue::String("Violet".into()));
+    let _ = env.insert("count", EvalValue::Int(7));
     assert_eq!(
         engine
             .format("$name has ${count + 1} items and $$3.".into(), &env)
@@ -1611,11 +1611,11 @@ fn formatting_and_escaped_dollar() {
 fn list_expressions_and_comprehensions() {
     let mut engine = engine();
     let mut env = Env::new();
-    env.insert(
+    let _ = env.insert(
         "nums",
         EvalValue::Array(vec![EvalValue::Int(1), EvalValue::Int(2), EvalValue::Int(3)].into()),
     );
-    env.insert(
+    let _ = env.insert(
         "pairs",
         EvalValue::Array(
             vec![
@@ -1679,7 +1679,7 @@ fn list_reducer_methods() {
 fn let_expressions_are_scoped_and_sequential() {
     let mut engine = engine();
     let mut env = Env::new();
-    env.insert("x", EvalValue::Int(20));
+    let _ = env.insert("x", EvalValue::Int(20));
     assert_eq!(
         engine
             .evaluate("let x = 2, y = x + 3 for x * y", &env)
@@ -1704,7 +1704,7 @@ fn dictionary_expressions_and_comprehensions() {
     numbers.insert(EvalKey("one".into()), EvalValue::Int(1));
     numbers.insert(EvalKey("two".into()), EvalValue::Int(2));
     let mut env = Env::new();
-    env.insert("nums", EvalValue::Object(numbers.into()));
+    let _ = env.insert("nums", EvalValue::Object(numbers.into()));
 
     let mut expected_merge = IndexMap::new();
     expected_merge.insert(EvalKey("a".into()), EvalValue::Int(3));
@@ -1998,4 +1998,19 @@ fn without_the_tracker_memory_is_cumulative() {
     let mut engine = FormulaEngine::new(Some(1));
     engine.evaluate("len(range(1000))", &Env::new()).unwrap();
     assert!(engine.allocated() >= 1000 * size_of::<EvalValue>());
+}
+
+#[test]
+fn env_rejects_invalid_identifiers() {
+    let mut env = Env::new();
+    let error = env.insert("1invalid", EvalValue::Int(42)).unwrap_err();
+    assert!(matches!(error.without_context(), Error::InvalidIdentifier { .. }), "{error:#}");
+    let error = env.insert("invalid-char!", EvalValue::Int(42)).unwrap_err();
+    assert!(matches!(error.without_context(), Error::InvalidIdentifier { .. }), "{error:#}");
+    let error = env.insert("", EvalValue::Int(42)).unwrap_err();
+    assert!(matches!(error.without_context(), Error::InvalidIdentifier { .. }), "{error:#}");
+    let error = env.insert("hello world", EvalValue::Int(42)).unwrap_err();
+    assert!(matches!(error.without_context(), Error::InvalidIdentifier { .. }), "{error:#}");
+    let error = env.insert("if", EvalValue::Int(42)).unwrap_err();
+    assert!(matches!(error.without_context(), Error::InvalidIdentifier { .. }), "{error:#}");
 }

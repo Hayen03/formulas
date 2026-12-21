@@ -68,8 +68,8 @@ let formula = FormulaEngine::new(None).with_globals(env.with_parent(&GLOBAL_ENV)
 
 Formulas can describe far more data and work than they spell out: `range(10**12)` or `'x' * 10**12` are a few characters long, and so is a recursive function that branches at every call. So that a formula fails with an error instead of exhausting the host, each top-level evaluation has two limits. Both reset at the next `evaluate`, `evalexpr`, `format` or function call made from outside an evaluation, and both can be turned off with `None`.
 
-- **Memory**, 128 MiB by default (`DEFAULT_MAX_ALLOC`). Every operation that can build a value larger than its inputs checks the size of what it is about to build *before* allocating it, and fails with `Error::AllocationLimit` past the limit.
-- **Steps**, ten million by default (`DEFAULT_MAX_STEPS`). Evaluating an expression node, entering a function, or rolling one die each cost a step. Past the limit, evaluation fails with `Error::StepLimit`.
+- **Memory**, The default limit is 128MB (`DEFAULT_MAX_ALLOC`), but it is turned off at creation. Every operation that can build a value larger than its inputs checks the size of what it is about to build *before* allocating it, and fails with `Error::AllocationLimit` past the limit.
+- **Steps**, ten million by default (`DEFAULT_MAX_STEPS`), but it is turned off at creation. Evaluating an expression node, entering a function, or rolling one die each cost a step. Past the limit, evaluation fails with `Error::StepLimit`.
 
 ```rust
 let engine = FormulaEngine::new(None)
