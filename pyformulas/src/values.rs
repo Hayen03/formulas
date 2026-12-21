@@ -11,7 +11,7 @@ pub struct Type {
 #[pymethods]
 impl Type {
     pub fn __str__(&self) -> PyResult<String> {
-        Ok(format!("{:?}", self.inner))
+        Ok(self.inner.name().to_string())
     }
     pub fn __repr__(&self) -> PyResult<String> {
         Ok(format!("{:?}", self.inner))
@@ -42,6 +42,13 @@ impl Type {
         } else {
             return false;
         }
+    }
+
+    pub fn __hash__(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        self.inner.hash(&mut hasher);
+        hasher.finish()
     }
 
     #[classattr]
