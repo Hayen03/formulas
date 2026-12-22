@@ -409,7 +409,7 @@ pub enum Error {
         message: String,
     },
     /// An allocation was attempted when allocations are forbidden by the engine.
-    ForbiddenAllocation,
+    ForbiddenAllocation(Option<&'static str>),
     /// Wraps another error with a description of where it happened ("in function foo", "in
     /// argument 2", ...). [`Error::without_context`] strips these layers.
     Context {
@@ -562,7 +562,10 @@ impl Error {
             Error::UnclosedFormula => {
                 "UnclosedFormula"
             },
-            Error::ForbiddenAllocation => {
+            Error::ForbiddenAllocation(msg) => {
+                if let Some(msg) = msg {
+                    data.insert(EvalKey("message".into()), EvalValue::String((*msg).into()));
+                }
                 "ForbiddenAllocation"
             },
             Error::MissingBuiltin { name, message } => {
@@ -666,9 +669,10 @@ impl fmt::Display for Error {
                 f,
                 "Missing builtin `{name}`: {message}"
             )?,
-            Self::ForbiddenAllocation => write!(
+            Self::ForbiddenAllocation(msg) => write!(
                 f,
-                "Allocation attempted when allocations are forbidden by the engine"
+                "Allocation attempted when allocations are forbidden by the engine{}",
+                msg.map_or("".into(), |m| format!(": {m}"))
             )?,
             Self::Context { message, .. } => f.write_str(message)?,
             Self::Misc { message } => write!(f, "Error: {message}")?,
