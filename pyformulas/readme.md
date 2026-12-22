@@ -125,7 +125,7 @@ def advantage(a, b):
     return max(a, b)
 
 engine = Engine(globals={"advantage": Function.wrap("advantage", advantage)})
-engine.eval("advantage(3, max(1, 7))")     # 7: built-ins are still available
+engine.eval("advantage(3, max(1, 7))")
 ```
 
 - Arguments arrive as Python values, and the return value is converted back (see [Values](#values)).
@@ -151,16 +151,3 @@ engine.eval("advantage(3, max(1, 7))")     # 7: built-ins are still available
 - **`Function`** values returned by a formula (`engine.eval("max")`) can't be called from Python, but they can be passed back into a formula: `engine.eval("f(1, 2)", f=f)`.
 - **`Type`** values compare equal to the matching `Type` constant (`Type.INT`, `Type.FLOAT`, `Type.STRING`, `Type.BOOL`, `Type.NULL`, `Type.LIST`, `Type.DICT`, `Type.FUNC`, `Type.TYPE`) and to the matching Python type: `engine.eval("int") == int` is `True`.
 - **Other Python objects** raise `TypeError: Unsupported type`.
-
-## Errors
-
-| Exception | When |
-|---|---|
-| `ValueError` | Syntax errors, evaluation errors (unknown name, wrong type, division by zero, a resource limit reached, ...), an invalid variable name, or an exception raised in a wrapped function. The message includes the full context, e.g. ``Call `range`: Call to builtin `range` failed with ...``. |
-| `OverflowError` | A Python `int` that doesn't fit in 64 bits. |
-| `TypeError` | An unsupported Python value, an `env` that isn't an `Env` or `dict`, or a write to `Env.builtins`. |
-| `KeyError` | `env[name]` for a name that isn't defined. |
-
-## License
-
-MIT or Apache-2.0, at your option.
