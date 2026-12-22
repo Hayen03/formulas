@@ -1,0 +1,140 @@
+"""Python bindings for `formulas`, a sandboxed expression language for tabletop tools."""
+
+from typing import Callable, ClassVar, Dict, List, Optional, Tuple, Union
+
+from typing_extensions import TypeAlias, final
+
+__all__ = ["Expr", "Type", "Function", "Env", "Engine"]
+
+_Value: TypeAlias = Union[
+    None, bool, int, float, str, List["_Value"], Dict["_Value", "_Value"], "Function", "Type"
+]
+"""A value returned by a formula. Exists only for type checkers."""
+
+_ValueIn: TypeAlias = Union[
+    None,
+    bool,
+    int,
+    float,
+    str,
+    List["_ValueIn"],
+    Tuple["_ValueIn", ...],
+    Dict["_ValueIn", "_ValueIn"],
+    "Function",
+    "Type",
+]
+"""A value accepted by a formula. Tuples become lists; ints must fit in 64 bits.
+Exists only for type checkers."""
+
+_Scope: TypeAlias = Union["Env", Dict[str, _ValueIn]]
+"""Variables for an evaluation: an `Env` or a dict. Exists only for type checkers."""
+
+@final
+class Env:
+    """Variables, plus parents searched in order when a name is missing (like `ChainMap`).
+
+    Parents are fixed at creation. Variables can change, and children see the changes.
+    """
+
+    builtins: ClassVar[Env]
+    """The built-in functions, as a read-only scope. Writing to it raises `TypeError`."""
+
+    def __new__(cls, *parents: _Scope, **vars: _ValueIn) -> Env:
+        """Create a scope with the given parents and variables.
+
+        Raises `ValueError` if a variable name is not a valid identifier.
+        """
+    def child(self, vars: Optional[Dict[str, _ValueIn]] = None, **kwargs: _ValueIn) -> Env:
+        """Create a new scope with this one as its only parent."""
+    def update(self, vars: Optional[Dict[str, _ValueIn]] = None, **kwargs: _ValueIn) -> None:
+        """Set variables in this scope only."""
+    @property
+    def parents(self) -> List[Env]:
+        """The parents, in lookup order."""
+    def __getitem__(self, key: str, /) -> _Value:
+        """Look `key` up through the parents. Raises `KeyError` if it is not defined."""
+    def __setitem__(self, key: str, value: _ValueIn, /) -> None:
+        """Set a variable in this scope only."""
+    def __contains__(self, key: str, /) -> bool:
+        """Whether `key` is defined here or in a parent."""
+
+@final
+class Engine:
+    """Evaluates formulas. Owns the random generator, the globals and the resource limits."""
+
+    def __new__(
+        cls,
+        seed: Optional[int] = None,
+        *,
+        globals: Optional[_Scope] = None,
+        builtins: bool = True,
+        max_steps: Optional[int] = None,
+        max_mem: Optional[int] = None,
+        max_rec: Optional[int] = None,
+    ) -> Engine:
+        """Create an engine.
+
+        - `seed`: seed for dice and random functions; `None` seeds from the OS.
+        - `globals`: variables visible to every evaluation, copied now.
+        - `builtins`: put the built-in functions behind `globals`.
+        - `max_steps`, `max_mem` (bytes): limits per evaluation; `None` or `0` means none.
+        - `max_rec`: maximum depth of nested function calls (default 32).
+        """
+    def eval(self, expr: Union[str, Expr], env: Optional[_Scope] = None, **vars: _ValueIn) -> _Value:
+        """Evaluate a formula and return its value.
+
+        Keyword arguments are added in a scope on top of `env`.
+        Raises `ValueError` for syntax and evaluation errors.
+        """
+    def fmt(self, expr: Union[str, Expr], env: Optional[_Scope] = None, **vars: _ValueIn) -> str:
+        """Evaluate text with `${...}` substitutions and return the result.
+
+        Keyword arguments are added in a scope on top of `env`.
+        Raises `ValueError` for syntax and evaluation errors.
+        """
+
+@final
+class Expr:
+    """A parsed formula, to evaluate many times without parsing it again."""
+
+    @property
+    def source(self) -> str:
+        """The source text."""
+    @staticmethod
+    def compile_expr(source: str) -> Expr:
+        """Parse a formula. Raises `ValueError` on a syntax error."""
+    @staticmethod
+    def compile_fmt(source: str) -> Expr:
+        """Parse text with `${...}` substitutions. Raises `ValueError` on a syntax error."""
+
+@final
+class Function:
+    """A formula function: a built-in, a formula closure or a wrapped Python callable.
+
+    It cannot be called from Python, but it can be passed back into a formula.
+    """
+
+    @staticmethod
+    def wrap(name: str, f: Callable[..., _ValueIn]) -> Function:
+        """Make `f` callable from formulas.
+
+        `name` is shown in error messages. An exception raised by `f` ends the
+        evaluation with a `ValueError`.
+        """
+
+@final
+class Type:
+    """A formula type such as `int`. Equal to its constant and to the matching Python type."""
+
+    INT: ClassVar[Type]
+    FLOAT: ClassVar[Type]
+    STRING: ClassVar[Type]
+    BOOL: ClassVar[Type]
+    NULL: ClassVar[Type]
+    LIST: ClassVar[Type]
+    DICT: ClassVar[Type]
+    FUNC: ClassVar[Type]
+    TYPE: ClassVar[Type]
+
+    def __eq__(self, other: object, /) -> bool: ...
+    def __hash__(self) -> int: ...
