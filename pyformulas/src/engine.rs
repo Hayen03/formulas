@@ -1,7 +1,7 @@
-use pyo3::{exceptions::PyValueError, prelude::*, types::PyDict};
+use pyo3::{prelude::*, types::PyDict};
 use typed_arena::Arena;
 
-use crate::{env::Env, expr::Expr, values::ev_to_py};
+use crate::{env::Env, errors::to_py_err, expr::Expr, values::ev_to_py};
 
 #[pyclass]
 pub struct Engine {
@@ -76,7 +76,7 @@ impl Engine {
         let env = scope.get().materialize(py, &arena);
         let result = if let Ok(source) = expr.extract::<&str>() {
             let expr = formulas::compile_expr(source)
-                .map_err(|err| PyValueError::new_err(format!("{err:#}")))?;
+                .map_err(|err| to_py_err(py, err))?;
             self.inner.evalexpr(&expr, env)
         } else {
             let expr = expr.cast::<Expr>()?;
@@ -86,7 +86,7 @@ impl Engine {
                 self.inner.evalexpr_noalloc(&expr.borrow().compiled, env)
             }
         };
-        ev_to_py(py, result.map_err(|err| PyValueError::new_err(format!("{err:#}")))?)
+        ev_to_py(py, result.map_err(|err| to_py_err(py, err))?)
     }
 
     /// `fmt(expr, env=None, **vars)`: `expr` is a `str` or a compiled `Expr`;
@@ -112,7 +112,7 @@ impl Engine {
         let env = scope.get().materialize(py, &arena);
         let result = if let Ok(source) = expr.extract::<&str>() {
             let expr = formulas::compile_fmt(source)
-                .map_err(|err| PyValueError::new_err(format!("{err:#}")))?;
+                .map_err(|err| to_py_err(py, err))?;
             self.inner.evalexpr(&expr, env)
         } else {
             let expr = expr.cast::<Expr>()?;
@@ -121,7 +121,7 @@ impl Engine {
             } else {
                 self.inner.evalexpr_noalloc(&expr.borrow().compiled, env)
             }
-        }.map_err(|err| PyValueError::new_err(format!("{err:#}")))?;
+        }.map_err(|err| to_py_err(py, err))?;
         Ok(result.display_raw())
     }
 }

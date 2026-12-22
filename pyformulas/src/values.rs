@@ -93,12 +93,12 @@ impl Function {
                     .iter()
                     .map(|arg| ev_to_py(py, arg.clone()))
                     .collect::<PyResult<Vec<_>>>()
-                    .map_err(|err| formulas::Error::Misc { message: err.to_string() })?;
+                    .map_err(crate::errors::from_py_err)?;
                 let py_args = PyTuple::new(py, py_args)
-                    .map_err(|err| formulas::Error::Misc { message: err.to_string() })?;
+                    .map_err(crate::errors::from_py_err)?;
                 let result = f.call1(py, py_args)
-                    .map_err(|err| formulas::Error::Misc { message: err.to_string() })?;
-                py_to_ev(py, result).map_err(|err| formulas::Error::Misc { message: err.to_string() })
+                    .map_err(crate::errors::from_py_err)?;
+                py_to_ev(py, result).map_err(crate::errors::from_py_err)
             })
         };
         let func = formulas::Function::Builtin(Arc::from(name), Arc::new(inner));

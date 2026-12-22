@@ -68,7 +68,7 @@ engine.eval("round", scene)                # 2: `scene` is unchanged
 | `env.parents` | The list of parents. It can't change after creation, so cycles are impossible. |
 | `Env.builtins` | The built-in functions, as a read-only scope. Setting a variable in it raises `TypeError`. |
 
-Variable names must be valid identifiers. Anything else raises `ValueError`.
+Variable names must be valid identifiers. Anything else raises `FormulaError` (see [Errors](#errors)).
 
 ## Engine
 
@@ -93,7 +93,7 @@ Engine(seed=None, *, globals=None, builtins=True, max_steps=None, max_mem=None, 
 
 ```python
 engine = Engine(max_steps=1_000_000, max_mem=16 * 1024 * 1024)
-engine.eval("range(10**9)")    # ValueError: ... Memory limit exceeded: ...
+engine.eval("range(10**9)")    # FormulaLimitError: ... Memory limit exceeded: ...
 ```
 
 ## Compiling once
@@ -112,7 +112,7 @@ str(damage)                                # '2d6 + strength', the source text
 repr(damage)                               # the parsed tree
 ```
 
-Compiling checks the syntax, so `compile_expr` is also a quick way to validate a formula. A syntax error raises `ValueError`.
+Compiling checks the syntax, so `compile_expr` is also a quick way to validate a formula. A syntax error raises `FormulaSyntaxError`.
 
 ## Python functions
 
@@ -130,8 +130,35 @@ engine.eval("advantage(3, max(1, 7))")
 
 - Arguments arrive as Python values, and the return value is converted back (see [Values](#values)).
 - `name` is shown in error messages. Use the same name as the variable.
-- An exception raised by the function ends the evaluation with a `ValueError` whose message includes the original exception, e.g. `ZeroDivisionError: division by zero`.
+- An exception raised by the function ends the evaluation, and `eval` or `fmt` raises that same exception again: a `ZeroDivisionError` stays a `ZeroDivisionError`. On Python 3.11 and later, a note on the exception says where in the formula it happened. A formula's `try` catches it, with the kind `"Host"`.
 - Wrapped functions don't count against `max_steps` or `max_mem`.
+
+## Errors
+
+Formula errors raise `FormulaError`, or one of its subclasses:
+
+| Exception | Raised for |
+|---|---|
+| `FormulaError` | Any formula error. A subclass of `ValueError`. |
+| `FormulaSyntaxError` | A formula that can't be parsed. |
+| `FormulaLimitError` | An evaluation stopped by `max_steps`, `max_mem` or `max_rec`. |
+| `ForbiddenAllocationError` | An evaluation with `allow_alloc=False` that needed memory. A subclass of `FormulaLimitError`. |
+| `FormulaUserError` | An error raised by the formula itself, with `error(...)`. |
+
+Each exception describes the error without parsing its message:
+
+```python
+from pyformulas import FormulaError
+
+try:
+    engine.eval("[1, 2, 3][5]")
+except FormulaError as error:
+    error.kind       # 'IndexOutOfBounds', the same kind a formula's `try` handler sees
+    error.data       # {'index': 5, 'length': 3}: details that depend on the kind
+    error.message    # the message, without the context
+    error.context    # where it happened, outermost first
+    str(error)       # the context, then the message
+```
 
 ## Values
 

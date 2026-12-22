@@ -1,5 +1,7 @@
 use pyo3::prelude::*;
 
+use crate::errors::to_py_err;
+
 #[pyclass]
 pub struct Expr {
     #[pyo3(get)]
@@ -10,17 +12,17 @@ pub struct Expr {
 #[pymethods]
 impl Expr {
     #[staticmethod]
-    pub fn compile_expr(source: String) -> PyResult<Self> {
+    pub fn compile_expr(py: Python<'_>, source: String) -> PyResult<Self> {
         match formulas::compile_expr(&source) {
             Ok(compiled) => Ok(Self { source, compiled }),
-            Err(err) => Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(format!("{:#}", err))),
+            Err(err) => Err(to_py_err(py, err)),
         }
     }
     #[staticmethod]
-    pub fn compile_fmt(source: String) -> PyResult<Self> {
+    pub fn compile_fmt(py: Python<'_>, source: String) -> PyResult<Self> {
         match formulas::compile_fmt(&source) {
             Ok(compiled) => Ok(Self { source, compiled }),
-            Err(err) => Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(format!("{:#}", err))),
+            Err(err) => Err(to_py_err(py, err)),
         }
     }
 

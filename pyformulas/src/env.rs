@@ -1,6 +1,6 @@
 use std::sync::{Arc, RwLock};
 
-use pyo3::{exceptions::{PyKeyError, PyTypeError, PyValueError}, prelude::*, types::{PyDict, PyTuple}};
+use pyo3::{exceptions::{PyKeyError, PyTypeError}, prelude::*, types::{PyDict, PyTuple}};
 use typed_arena::Arena;
 
 use crate::values::{ev_to_py, py_to_ev};
@@ -25,7 +25,7 @@ impl Env {
             return Err(PyTypeError::new_err("this environment is read-only"));
         }
         self.vars.write().unwrap().insert(key, value)
-            .map_err(|err| PyValueError::new_err(format!("{err:#}")))
+            .map_err(|err| Python::attach(|py| crate::errors::to_py_err(py, err)))
     }
 
     fn insert_dict(&self, py: Python<'_>, dict: &Bound<'_, PyDict>) -> PyResult<()> {

@@ -521,6 +521,45 @@ pub enum Error {
     Misc {
         message: String,
     },
+    /// An error raised by the host's own code, such as a Python exception raised by a
+    /// function the host registered. Kept as is, so the host can recover it with
+    /// [`HostError::downcast_ref`] once the evaluation fails.
+    Host(HostError),
+}
+
+/// A host error carried through an evaluation. Cloning shares it.
+///
+/// Two host errors are equal only when they are the same error.
+#[derive(Clone, Debug)]
+pub struct HostError(Arc<dyn StdError + Send + Sync>);
+
+impl HostError {
+    /// Wraps a host error.
+    pub fn new(error: impl StdError + Send + Sync + 'static) -> Self {
+        Self(Arc::new(error))
+    }
+
+    /// The wrapped error.
+    pub fn get(&self) -> &(dyn StdError + Send + Sync + 'static) {
+        self.0.as_ref()
+    }
+
+    /// The wrapped error, if it has type `T`.
+    pub fn downcast_ref<T: StdError + 'static>(&self) -> Option<&T> {
+        self.0.downcast_ref::<T>()
+    }
+}
+
+impl PartialEq for HostError {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl fmt::Display for HostError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(&self.0, f)
+    }
 }
 
 impl Error {
@@ -688,6 +727,10 @@ impl Error {
                 data.insert(EvalKey("message".into()), EvalValue::String(message.clone().into()));
                 "Misc"
             }
+            Error::Host(error) => {
+                data.insert(EvalKey("message".into()), EvalValue::String(error.to_string().into()));
+                "Host"
+            }
         };
         dict.insert(EvalKey("kind".into()), EvalValue::String(kind.into()));
         dict.insert(EvalKey("msg".into()), EvalValue::String(self.to_string().into()));
@@ -803,6 +846,9 @@ impl fmt::Display for Error {
             )?,
             Self::Context { message, .. } => f.write_str(message)?,
             Self::Misc { message } => write!(f, "Error: {message}")?,
+            // The host error is shown here rather than listed as a `source`, so that the
+            // alternate format does not print it twice.
+            Self::Host(error) => write!(f, "{error}")?,
         }
         if f.alternate() {
             if let Some(source) = self.source() {
