@@ -1369,7 +1369,8 @@ impl EvalValue {
             (Self::Float(a), Self::Float(b)) => Ok(Self::Float(a * b)),
             (Self::Int(a), Self::Float(b)) => Ok(Self::Float((*a as f64) * b)),
             (Self::Float(a), Self::Int(b)) => Ok(Self::Float(a * (*b as f64))),
-            (Self::String(a), Self::Int(b)) => {
+            (Self::String(a), Self::Int(b)) 
+            | (Self::Int(b), Self::String(a)) => {
                 if *b < 0 {
                     bail!(InvalidArgument,
                         "Cannot multiply {} by {}: a string repetition count cannot be negative",
@@ -1383,21 +1384,8 @@ impl EvalValue {
                     Ok(Self::String((*a).repeat(*b as usize).into()))
                 }
             }
-            (Self::Int(a), Self::String(b)) => {
-                if *a < 0 {
-                    bail!(InvalidArgument,
-                        "Cannot multiply {} by {}: a string repetition count cannot be negative",
-                        self.diagnostic(),
-                        other.diagnostic()
-                    );
-                }
-                if *a == 1 {
-                    Ok(Self::String(b.clone()))
-                } else {
-                    Ok(Self::String((*b).repeat(*a as usize).into()))
-                }
-            }
-            (Self::Array(arr), Self::Int(b)) => {
+            (Self::Array(arr), Self::Int(b))
+            | (Self::Int(b), Self::Array(arr)) => {
                 if *b < 0 {
                     bail!(InvalidArgument,
                         "Cannot multiply {} by {}: an array repetition count cannot be negative",
@@ -1408,20 +1396,14 @@ impl EvalValue {
                 if *b == 1 {
                     Ok(Self::Array(arr.clone()))
                 } else {
-                    Ok(Self::Array(arr.iter().cloned().cycle().take(arr.len() * (*b as usize)).collect()))
-                }
-            },
-            (Self::Int(b), Self::Array(arr)) => {
-                if *b < 0 {
-                    bail!(InvalidArgument,
-                        "Cannot multiply {} by {}: an array repetition count cannot be negative",
-                        self.diagnostic(),
-                        other.diagnostic()
-                    );
-                }
-                if *b == 1 {
-                    Ok(Self::Array(arr.clone()))
-                } else {
+                    let n = arr.len() as u128 * (*b as u128);
+                    if n > usize::MAX as u128 {
+                        bail!(InvalidArgument,
+                            "Cannot multiply {} by {}: resulting array would be too large",
+                            self.diagnostic(),
+                            other.diagnostic()
+                        );
+                    }
                     Ok(Self::Array(arr.iter().cloned().cycle().take(arr.len() * (*b as usize)).collect()))
                 }
             },
@@ -3156,14 +3138,12 @@ impl FormulaEngine {
     /// scope. Errors are wrapped with the formula's source text for context.
     fn evaluate_inner(&mut self, expression: &str, env: &Env) -> Result<EvalValue> {
         let expression = full_formula(expression).unwrap_or(expression);
-        let expression: Arc<str> = Arc::from(strip_formula_dollars(expression));
-        let ast = {
-            let tokens = Tokenizer::new(&expression)
-                .tokenize()
-                .with_context(|| format!("Lexical error in formula '{expression}'"))?;
-            let ast = Parser::new(tokens).parse().with_context(|| format!("Syntax error in formula '{expression}'"))?;
-            ast
-        };
+        let expression = strip_formula_dollars(expression);
+        let tokens = Tokenizer::new(&expression)
+            .tokenize()
+            .with_context(|| format!("Lexical error in formula '{expression}'"))?;
+        let ast = Parser::new(tokens).parse().with_context(|| format!("Syntax error in formula '{expression}'"))?;
+    
         
         let globals = self.globals.clone();
         let env = env.clone().with_parent(&globals);
@@ -3837,7 +3817,12 @@ impl FormulaEngine {
             | (BinaryOperator::Multiply, EvalValue::Int(count), EvalValue::String(text)) if *count > 1 => {
                 let count = usize::try_from(*count).unwrap_or(usize::MAX);
                 self.charge_alloc(text.len().saturating_mul(count))
-            }
+            },
+            (BinaryOperator::Multiply, EvalValue::Array(a), EvalValue::Int(count))
+            | (BinaryOperator::Multiply, EvalValue::Int(count), EvalValue::Array(a)) if *count > 1 => {
+                let count = usize::try_from(*count).unwrap_or(usize::MAX);
+                self.charge_items::<EvalValue>(a.len().saturating_mul(count))
+            },
             _ => Ok(()),
         }
     }
@@ -9545,21 +9530,21 @@ use rand::{Rng, RngExt};
         formula: &mut FormulaEngine,
         env: &Env,
     ) -> Result<EvalValue> {
-        expect_arity("skip", &arguments, 2)?;
+        expect_arity("drop", &arguments, 2)?;
         let values = match &arguments[0] {
             EvalValue::Array(values) => values,
-            _ => bail!(Type, "skip requires a list as its first argument"),
+            _ => bail!(Type, "drop requires a list as its first argument"),
         };
         let count = match &arguments[1] {
             EvalValue::Int(i) => *i,
-            _ => bail!(Type, "skip requires an integer as its second argument"),
+            _ => bail!(Type, "drop requires an integer as its second argument"),
         };
         if count < 0 {
-            bail!(InvalidArgument, "skip requires a nonnegative integer as its second argument")
+            bail!(InvalidArgument, "drop requires a nonnegative integer as its second argument")
         }
         let rev_count = values.len() as i64 - count;
         if !formula.allow_alloc {
-            return Err(Error::ForbiddenAllocation.context("Attempted to use `skip` when allocations are not allowed"));
+            return Err(Error::ForbiddenAllocation.context("Attempted to use `drop` when allocations are not allowed"));
         }
         if rev_count < 0 {
             return Ok(EvalValue::Array(Vec::new().into()));
