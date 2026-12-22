@@ -80,14 +80,18 @@ class Engine:
         - `max_steps`, `max_mem` (bytes): limits per evaluation; `None` or `0` means none.
         - `max_rec`: maximum depth of nested function calls (default 32).
         """
-    def eval(self, expr: Union[str, Expr], env: Optional[_Scope] = None, **vars: _ValueIn) -> _Value:
+    def eval(self, expr: Union[str, Expr], env: Optional[_Scope] = None, allow_alloc: bool = True, **vars: _ValueIn) -> _Value:
         """Evaluate a formula and return its value.
+
+        - `allow_alloc`: if `False`, the evaluation forbids allocations (other than those required to process the formula and environment).
 
         Keyword arguments are added in a scope on top of `env`.
         Raises `ValueError` for syntax and evaluation errors.
         """
-    def fmt(self, expr: Union[str, Expr], env: Optional[_Scope] = None, **vars: _ValueIn) -> str:
+    def fmt(self, expr: Union[str, Expr], env: Optional[_Scope] = None, allow_alloc: bool = True, **vars: _ValueIn) -> str:
         """Evaluate text with `${...}` substitutions and return the result.
+
+        - `allow_alloc`: if `False`, the evaluation forbids allocations (other than those required to process the formula and environment).
 
         Keyword arguments are added in a scope on top of `env`.
         Raises `ValueError` for syntax and evaluation errors.
