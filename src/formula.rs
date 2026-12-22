@@ -127,7 +127,18 @@ impl EvalType {
             _ => bail!(Type, "Cannot convert {} to {}", value.diagnostic(), self.name()),
         }
     }
+
+    pub fn checked_convert(self, value: &EvalValue, engine: &FormulaEngine) -> Result<EvalValue> {
+        match (self, value) {
+            (Self::Str, _) if !engine.allow_alloc => Err(Error::ForbiddenAllocation(Some("Attempted to convert to a str when allocation are not allowed"))),
+            (Self::List, EvalValue::String(_)) if !engine.allow_alloc => Err(Error::ForbiddenAllocation(Some("Attempted to convert a str to a list when allocation are not allowed"))),
+            (Self::List, EvalValue::Object(_)) if !engine.allow_alloc => Err(Error::ForbiddenAllocation(Some("Attempted to convert a dict to a list when allocation are not allowed"))),
+            (Self::Dict, EvalValue::Array(_)) if !engine.allow_alloc => Err(Error::ForbiddenAllocation(Some("Attempted to convert a list to a dict when allocation are not allowed"))),
+            _ => self.convert(value),
+        }
+    }
 }
+
 
 /// Writes the type as formula source: its name, except the null type, which is written
 /// `type(null)` so that a formatted AST does not turn it into the null *value*.
@@ -1209,7 +1220,7 @@ impl EvalValue {
                     }
                     _ => {}
                 }
-                value_type.convert(&arguments[0])
+                value_type.checked_convert(&arguments[0], formula)
             }).with_context(|| format!("Conversion to `{value_type}` failed with {}", diagnostic_arguments(arguments))),
             Self::Func(function) => match function.as_ref() {
                 Function::Builtin(name, function) => formula
