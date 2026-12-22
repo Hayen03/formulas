@@ -3436,6 +3436,9 @@ impl FormulaEngine {
                     }
                 }),
             Expr::Let { bindings, body } => {
+                if !self.allow_alloc {
+                    return Err(Error::ForbiddenAllocation(Some("Attempted to use let binding when allocations are not allowed")));
+                }
                 let mut local_env = env.clone();
                 for (name, value) in bindings.iter() {
                     let value = self
