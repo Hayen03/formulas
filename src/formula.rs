@@ -3128,6 +3128,9 @@ impl FormulaEngine {
     ///
     /// Returns contextual tokenizer, parser, lookup, type, arithmetic, or evaluation errors.
     pub fn evaluate(&mut self, expression: &str, env: &Env) -> Result<EvalValue> {
+        if !self.allow_alloc {
+            return Err(Error::ForbiddenAllocation(Some("Attempted to compile a formula when allocations are not allowed")));
+        }
         self.scoped(|engine| engine.evaluate_inner(expression, env))
     }
 
