@@ -18,8 +18,109 @@ use indexmap::IndexMap;
 
 use crate::{EvalKey, EvalValue, Token};
 use std::{
-    error::Error as StdError, fmt, num::{ParseFloatError, ParseIntError}, sync::Arc,
+    borrow::Cow, cell::Cell, error::Error as StdError, fmt, num::{ParseFloatError, ParseIntError}, sync::Arc,
 };
+
+/// A diagnostic message. Building one from a fixed message or from a string the formula
+/// already holds never allocates; only formatted messages are owned.
+///
+/// It dereferences to `str` and compares with `&str`, so it reads like a string.
+#[derive(Clone)]
+pub enum Message {
+    /// A fixed message, or a format string left unformatted because the evaluation forbids
+    /// allocations.
+    Static(&'static str),
+    /// A formatted message.
+    Owned(String),
+    /// A string shared with the formula, such as the argument of `error`.
+    Shared(Arc<str>),
+}
+
+impl std::ops::Deref for Message {
+    type Target = str;
+    fn deref(&self) -> &str {
+        match self {
+            Self::Static(message) => message,
+            Self::Owned(message) => message,
+            Self::Shared(message) => message,
+        }
+    }
+}
+
+impl From<&'static str> for Message {
+    fn from(message: &'static str) -> Self {
+        Self::Static(message)
+    }
+}
+
+impl From<String> for Message {
+    fn from(message: String) -> Self {
+        Self::Owned(message)
+    }
+}
+
+impl From<Arc<str>> for Message {
+    fn from(message: Arc<str>) -> Self {
+        Self::Shared(message)
+    }
+}
+
+impl From<Cow<'static, str>> for Message {
+    fn from(message: Cow<'static, str>) -> Self {
+        match message {
+            Cow::Borrowed(message) => Self::Static(message),
+            Cow::Owned(message) => Self::Owned(message),
+        }
+    }
+}
+
+impl fmt::Display for Message {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self)
+    }
+}
+
+impl fmt::Debug for Message {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(&**self, f)
+    }
+}
+
+/// Messages compare by content, however they are stored.
+impl PartialEq for Message {
+    fn eq(&self, other: &Self) -> bool {
+        **self == **other
+    }
+}
+
+impl PartialEq<str> for Message {
+    fn eq(&self, other: &str) -> bool {
+        &**self == other
+    }
+}
+
+impl PartialEq<&str> for Message {
+    fn eq(&self, other: &&str) -> bool {
+        &**self == *other
+    }
+}
+
+thread_local! {
+    // Set while the current thread runs an evaluation that forbids allocations. Error
+    // construction reads it to stay allocation-free: messages keep their unformatted
+    // template, and diagnostic context is not attached.
+    static ALLOC_FORBIDDEN: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Whether the evaluation running on this thread forbids allocations.
+pub(crate) fn alloc_forbidden() -> bool {
+    ALLOC_FORBIDDEN.get()
+}
+
+/// Sets whether allocations are forbidden on this thread, returning the previous setting.
+pub(crate) fn set_alloc_forbidden(forbidden: bool) -> bool {
+    ALLOC_FORBIDDEN.replace(forbidden)
+}
 
 /// The result type used by formula parsing, evaluation, and builtin functions.
 pub type Result<T, E = Error> = std::result::Result<T, E>;
@@ -319,18 +420,18 @@ pub enum Error {
         kind: SyntaxError,
     },
     /// A value of the wrong type, as in `1 + [2]` or `len(5)`.
-    Type(String),
+    Type(Message),
     /// An argument of the right type but an unacceptable value, such as a negative count.
-    InvalidArgument(String),
+    InvalidArgument(Message),
     /// Integer division or remainder by zero. (Float division by zero gives `inf` or NaN.)
-    DivisionByZero(String),
+    DivisionByZero(Message),
     /// An integer result outside the `i64` range, or a float that cannot be represented.
-    Overflow(String),
+    Overflow(Message),
     /// A math function outside its domain, such as `sqrt(-1)` or `ln(0)`.
-    NumericDomain(String),
+    NumericDomain(Message),
     /// A name with no binding. `available` lists the visible names, to help spot typos.
     UnknownVariable {
-        name: String,
+        name: Arc<str>,
         available: String,
     },
     /// `value.member` where the value has no such key and its type no such method. `value` is a
@@ -403,7 +504,7 @@ pub enum Error {
     /// An unclosed spliced formula in a format string, such as `${...` without a closing `}`.
     UnclosedFormula,
     /// An error explicitly raised by the formula's `error` builtin.
-    User(String),
+    User(Message),
     MissingBuiltin {
         name: String,
         message: String,
@@ -424,7 +525,13 @@ pub enum Error {
 
 impl Error {
     /// Adds diagnostic context without erasing the underlying error type.
+    ///
+    /// During an evaluation that forbids allocations the error is returned unchanged: the
+    /// context would need a boxed copy of the error and an owned message.
     pub fn context(self, message: impl Into<String>) -> Self {
+        if alloc_forbidden() {
+            return self;
+        }
         Self::Context {
             message: message.into(),
             source: Box::new(self),
@@ -600,9 +707,17 @@ impl fmt::Display for Error {
             | Self::Overflow(message)
             | Self::NumericDomain(message)
             | Self::User(message) => f.write_str(message)?,
+            Self::UnknownVariable { name, available } if available.is_empty() => write!(
+                f,
+                "Unknown name `{name}`: no variable with this name is visible"
+            )?,
             Self::UnknownVariable { name, available } => write!(
                 f,
                 "Unknown name `{name}`: no variable with this name is visible. Available names: {available}"
+            )?,
+            Self::UnknownMember { member, value } if member.is_empty() && value.is_empty() => write!(
+                f,
+                "Unknown member: no stored value or method with this name exists"
             )?,
             Self::UnknownMember { member, value } => write!(
                 f,
@@ -622,9 +737,21 @@ impl fmt::Display for Error {
                 function,
                 expected,
                 actual,
+            } if function.is_empty() => write!(
+                f,
+                "The function requires {expected} argument(s), but {actual} were provided"
+            )?,
+            Self::Arity {
+                function,
+                expected,
+                actual,
             } => write!(
                 f,
                 "{function} requires {expected} argument(s), but {actual} were provided"
+            )?,
+            Self::RecursionLimit { limit, call_chain } if call_chain.is_empty() => write!(
+                f,
+                "Maximum function call depth ({limit}) exceeded"
             )?,
             Self::RecursionLimit { limit, call_chain } => write!(
                 f,
@@ -712,14 +839,28 @@ impl<T> ResultContext<T> for Result<T> {
     }
 
     fn with_context(self, message: impl FnOnce() -> String) -> Result<T> {
-        self.map_err(|error| error.context(message()))
+        self.map_err(|error| {
+            if alloc_forbidden() {
+                error
+            } else {
+                error.context(message())
+            }
+        })
     }
 }
 
 // Every call site must select a concrete error variant; there is no untyped fallback.
+//
+// During an evaluation that forbids allocations the message is the format string itself,
+// placeholders included ("Cannot add {} and {}"): it is `'static`, so nothing is allocated,
+// and it still says what went wrong. The arguments are not evaluated in that case.
 macro_rules! error {
-    ($variant:ident, $($arg:tt)*) => {
-        $crate::err::Error::$variant(format!($($arg)*))
+    ($variant:ident, $template:literal $($arg:tt)*) => {
+        if $crate::err::alloc_forbidden() {
+            $crate::err::Error::$variant($crate::err::Message::Static($template))
+        } else {
+            $crate::err::Error::$variant($crate::err::Message::Owned(format!($template $($arg)*)))
+        }
     };
 }
 

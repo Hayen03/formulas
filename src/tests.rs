@@ -548,7 +548,7 @@ fn evaluation_errors_are_matchable_without_parsing_messages() {
     ));
     assert!(matches!(
         engine.evaluate("missing_name", &env).unwrap_err().without_context(),
-        Error::UnknownVariable { name, .. } if name == "missing_name"
+        Error::UnknownVariable { name, .. } if name.as_ref() == "missing_name"
     ));
     assert!(matches!(
         engine
@@ -1089,26 +1089,17 @@ fn user_defined_functions() {
     let func = Parser::new(Tokenizer::new("'ready' if status == 'pending' else 'done' if status == 'ready' else status").tokenize().unwrap()).parse().unwrap();
     functions.insert(
         "advance_status".into(),
-        FormulaFunction {
-            parameters: Some(vec!["status".into()].into()),
-            body: func.into(),
-        },
+        FormulaFunction::new(Some(vec!["status".into()].into()), func.into()),
     );
     let func = Parser::new(Tokenizer::new("args.0 + args[1]").tokenize().unwrap()).parse().unwrap();
     functions.insert(
         "sum_args".into(),
-        FormulaFunction {
-            parameters: None,
-            body: func.into(),
-        },
+        FormulaFunction::new(None, func.into()),
     );
     let func = Parser::new(Tokenizer::new("prefix + advance_status(status)").tokenize().unwrap()).parse().unwrap();
     functions.insert(
         "status_label".into(),
-        FormulaFunction {
-            parameters: Some(vec!["status".into()].into()),
-            body: func.into(),
-        },
+        FormulaFunction::new(Some(vec!["status".into()].into()), func.into()),
     );
     let functions = {
         let mut env = Env::new();
@@ -1147,10 +1138,7 @@ fn user_function_recursion_is_bounded() {
     let func = Parser::new(Tokenizer::new("loop()").tokenize().unwrap()).parse().unwrap();
     functions.insert(
         "loop".into(),
-        FormulaFunction {
-            parameters: None,
-            body: func.into(),
-        },
+        FormulaFunction::new(None, func.into()),
     );
     let functions = {
         let mut env = Env::new();
@@ -1380,7 +1368,7 @@ fn closures_keep_snapshots_and_resolve_unbound_names() {
     assert_eq!(dynamic.clone().call(&[], &mut engine, &call_env).unwrap(), EvalValue::Int(8));
     assert!(matches!(
         dynamic.call(&[], &mut engine, &Env::new()).unwrap_err().without_context(),
-        Error::UnknownVariable { name, .. } if name == "current"
+        Error::UnknownVariable { name, .. } if name.as_ref() == "current"
     ));
 }
 

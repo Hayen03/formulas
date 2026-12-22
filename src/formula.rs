@@ -10,12 +10,14 @@ use indexmap::{IndexMap, IndexSet};
 use rand::{Rng, SeedableRng, RngExt};
 use rand_chacha::ChaCha8Rng;
 use serde::{Deserialize, Serialize};
+use smallvec::SmallVec;
 use std::cmp::Ordering;
 use std::collections::{BTreeSet, HashSet, VecDeque};
 use std::sync::Arc;
 use serde::de::{Error as DeError};
 use std::sync::LazyLock as Lazy;
 use std::hash::Hash;
+use std::sync::LazyLock;
 
 /// Interned name of the `int` type, shared to avoid allocating it for every type error.
 pub static INT: Lazy<Arc<str>> = Lazy::new(|| Arc::from("int"));
@@ -128,13 +130,21 @@ impl EvalType {
         }
     }
 
+    /// Like [`convert`](Self::convert), but refuses the conversions that allocate when the
+    /// engine forbids allocations.
     pub fn checked_convert(self, value: &EvalValue, engine: &FormulaEngine) -> Result<EvalValue> {
+        self.check_alloc(value, engine)?;
+        self.convert(value)
+    }
+
+    /// Refuses converting `value` to this type when that allocates and the engine forbids it.
+    fn check_alloc(self, value: &EvalValue, engine: &FormulaEngine) -> Result<()> {
         match (self, value) {
             (Self::Str, _) if !engine.allow_alloc => Err(Error::ForbiddenAllocation(Some("Attempted to convert to a str when allocation are not allowed"))),
             (Self::List, EvalValue::String(_)) if !engine.allow_alloc => Err(Error::ForbiddenAllocation(Some("Attempted to convert a str to a list when allocation are not allowed"))),
             (Self::List, EvalValue::Object(_)) if !engine.allow_alloc => Err(Error::ForbiddenAllocation(Some("Attempted to convert a dict to a list when allocation are not allowed"))),
             (Self::Dict, EvalValue::Array(_)) if !engine.allow_alloc => Err(Error::ForbiddenAllocation(Some("Attempted to convert a list to a dict when allocation are not allowed"))),
-            _ => self.convert(value),
+            _ => Ok(()),
         }
     }
 }
@@ -1132,12 +1142,20 @@ impl EvalValue {
                 Ok(values.get(index).cloned())
             }
             */
+            (Self::String(_), Self::Int(_)) if crate::err::alloc_forbidden() => Err(Error::ForbiddenAllocation(Some(
+                "Attempted to index a str when allocations are not allowed",
+            ))),
             (Self::String(value), Self::Int(index)) => {
-                let characters = value.chars().collect::<Vec<_>>();
-                let index = normalize_index(*index, characters.len())?;
-                Ok(characters
-                    .get(index)
-                    .map(|character| Self::String(character.to_string().into())))
+                let c = if *index >= 0 {
+                    value.chars().nth(*index as usize)
+                } else {
+                    value.chars().rev().nth((-index - 1) as usize)
+                };
+                if let Some(c) = c {
+                    Ok(Some(Self::String(String::from(c).into())))
+                } else {
+                    Err(Error::IndexOutOfBounds { index: *index as i128, length: value.chars().count() })
+                }
             }
             _ => Ok(None),
         }
@@ -1183,6 +1201,10 @@ impl EvalValue {
                 return Ok(method.clone());
             }
         }
+        if crate::err::alloc_forbidden() {
+            // Describing the member and the value allocates.
+            return Err(Error::UnknownMember { member: String::new(), value: String::new() });
+        }
         Err(Error::UnknownMember { member: member.diagnostic(), value: self.diagnostic() })
     }
 
@@ -1203,8 +1225,9 @@ impl EvalValue {
         env: &Env,
     ) -> Result<EvalValue> {
         match self {
-            Self::Type(value_type) => formula.with_call_frame(value_type.name().into(), |formula| {
+            Self::Type(value_type) => formula.with_call_frame(CallName::Static(value_type.name()), |formula| {
                 expect_arity(value_type.name(), arguments, 1)?;
+                value_type.check_alloc(&arguments[0], formula)?;
                 match (value_type, &arguments[0]) {
                     (EvalType::Str, value) => {
                         formula.charge_text(value)?;
@@ -1224,7 +1247,7 @@ impl EvalValue {
             }).with_context(|| format!("Conversion to `{value_type}` failed with {}", diagnostic_arguments(arguments))),
             Self::Func(function) => match function.as_ref() {
                 Function::Builtin(name, function) => formula
-                    .with_call_frame(name.clone(), |formula| function(arguments, formula, env))
+                    .with_call_frame(CallName::Named(name.clone()), |formula| function(arguments, formula, env))
                     .with_context(|| {
                         format!(
                             "Call to builtin `{name}` failed with {}",
@@ -1234,7 +1257,7 @@ impl EvalValue {
                 Function::Deferred(name) => {
                     let builtin = formula.find_builtin(name)?;
                     formula
-                        .with_call_frame(name.clone(), |formula| builtin(arguments, formula, env))
+                        .with_call_frame(CallName::Named(name.clone()), |formula| builtin(arguments, formula, env))
                         .with_context(|| {
                             format!(
                                 "Call to builtin `{name}` failed with {}",
@@ -1243,15 +1266,11 @@ impl EvalValue {
                         })
                 },
                 Function::User(function) => {
-                    let name: Arc<str> = format!(
-                        "fn({})",
-                        function.definition.parameters.as_ref()
-                            .map(|parameters| format_patterns(parameters))
-                            .unwrap_or_default()
-                    ).into();
+                    // The name is only formatted if an error needs it.
+                    let name = CallName::User(function.definition.parameters.clone());
                     formula
                         .with_call_frame(name.clone(), |formula| {
-                            formula.call_user_function(function.clone(), arguments, env, &name)
+                            formula.call_user_function(function, arguments, env, &name)
                         })
                         .with_context(|| {
                             format!(
@@ -1428,10 +1447,10 @@ impl EvalValue {
     /// Checked multiplication that respects the allocation rules of the engine.
     pub fn checked_try_mul(&self, other: &Self, engine: &FormulaEngine) -> Result<Self> {
         match (self, other) {
-            (Self::String(_), Self::Int(_)) if !engine.allow_alloc => {Err(Error::ForbiddenAllocation(Some("Attempted to repeat a str when allocations are not allowed")))},
-            (Self::Int(_), Self::String(_)) if !engine.allow_alloc => {Err(Error::ForbiddenAllocation(Some("Attempted to repeat a str when allocations are not allowed")))},
-            (Self::Array(_), Self::Int(_)) if !engine.allow_alloc => {Err(Error::ForbiddenAllocation(Some("Attempted to repeat a list when allocations are not allowed")))},
-            (Self::Int(_), Self::Array(_)) if !engine.allow_alloc => {Err(Error::ForbiddenAllocation(Some("Attempted to repeat a list when allocations are not allowed")))},
+            (Self::String(_), Self::Int(count)) if *count != 1 && !engine.allow_alloc => {Err(Error::ForbiddenAllocation(Some("Attempted to repeat a str when allocations are not allowed")))},
+            (Self::Int(count), Self::String(_)) if *count != 1 && !engine.allow_alloc => {Err(Error::ForbiddenAllocation(Some("Attempted to repeat a str when allocations are not allowed")))},
+            (Self::Array(_), Self::Int(count)) if *count != 1 && !engine.allow_alloc => {Err(Error::ForbiddenAllocation(Some("Attempted to repeat a list when allocations are not allowed")))},
+            (Self::Int(count), Self::Array(_)) if *count != 1 && !engine.allow_alloc => {Err(Error::ForbiddenAllocation(Some("Attempted to repeat a list when allocations are not allowed")))},
             _ => self.try_mul(other),
         }
     }
@@ -2053,16 +2072,121 @@ pub enum BindingOrigin {
     EngineGlobal,
 }
 
-/// Stores named values exposed to formula evaluation.
+/// The value map shared by every environment created empty. A `static` (not a `const`, which
+/// would build a new `LazyLock`, and so a new `Arc`, at every use), so that creating an empty
+/// environment never allocates.
+static EMPTY_VARS: LazyLock<Arc<IndexMap<Arc<str>, EvalValue>>> = LazyLock::new(|| Arc::new(IndexMap::new()));
+/// The origin map shared by every environment created empty. See [`EMPTY_VARS`].
+static EMPTY_ORIGINS: LazyLock<Arc<IndexMap<Arc<str>, BindingOrigin>>> = LazyLock::new(|| Arc::new(IndexMap::new()));
+
+/// Number of parents an environment holds without allocating. Evaluating a user function
+/// needs three (captures, globals, caller); a `let` frame needs one.
+const INLINE_PARENTS: usize = 4;
+
+/// The parents of an [`Env`], in lookup order. The first [`INLINE_PARENTS`] are stored inline;
+/// only more than that allocates.
+///
+/// A hand-written list rather than a `SmallVec`: `SmallVec<[&'a Env<'a>; N]>` names its item
+/// through an associated type, which makes `Env<'a>` invariant in `'a`. The engine relies on
+/// covariance to use an `Env<'static>` where a shorter-lived one is expected.
 #[derive(Clone, Debug, Default)]
+struct Parents<'a> {
+    len: usize,
+    inline: [Option<&'a Env<'a>>; INLINE_PARENTS],
+    spill: Vec<&'a Env<'a>>,
+}
+
+impl<'a> Parents<'a> {
+    fn from_slice(parents: &[&'a Env<'a>]) -> Self {
+        let mut result = Self::default();
+        for parent in parents {
+            result.push(parent);
+        }
+        result
+    }
+
+    fn push(&mut self, parent: &'a Env<'a>) {
+        if self.len < INLINE_PARENTS {
+            self.inline[self.len] = Some(parent);
+            self.len += 1;
+        } else {
+            self.spill.push(parent);
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    fn iter(&self) -> impl DoubleEndedIterator<Item = &'a Env<'a>> + '_ {
+        self.inline[..self.len]
+            .iter()
+            .map(|parent| parent.expect("inline parents are filled in order"))
+            .chain(self.spill.iter().copied())
+    }
+}
+
+/// Number of arguments a call holds without allocating, receiver included. Calls with more
+/// arguments are refused when allocations are forbidden.
+pub const INLINE_ARGUMENTS: usize = 8;
+
+/// The evaluated arguments of one call. Held on the Rust stack up to [`INLINE_ARGUMENTS`].
+type Arguments = SmallVec<[EvalValue; INLINE_ARGUMENTS]>;
+
+/// One entry of the engine's call stack. Cheap to create: a user function's name, such as
+/// `fn(a, b)`, is only formatted when an error displays it.
+#[derive(Clone, Debug)]
+enum CallName {
+    /// A builtin or registered function.
+    Named(Arc<str>),
+    /// A type used as a conversion function, such as `int`.
+    Static(&'static str),
+    /// A user-defined function, named after its parameters.
+    User(Option<Arc<[BindingPattern]>>),
+}
+
+impl std::fmt::Display for CallName {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Named(name) => f.write_str(name),
+            Self::Static(name) => f.write_str(name),
+            Self::User(parameters) => write!(
+                f,
+                "fn({})",
+                parameters.as_deref().map(format_patterns).unwrap_or_default()
+            ),
+        }
+    }
+}
+
+/// Stores named values exposed to formula evaluation.
+///
+/// Cloning an environment and adding up to [`INLINE_PARENTS`] parents never allocates, and
+/// neither does a [`frame`](Self::frame): this is what lets `let` bindings and function
+/// parameters work in allocation-free evaluation.
+#[derive(Clone, Debug)]
 pub struct Env<'a> {
     /// Enclosing scopes, searched in order after this one's own bindings. Borrowed, so a child
     /// scope is cheap to create and drop.
-    parent: Vec<&'a Env<'a>>,
+    parent: Parents<'a>,
+    /// A single binding searched before `vars`: the one a `let` or a function parameter adds.
+    /// The name is borrowed from the formula, so creating the binding never allocates.
+    local: Option<(&'a str, EvalValue)>,
     /// This scope's own bindings. Shared, so cloning an environment does not copy them.
     pub vars: Arc<IndexMap<Arc<str>, EvalValue>>,
     /// Origins of direct global bindings. An absent entry means a local binding.
     origins: Arc<IndexMap<Arc<str>, BindingOrigin>>,
+}
+
+impl std::default::Default for Env<'_> {
+    fn default() -> Self {
+        Self {
+            parent: Parents::default(),
+            local: None,
+            vars: EMPTY_VARS.clone(),
+            origins: EMPTY_ORIGINS.clone(),
+        }
+    }
 }
 
 impl<'a> Env<'a> {
@@ -2071,11 +2195,23 @@ impl<'a> Env<'a> {
         Self::default()
     }
 
+    /// Creates a scope holding the single binding `name = value` on top of `parent`.
+    /// Never allocates: the name is borrowed and the parent is referenced.
+    ///
+    /// `name` must be a valid identifier; callers pass names from parsed binding patterns.
+    pub(crate) fn frame(parent: &'a Env<'a>, name: &'a str, value: EvalValue) -> Env<'a> {
+        let mut frame = Env::new();
+        frame.parent.push(parent);
+        frame.local = Some((name, value));
+        frame
+    }
+
     /// Creates an environment by cloning an existing map of evaluated values.
     /// Returns an error if any of the keys are not valid identifiers.
     pub fn from_index_map(values: &IndexMap<Arc<str>, EvalValue>) -> Result<Env<'static>> {
         Ok(Env {
-            parent: Vec::new(),
+            parent: Parents::default(),
+            local: None,
             vars: Arc::from(
                 values
                     .iter()
@@ -2088,8 +2224,16 @@ impl<'a> Env<'a> {
                     })
                     .collect::<Result<IndexMap<_, _>>>()?,
             ),
-            origins: Arc::new(IndexMap::new()),
+            origins: EMPTY_ORIGINS.clone(),
         })
+    }
+
+    /// Like [`from_arc`](Self::from_arc), without checking the names: for maps whose names
+    /// are already known to be identifiers, such as closure captures. Never allocates.
+    pub(crate) fn from_arc_unchecked(values: Arc<IndexMap<Arc<str>, EvalValue>>) -> Env<'static> {
+        let mut env = Env::new();
+        env.vars = values;
+        env
     }
 
     /// Creates an owned environment that shares an existing immutable value map.
@@ -2098,9 +2242,10 @@ impl<'a> Env<'a> {
             return Err(Error::InvalidIdentifier { value: key.to_string() });
         }
         Ok(Env {
-            parent: Vec::new(),
+            parent: Parents::default(),
+            local: None,
             vars: values,
-            origins: Arc::new(IndexMap::new()),
+            origins: EMPTY_ORIGINS.clone(),
         })
     }
 
@@ -2123,6 +2268,9 @@ impl<'a> Env<'a> {
         if !is_identifier(&key) {
             return Err(Error::InvalidIdentifier { value: key.to_string() });
         }
+        if self.local.as_ref().is_some_and(|(name, _)| *name == key.as_ref()) {
+            self.local = None;
+        }
         let inner = Arc::make_mut(&mut self.vars);
         inner.insert(key.clone(), value);
         Arc::make_mut(&mut self.origins).shift_remove(key.as_ref());
@@ -2143,6 +2291,9 @@ impl<'a> Env<'a> {
             inner.insert(key.clone(), value.clone());
             origins.shift_remove(key.as_ref());
         }
+        if self.local.as_ref().is_some_and(|(name, _)| values.contains_key(*name)) {
+            self.local = None;
+        }
         Ok(())
     }
 
@@ -2153,6 +2304,11 @@ impl<'a> Env<'a> {
 
     /// Resolves the value and its origin together using the same lookup precedence.
     pub(crate) fn get_binding(&self, key: &str) -> Option<(&EvalValue, BindingOrigin)> {
+        if let Some((name, value)) = &self.local {
+            if *name == key {
+                return Some((value, BindingOrigin::Local));
+            }
+        }
         if let Some(value) = self.vars.get(key) {
             let origin = self
                 .origins
@@ -2188,12 +2344,15 @@ impl<'a> Env<'a> {
     /// built-in global table so that "unknown variable" errors list the names the user defined.
     pub(crate) fn visible_names_for_error_inner(&self) -> HashSet<String> {
         let mut set = HashSet::new();
+        if let Some((name, _)) = &self.local {
+            set.insert(name.to_string());
+        }
         if !Arc::ptr_eq(&self.vars, &GLOBAL_ENV.vars) {
             for key in self.vars.keys() {
                 set.insert(key.to_string());
             }
         }
-        for parent in &self.parent {
+        for parent in self.parent.iter() {
             set.extend(parent.visible_names_for_error_inner());
         }
         set
@@ -2203,25 +2362,18 @@ impl<'a> Env<'a> {
     ///
     /// Bindings from `other` override names already present in `self`.
     pub fn merged<'b: 'a>(&'a self, other: &'b Env<'a>) -> Env<'a> {
-        let parents = vec![other, self];
-        Env {
-            parent: parents,
-            vars: Arc::from(IndexMap::new()),
-            origins: Arc::new(IndexMap::new()),
-        }
+        let mut merged = Env::new();
+        merged.parent = Parents::from_slice(&[other, self]);
+        merged
     }
 
     /// Returns a new environment with all parent environments merged together
     pub fn merge(parents: &[&'a Env<'a>]) -> Env<'a> {
-        Env {
-            parent: {
-                let mut p = parents.to_vec();
-                p.reverse();
-                p
-            },
-            vars: Arc::from(IndexMap::new()),
-            origins: Arc::new(IndexMap::new()),
+        let mut merged = Env::new();
+        for parent in parents.iter().rev() {
+            merged.parent.push(parent);
         }
+        merged
     }
 
     /// Add a parent environment to the chain of lookups. This is useful for temporary overrides without cloning the entire environment.
@@ -2235,27 +2387,35 @@ impl<'a> Env<'a> {
     }
     /// Flattens parent environments while preserving each visible binding's origin.
     pub fn solidified(&self) -> Env<'static> {
-        if self.parent.is_empty() {
-            return Env {
-                parent: Vec::new(),
-                vars: self.vars.clone(),
-                origins: self.origins.clone(),
-            };
-        }
-        let mut solidified = Env::new();
-        for parent in self.parent.iter().rev() {
-            solidified = solidified.expand(parent.solidified());
-        }
-        solidified.expand(Env {
-            parent: Vec::new(),
+        let own = Env {
+            parent: Parents::default(),
+            local: None,
             vars: self.vars.clone(),
             origins: self.origins.clone(),
-        })
+        };
+        let mut solidified = if self.parent.is_empty() {
+            own
+        } else {
+            let mut solidified = Env::new();
+            for parent in self.parent.iter().rev() {
+                solidified = solidified.expand(parent.solidified());
+            }
+            solidified.expand(own)
+        };
+        if let Some((name, value)) = &self.local {
+            // can discard the result as frame names are valid identifiers.
+            let _ = solidified.insert(*name, value.clone());
+        }
+        solidified
     }
 
     /// Merges another environment into this one, overriding existing bindings with those from the other environment.
     pub fn expand<'b: 'a>(mut self, other: Env<'b>) -> Env<'a> {
-        self.parent = [other.parent.as_slice(), self.parent.as_slice()].concat();
+        let mut parents = Parents::default();
+        for parent in other.parent.iter().chain(self.parent.iter()) {
+            parents.push(parent);
+        }
+        self.parent = parents;
         let inner = Arc::make_mut(&mut self.vars);
         let origins = Arc::make_mut(&mut self.origins);
         for (key, value) in other.vars.iter() {
@@ -2270,8 +2430,9 @@ impl<'a> Env<'a> {
     }
 
     fn iter(&self) -> EnvIterator<'_> {
+        // Only used on the engine globals, which have no frame binding: `local` is not listed.
         let mut sources = vec![self.vars.iter()];
-        for parent in &self.parent {
+        for parent in self.parent.iter() {
             sources.push(parent.vars.iter());
         }
         EnvIterator {
@@ -2450,6 +2611,32 @@ impl BindingPattern {
     /// Fails when a list pattern meets a non-list or a list of the wrong length, when a list
     /// pattern has more than one rest capture, or when a rest capture appears outside a list.
     /// Bindings made before the failure stay in `env`.
+    /// Checks that `value` matches the list pattern `self` (whose elements are `patterns`)
+    /// and returns how many elements its rest capture takes (0 without one).
+    fn list_extra(&self, patterns: &[BindingPattern], value: &EvalValue) -> Result<usize> {
+        let EvalValue::Array(values) = value else {
+            bail!(Type,
+                "Pattern {self} requires a list, got {}",
+                value.diagnostic()
+            );
+        };
+        let rest_count = patterns.iter()
+            .filter(|pattern| matches!(pattern, Self::Rest { .. }) || matches!(pattern, Self::RestJoker))
+            .count();
+        if rest_count > 1 {
+            bail!(InvalidArgument, "A list pattern can contain only one rest capture");
+        }
+        let required = patterns.len() - rest_count;
+        if values.len() < required || (rest_count == 0 && values.len() != required) {
+            bail!(InvalidArgument,
+                "Pattern {self} requires {} {required} element(s), got {}",
+                if rest_count == 1 { "at least" } else { "exactly" },
+                values.len()
+            );
+        }
+        Ok(values.len() - required)
+    }
+
     fn bind(&self, value: EvalValue, env: &mut Env) -> Result<()> {
         match self {
             Self::Name(name) if name != "_" => {
@@ -2457,26 +2644,11 @@ impl BindingPattern {
                 let _ = env.insert(name.as_str(), value);
             }
             Self::List(patterns) => {
+                let extra = self.list_extra(patterns, &value)?;
                 let EvalValue::Array(values) = &value else {
-                    bail!(Type,
-                        "Pattern {self} requires a list, got {}",
-                        value.diagnostic()
-                    );
+                    unreachable!("list_extra accepts only lists")
                 };
-                let rest_count = patterns.iter()
-                    .filter(|pattern| matches!(pattern, Self::Rest { .. }) || matches!(pattern, Self::RestJoker))
-                    .count();
-                if rest_count > 1 {
-                    bail!(InvalidArgument, "A list pattern can contain only one rest capture");
-                }
-                let required = patterns.len() - rest_count;
-                if values.len() < required || (rest_count == 0 && values.len() != required) {
-                    bail!(InvalidArgument,
-                        "Pattern {self} requires {} {required} element(s), got {}",
-                        if rest_count == 1 { "at least" } else { "exactly" },
-                        values.len()
-                    );
-                }
+                let required = values.len() - extra;
                 let mut index = 0;
                 for pattern in patterns {
                     if let Self::RestJoker = pattern {
@@ -2523,6 +2695,9 @@ pub struct FormulaFunction {
     pub parameters: Option<Arc<[BindingPattern]>>,
     /// Complete `${...}` formula resolved once for each call.
     pub body: Arc<Expr>,
+    /// Whether the body reads `args`. Computed by [`FormulaFunction::new`], so that calls
+    /// to the many functions that do not use it skip building the argument list.
+    uses_args: bool,
 }
 /// Writes the function as formula source: `fn a, b -> body`, or `fn -> body` when it takes
 /// its arguments only through `args`.
@@ -2537,6 +2712,23 @@ impl std::fmt::Display for FormulaFunction {
 }
 
 impl FormulaFunction {
+    /// Creates a function definition from its parameter patterns and body.
+    pub fn new(parameters: Option<Arc<[BindingPattern]>>, body: Arc<Expr>) -> Self {
+        let mut bound = IndexSet::new();
+        if let Some(parameters) = &parameters {
+            for pattern in parameters.iter() {
+                pattern.collect_names(&mut bound);
+            }
+        }
+        let mut free = IndexSet::new();
+        body.collect_free_variables(&bound, &mut free);
+        Self {
+            uses_args: free.contains("args"),
+            parameters,
+            body,
+        }
+    }
+
     /// Returns a new `FormulaFunction` with all joker expressions replaced by the given `replacement`.
     /// The replacement is applied recursively to the body of the function.
     fn replace_joker(&self, replacement: &Expr) -> ReplaceJokerResult<Self> {
@@ -2544,10 +2736,7 @@ impl FormulaFunction {
             ReplaceJokerResult::Replaced(expr) => expr,
             ReplaceJokerResult::Unchanged => return ReplaceJokerResult::Unchanged,
         };
-        ReplaceJokerResult::Replaced(Self {
-            parameters: self.parameters.clone(),
-            body: Arc::new(new_body),
-        })
+        ReplaceJokerResult::Replaced(Self::new(self.parameters.clone(), Arc::new(new_body)))
     }
 }
 
@@ -2577,10 +2766,10 @@ impl From<&FormulaFunction> for FormulaFunctionSerializer {
 impl TryFrom<FormulaFunctionSerializer> for FormulaFunction {
     type Error = crate::err::Error;
     fn try_from(serializer: FormulaFunctionSerializer) -> Result<Self, Self::Error> {
-        Ok(Self {
-            parameters: serializer.parameters.map(Arc::from),
-            body: Arc::new((*serializer.body).try_into()?),
-        })
+        Ok(Self::new(
+            serializer.parameters.map(Arc::from),
+            Arc::new((*serializer.body).try_into()?),
+        ))
     }
 }
 
@@ -2762,7 +2951,7 @@ pub struct FormulaEngine {
     globals: Env<'static>,
     /// Names of the functions currently being called, innermost last. Used to enforce
     /// `max_rec` and to show the call chain in recursion errors.
-    call_stack: Vec<Arc<str>>,
+    call_stack: Vec<CallName>,
     /// Maximum depth of nested function calls. See [`FormulaEngine::with_max_rec`].
     max_rec: usize,
     /// Names that closures never capture. See [`FormulaEngine::with_capture_ignore`].
@@ -2952,7 +3141,11 @@ impl FormulaEngine {
             };
         }
         self.scope_depth += 1;
+        // Errors are built far from the engine (in `EvalValue` methods, in builtins): they
+        // learn that allocations are forbidden from this thread-local flag.
+        let previous = crate::err::set_alloc_forbidden(!self.allow_alloc);
         let result = operation(self);
+        crate::err::set_alloc_forbidden(previous);
         self.scope_depth -= 1;
         result
     }
@@ -3096,7 +3289,7 @@ impl FormulaEngine {
     /// Bounds nested function calls and restores the stack after success or an engine error.
     fn with_call_frame(
         &mut self,
-        name: Arc<str>,
+        name: CallName,
         operation: impl FnOnce(&mut Self) -> Result<EvalValue>,
     ) -> Result<EvalValue> {
         self.scoped(|engine| engine.with_call_frame_inner(name, operation))
@@ -3107,21 +3300,27 @@ impl FormulaEngine {
     /// the duration of `operation`.
     fn with_call_frame_inner(
         &mut self,
-        name: Arc<str>,
+        name: CallName,
         operation: impl FnOnce(&mut Self) -> Result<EvalValue>,
     ) -> Result<EvalValue> {
         // Entering a function is a step of its own, so that calls which do no other
         // work (an empty body, a cheap builtin) still count.
         self.charge_steps(1)?;
         if self.call_stack.len() >= self.max_rec {
-            if !self.allow_alloc {
-                return Err(Error::ForbiddenAllocation(Some("Attempted to exceed the recursion limit when allocations are not allowed")));
-            }
-            let mut chain = self.call_stack.clone();
-            chain.push(name);
+            // Describing the chain allocates: leave it out when that is forbidden.
+            let call_chain = if self.allow_alloc {
+                self.call_stack
+                    .iter()
+                    .chain(std::iter::once(&name))
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(" -> ")
+            } else {
+                String::new()
+            };
             return Err(Error::RecursionLimit {
                 limit: self.max_rec,
-                call_chain: chain.join(" -> "),
+                call_chain,
             });
         }
 
@@ -3432,24 +3631,16 @@ impl FormulaEngine {
                 .cloned()
                 .ok_or_else(|| {
                     Error::UnknownVariable {
-                        name: name.to_string(), available: env.visible_names_for_error(),
+                        name: name.clone(),
+                        // Listing the visible names allocates: leave them out when forbidden.
+                        available: if crate::err::alloc_forbidden() {
+                            String::new()
+                        } else {
+                            env.visible_names_for_error()
+                        },
                     }
                 }),
-            Expr::Let { bindings, body } => {
-                if !self.allow_alloc {
-                    return Err(Error::ForbiddenAllocation(Some("Attempted to use let binding when allocations are not allowed")));
-                }
-                let mut local_env = env.clone();
-                for (name, value) in bindings.iter() {
-                    let value = self
-                        .evaluate_ast(value, &local_env)
-                        .with_context(|| format!("Evaluating binding `let {name}`"))?;
-                    name.bind(value, &mut local_env)
-                        .with_context(|| format!("Destructuring `let {name}`"))?;
-                }
-                self.evaluate_ast(body, &local_env)
-                    .context("Evaluating the let body")
-            }
+            Expr::Let { bindings, body } => self.eval_let(bindings, body, env),
             Expr::Array(values) => {
                 if !self.allow_alloc {
                     return Err(Error::ForbiddenAllocation(Some("Attempted to use array when allocations are not allowed")));
@@ -3627,25 +3818,32 @@ impl FormulaEngine {
                     self.evaluate_ast(else_expression, env)
                 }
             }
+            Expr::Function(_) if !self.allow_alloc => Err(Error::ForbiddenAllocation(Some(
+                "Attempted to create a function when allocations are not allowed",
+            ))),
             Expr::Function(function) => {
                 Ok(EvalValue::Func(Arc::new(Function::User(
                     self.close_function(function, env),
                 ))))
             }
             Expr::Call(callee, arguments) => {
-                let arguments = arguments
-                    .iter()
-                    .enumerate()
-                    .map(|(index, argument)| {
-                        self.evaluate_ast(argument, env).with_context(|| {
-                            format!(
-                                "Evaluating argument {} of call `{}`",
-                                index + 1,
-                                diagnostic_expression(callee)
-                            )
-                        })
-                    })
-                    .collect::<Result<Vec<_>>>()?;
+                // A method call also passes its receiver: keep room for it.
+                if !self.allow_alloc && arguments.len() >= INLINE_ARGUMENTS {
+                    return Err(Error::ForbiddenAllocation(Some(
+                        "Attempted to call a function with too many arguments to fit inline when allocations are not allowed",
+                    )));
+                }
+                let mut evaluated = Arguments::new();
+                for (index, argument) in arguments.iter().enumerate() {
+                    evaluated.push(self.evaluate_ast(argument, env).with_context(|| {
+                        format!(
+                            "Evaluating argument {} of call `{}`",
+                            index + 1,
+                            diagnostic_expression(callee)
+                        )
+                    })?);
+                }
+                let arguments = evaluated;
 
                 // Postfix member calls distinguish stored function values from registered
                 // methods. Only the latter receive the object as their leading argument.
@@ -3781,9 +3979,14 @@ impl FormulaEngine {
         }
 
         let function = object.get_member(&member)?;
-        let mut method_arguments = Vec::with_capacity(arguments.len() + 1);
+        if !self.allow_alloc && arguments.len() + 1 > INLINE_ARGUMENTS {
+            return Err(Error::ForbiddenAllocation(Some(
+                "Attempted to call a method with too many arguments to fit inline when allocations are not allowed",
+            )));
+        }
+        let mut method_arguments = Arguments::new();
         method_arguments.push(object);
-        method_arguments.extend_from_slice(arguments);
+        method_arguments.extend(arguments.iter().cloned());
         function.call(&method_arguments, self, env)
     }
     
@@ -3794,27 +3997,23 @@ impl FormulaEngine {
     /// enforces the shared function-call depth limit.
     fn call_user_function(
         &mut self,
-        closure: FormulaClosure,
+        closure: &FormulaClosure,
         arguments: &[EvalValue],
         env: &Env,
-        name: &str,
+        name: &CallName,
     ) -> Result<EvalValue> {
-        let FormulaClosure {
-            definition: function,
-            captures,
-        } = closure;
-        if let Some(parameters) = &function.parameters {
-            if arguments.len() < parameters.len() {
-                return Err(Error::Arity {
-                    function: name.to_string(),
-                    expected: ArgumentCount::AtLeast(parameters.len()),
-                    actual: arguments.len(),
-                });
-            }
+        let function = &closure.definition;
+        let parameters = function.parameters.as_deref().unwrap_or(&[]);
+        if function.parameters.is_some() && arguments.len() < parameters.len() {
+            return Err(Error::Arity {
+                function: if self.allow_alloc { name.to_string() } else { String::new() },
+                expected: ArgumentCount::AtLeast(parameters.len()),
+                actual: arguments.len(),
+            });
         }
 
-        // can unwrap as captures were validated when the closure was created.
-        let captured_env = Env::from_arc(captures).unwrap();
+        // The captures were validated when the closure was created.
+        let captured_env = Env::from_arc_unchecked(closure.captures.clone());
         // Globals are placed before the remaining caller environment. A local value that
         // shadowed one of them at closure creation was captured and therefore still wins.
         let globals = self.globals.clone();
@@ -3822,25 +4021,140 @@ impl FormulaEngine {
             .with_parent(&captured_env)
             .with_parent(&globals)
             .with_parent(env);
-        // can discard the result as we know "args" is a valid identifier.
-        let _ = local_env.insert("args", EvalValue::Array(arguments.to_vec().into()));
-        if let Some(parameters) = &function.parameters {
-            for (parameter, value) in parameters.iter().zip(arguments.iter()) {
-                parameter.bind(value.clone(), &mut local_env)
-                    .with_context(|| format!("Parameter {parameter} of {name}"))?;
+        if function.uses_args {
+            if !self.allow_alloc {
+                return Err(Error::ForbiddenAllocation(Some(
+                    "Attempted to call a function that reads `args` when allocations are not allowed",
+                )));
             }
+            // can discard the result as we know "args" is a valid identifier.
+            let _ = local_env.insert("args", EvalValue::Array(arguments.to_vec().into()));
         }
-
-        self
-            .evaluate_ast(&function.body, &local_env)
-            .with_context(|| {
+        // Each parameter binds in a frame of its own on top of `local_env`, so that calling a
+        // function does not allocate.
+        self.bind_parameters(parameters, arguments, &local_env, name, &mut |engine, env| {
+            engine.evaluate_ast(&function.body, env).with_context(|| {
                 format!(
                     "In {name}, body `{}`",
                     diagnostic_expression(&function.body)
                 )
             })
+        })
     }
-    
+
+    /// Binds `patterns` to the leading `values`, one stack frame per name, then runs `body`
+    /// in the resulting environment.
+    fn bind_parameters(
+        &mut self,
+        patterns: &[BindingPattern],
+        values: &[EvalValue],
+        env: &Env,
+        name: &CallName,
+        body: &mut dyn FnMut(&mut Self, &Env) -> Result<EvalValue>,
+    ) -> Result<EvalValue> {
+        let Some((pattern, rest)) = patterns.split_first() else {
+            return body(self, env);
+        };
+        let mut in_body = false;
+        let result = self.bind_then(pattern, values[0].clone(), env, &mut |engine, env| {
+            in_body = true;
+            engine.bind_parameters(rest, &values[1..], env, name, body)
+        });
+        if in_body {
+            result
+        } else {
+            result.with_context(|| format!("Parameter {pattern} of {name}"))
+        }
+    }
+
+    /// Evaluates `let bindings for body`. Each name binds in a frame of its own, held on the
+    /// Rust stack, so that `let` does not allocate.
+    fn eval_let(&mut self, bindings: &[(BindingPattern, Expr)], body: &Expr, env: &Env) -> Result<EvalValue> {
+        let Some(((pattern, value), rest)) = bindings.split_first() else {
+            return self.evaluate_ast(body, env).context("Evaluating the let body");
+        };
+        let value = self
+            .evaluate_ast(value, env)
+            .with_context(|| format!("Evaluating binding `let {pattern}`"))?;
+        let mut in_body = false;
+        let result = self.bind_then(pattern, value, env, &mut |engine, env| {
+            in_body = true;
+            engine.eval_let(rest, body, env)
+        });
+        if in_body {
+            result
+        } else {
+            result.with_context(|| format!("Destructuring `let {pattern}`"))
+        }
+    }
+
+    /// Binds `value` to `pattern` on top of `env`, then runs `then` in the extended
+    /// environment. Names bind in stack frames ([`Env::frame`]): only a `*rest` capture, which
+    /// builds a new list, allocates.
+    ///
+    /// Same rules and errors as [`BindingPattern::bind`].
+    fn bind_then(
+        &mut self,
+        pattern: &BindingPattern,
+        value: EvalValue,
+        env: &Env,
+        then: &mut dyn FnMut(&mut Self, &Env) -> Result<EvalValue>,
+    ) -> Result<EvalValue> {
+        match pattern {
+            BindingPattern::Name(name) if name != "_" => {
+                let frame = Env::frame(env, name, value);
+                then(self, &frame)
+            }
+            BindingPattern::Joker | BindingPattern::Name(_) => then(self, env),
+            BindingPattern::List(patterns) => {
+                let extra = pattern.list_extra(patterns, &value)?;
+                let EvalValue::Array(values) = &value else {
+                    unreachable!("list_extra accepts only lists")
+                };
+                self.bind_list_then(patterns, values, extra, env, then)
+            }
+            BindingPattern::Rest { .. } => {
+                bail!(InvalidArgument, "A rest capture must belong to a list pattern");
+            }
+            BindingPattern::RestJoker => {
+                bail!(InvalidArgument, "A rest joker must belong to a list pattern");
+            }
+        }
+    }
+
+    /// Binds the elements of a list to `patterns`, where a rest capture takes `extra`
+    /// elements, then runs `then`.
+    fn bind_list_then(
+        &mut self,
+        patterns: &[BindingPattern],
+        values: &[EvalValue],
+        extra: usize,
+        env: &Env,
+        then: &mut dyn FnMut(&mut Self, &Env) -> Result<EvalValue>,
+    ) -> Result<EvalValue> {
+        let Some((pattern, rest)) = patterns.split_first() else {
+            return then(self, env);
+        };
+        match pattern {
+            BindingPattern::RestJoker => self.bind_list_then(rest, &values[extra..], extra, env, then),
+            BindingPattern::Rest { rest: name } if name == "_" => {
+                self.bind_list_then(rest, &values[extra..], extra, env, then)
+            }
+            BindingPattern::Rest { rest: name } => {
+                if !self.allow_alloc {
+                    return Err(Error::ForbiddenAllocation(Some(
+                        "Attempted to capture `*rest` when allocations are not allowed",
+                    )));
+                }
+                let frame = Env::frame(env, name, EvalValue::Array(values[..extra].into()));
+                self.bind_list_then(rest, &values[extra..], extra, &frame, then)
+            }
+            _ => self.bind_then(pattern, values[0].clone(), env, &mut |engine, env| {
+                engine.bind_list_then(rest, &values[1..], extra, env, then)
+            }),
+        }
+    }
+
     /// Charges the result of `+` and `*` on strings, lists and dictionaries before it is built.
     fn charge_binary(&mut self, operator: &BinaryOperator, left: &EvalValue, right: &EvalValue) -> Result<()> {
         match (operator, left, right) {
@@ -3988,10 +4302,19 @@ fn try_i64_to_f64(value: i64) -> Result<f64> {
 }
 
 /// Validates the number of arguments supplied to a formula function or method.
+/// A function name for an error, or an empty name when allocations are forbidden.
+fn owned_name(name: &str) -> String {
+    if crate::err::alloc_forbidden() {
+        String::new()
+    } else {
+        name.to_owned()
+    }
+}
+
 fn expect_arity(name: &str, arguments: &[EvalValue], expected: usize) -> Result<()> {
     if arguments.len() != expected {
         return Err(Error::Arity {
-            function: name.to_owned(), expected: ArgumentCount::Exactly(expected),
+            function: owned_name(name), expected: ArgumentCount::Exactly(expected),
             actual: arguments.len(),
         });
     }
@@ -4006,7 +4329,7 @@ fn expect_arity(name: &str, arguments: &[EvalValue], expected: usize) -> Result<
 fn expect_arity_between(name: &str, actual: usize, min: usize, max: usize) -> Result<()> {
     if !(min..=max).contains(&actual) {
         return Err(Error::Arity {
-            function: name.to_owned(), expected: ArgumentCount::Between { min, max }, actual,
+            function: owned_name(name), expected: ArgumentCount::Between { min, max }, actual,
         });
     }
     Ok(())
@@ -4945,10 +5268,7 @@ pub fn value_or_formula(
                         .with_context(|| format!("Lexical error in formula '{expr}'"))?;
                     let ast = Parser::new(tokens).parse().with_context(|| format!("Syntax error in formula '{expr}'"))?;
                     Ok(EvalValue::Func(Arc::new(Function::User(FormulaClosure { 
-                        definition: FormulaFunction { 
-                            parameters: None,
-                            body: Arc::from(ast),
-                        }, 
+                        definition: FormulaFunction::new(None, Arc::from(ast)), 
                         captures: IndexMap::new().into(), 
                     }))))
                 },
@@ -4998,10 +5318,7 @@ pub fn split_fmt_str(text: &str) -> Result<EvalValue>{
                 .with_context(|| format!("Lexical error in formula '{expression}'"))?;
             let ast = Parser::new(tokens).parse().with_context(|| format!("Syntax error in formula '{expression}'"))?;
             segments.push(EvalValue::Func(Arc::new(Function::User(FormulaClosure {
-                definition: FormulaFunction {
-                    parameters: None,
-                    body: Arc::from(ast),
-                },
+                definition: FormulaFunction::new(None, Arc::from(ast)),
                 captures: IndexMap::new().into(),
             }))));
 
@@ -5026,10 +5343,7 @@ pub fn split_fmt_str(text: &str) -> Result<EvalValue>{
             .with_context(|| format!("Lexical error in formula '{formulastr}'"))?;
         let ast = Parser::new(tokens).parse().with_context(|| format!("Syntax error in formula '{formulastr}'"))?;
         let func = EvalValue::Func(Arc::new(Function::User(FormulaClosure {
-            definition: FormulaFunction {
-                parameters: None,
-                body: Arc::from(ast),
-            },
+            definition: FormulaFunction::new(None, Arc::from(ast)),
             captures: IndexMap::new().into(),
         })));
         if !current_segment.is_empty() {
@@ -5062,10 +5376,7 @@ pub fn split_fmt_str(text: &str) -> Result<EvalValue>{
             Arc::from([]),
         );
         let func = EvalValue::Func(Arc::new(Function::User(FormulaClosure {
-            definition: FormulaFunction {
-                parameters: None,
-                body: Arc::from(body),
-            },
+            definition: FormulaFunction::new(None, Arc::from(body)),
             captures: IndexMap::new().into(),
         })));
         //println!("Resolved function: {}", func);
@@ -6660,10 +6971,7 @@ impl Parser {
         }
         self.expect(Token::Arrow)?;
         let body = self.parse_expression()?;
-        Ok(Expr::Function(FormulaFunction {
-            parameters: Some(parameters.into()),
-            body: Arc::new(body),
-        }))
+        Ok(Expr::Function(FormulaFunction::new(Some(parameters.into()), Arc::new(body))))
     }
 
     /// Parses `let x = value, y = value for expression`.
@@ -7434,10 +7742,7 @@ pub fn compile_fmt(formula: &str) -> Result<Expr> {
                 let tokens = Tokenizer::new(&expr);
                 let parser = Parser::new(tokens.tokenize()?);
                 let expr = parser.parse()?;
-                let func = FormulaFunction {
-                    parameters: None,
-                    body: Arc::new(expr),
-                };
+                let func = FormulaFunction::new(None, Arc::new(expr));
                 let closure = FormulaClosure::without_captures(func);
                 let func = EvalValue::Func(Arc::new(Function::User(closure)));
                 parts.push(func);
@@ -7476,7 +7781,7 @@ pub mod builtins {
     use crate::formula::{
         Env, EvalKey, EvalType, EvalValue, FormulaEngine, Function, expect_arity, expect_arity_between, full_formula, get_path, has_path, indexof_object, indexof_str, minmax, mul_values, normalize_index, pop_values, power_values, python_round, range_values, shuffle, sum_values, try_i64_to_f64, zip_arrays,
     };
-    use crate::err::{ArgumentCount, Error, Result, ResultContext, bail, error};
+    use crate::err::{ArgumentCount, Error, Message, Result, ResultContext, bail, error};
     use indexmap::IndexMap;
     use rand::distr::weighted::Weight;
 use rand::{Rng, RngExt};
@@ -7883,6 +8188,14 @@ use rand::{Rng, RngExt};
         env: &Env,
     ) -> Result<EvalValue> {
         if let Some(msg) = arguments.get(0) {
+            if !formula.allow_alloc {
+                // Formatting the value allocates. A string the formula already holds is
+                // shared instead.
+                return Err(match msg {
+                    EvalValue::String(text) => Error::User(Message::Shared(text.clone())),
+                    _ => Error::User(Message::Static("error() was called with a value that cannot be shown without allocating")),
+                });
+            }
             formula.charge_text(msg)?;
             bail!(User, "{}", msg.display_raw());
         } else {
@@ -10150,16 +10463,16 @@ use rand::{Rng, RngExt};
         _env: &Env,
     ) -> Result<EvalValue> {
         expect_arity("trim", arguments, 1)?;
+        let value = string_argument("trim", arguments)?;
+        let trimmed = value.trim();
+        if trimmed == value.as_ref() {
+            // Nothing to trim: the string is shared, not copied.
+            return Ok(EvalValue::String(value.clone()));
+        }
         if !_formula.allow_alloc {
             return Err(Error::ForbiddenAllocation(Some("Attempted to use `trim` when allocations are not allowed")));
         }
-        let value = string_argument("trim", arguments)?;
-        let trimmed = value.trim();
-        Ok(EvalValue::String(if trimmed == value.as_ref() {
-            value.clone()
-        } else {
-            trimmed.into()
-        }))
+        Ok(EvalValue::String(trimmed.into()))
     }
 
     /// `str.replace(from, to)`: every occurrence of `from` replaced by `to`. An empty `from`
