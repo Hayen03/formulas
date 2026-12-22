@@ -4236,7 +4236,7 @@ impl FormulaEngine {
 }
 
 /// Checks if the given string is a valid identifier, consisting only of word characters (not starting with a digit) and is non-empty.
-fn is_identifier(s: &str) -> bool {
+pub fn is_identifier(s: &str) -> bool {
     if s.is_empty() {
         return false;
     }
