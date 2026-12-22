@@ -2784,6 +2784,10 @@ impl FormulaEngine {
     /// Default step limit of one top-level evaluation: ten million steps, well under a
     /// second of work on a desktop machine.
     pub const DEFAULT_MAX_STEPS: u64 = 10_000_000;
+
+    /// Default maximum active call depth shared by built-in and user-defined functions.
+    pub const DEFAULT_MAX_REC: usize = 32;
+
     /// Creates a formula engine with deterministic randomness when `seed` is supplied.
     ///
     /// Parsed expressions are cached by normalized source text for reuse.
@@ -2795,8 +2799,8 @@ impl FormulaEngine {
         Self {
             rng,
             globals: GLOBAL_ENV.clone().into_engine_globals(),
-            call_stack: Vec::new(),
-            max_rec: 32,
+            call_stack: Vec::with_capacity(Self::DEFAULT_MAX_REC),
+            max_rec: Self::DEFAULT_MAX_REC,
             capture_ignore: Arc::new([]),
             max_alloc: None,
             alloc_used: 0,
@@ -2823,6 +2827,7 @@ impl FormulaEngine {
     /// The default is 32.
     pub fn with_max_rec(mut self, max_rec: usize) -> Self {
         self.max_rec = max_rec;
+        self.call_stack.reserve(self.max_rec.saturating_sub(self.call_stack.capacity()));
         self
     }
     /// Returns the maximum active call depth shared by built-in and user-defined functions.
@@ -3098,6 +3103,9 @@ impl FormulaEngine {
         // work (an empty body, a cheap builtin) still count.
         self.charge_steps(1)?;
         if self.call_stack.len() >= self.max_rec {
+            if !self.allow_alloc {
+                return Err(Error::ForbiddenAllocation(Some("Attempted to exceed the recursion limit when allocations are not allowed")));
+            }
             let mut chain = self.call_stack.clone();
             chain.push(name);
             return Err(Error::RecursionLimit {
