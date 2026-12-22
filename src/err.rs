@@ -480,12 +480,6 @@ pub enum Error {
     StepLimit {
         limit: u64,
     },
-    /// A built-in function could not be resolved, usually while deserializing a value that
-    /// refers to a built-in missing from [`crate::builtins::ALL_BUILTINS`].
-    InvalidBuiltin {
-        name: String,
-        reason: String,
-    },
     /// A string that cannot be converted to an integer, as in `int('abc')`.
     InvalidInteger {
         value: String,
@@ -685,11 +679,6 @@ impl Error {
                 data.insert(EvalKey("limit".into()), EvalValue::Int(i64::try_from(*limit).unwrap_or(i64::MAX)));
                 "StepLimit"
             },
-            Error::InvalidBuiltin { name, reason: _ } => {
-                data.insert(EvalKey("name".into()), EvalValue::String(name.clone().into()));
-                // data.insert("reason".into(), EvalValue::String(reason.clone().into()));
-                "InvalidBuiltin"
-            },
             Error::InvalidInteger { value, source: _ } => {
                 data.insert(EvalKey("value".into()), EvalValue::String(value.clone().into()));
                 "InvalidInteger"
@@ -812,9 +801,6 @@ impl fmt::Display for Error {
                 f,
                 "Step limit exceeded: this formula took more than {limit} evaluation steps"
             )?,
-            Self::InvalidBuiltin { name, reason } => {
-                write!(f, "Invalid builtin `{name}`: {reason}")?
-            }
             Self::InvalidInteger { value, .. } => write!(
                 f,
                 "Cannot convert {value} to an integer: the string is not a valid integer representation"

@@ -544,7 +544,7 @@ fn evaluation_errors_are_matchable_without_parsing_messages() {
     ));
     assert!(matches!(
         engine.evaluate("error('custom failure')", &env).unwrap_err().without_context(),
-        Error::User(message) if message == "\"custom failure\""
+        Error::User(message) if message == "custom failure"
     ));
     assert!(matches!(
         engine.evaluate("missing_name", &env).unwrap_err().without_context(),
@@ -641,15 +641,24 @@ fn numeric_conversion_errors_preserve_standard_sources() {
     assert_eq!(source.kind(), &IntErrorKind::PosOverflow);
 }
 
+/// A deserialized built-in is looked up by name when it is called, not when it is read: an
+/// unknown name deserializes, and calling it fails with a typed error.
 #[test]
-fn builtin_deserialization_uses_typed_errors() {
-    let error =
-        Function::try_from(FunctionSerializer::Builtin("missing_builtin".into())).unwrap_err();
-    assert!(matches!(&error, Error::InvalidBuiltin { name, .. } if name == "missing_builtin"));
-    // Serde still reports the typed conversion failure through its native error.
-    let error =
-        serde_json::from_str::<EvalValue>(r#"{"Func":{"Builtin":"missing_builtin"}}"#).unwrap_err();
-    assert!(error.to_string().contains("missing_builtin"));
+fn unknown_builtins_fail_when_called() {
+    let function = Function::try_from(FunctionSerializer::Builtin("missing_builtin".into())).unwrap();
+    assert!(matches!(&function, Function::Deferred(name) if name.as_ref() == "missing_builtin"));
+    let value = serde_json::from_str::<EvalValue>(r#"{"Func":{"Builtin":"missing_builtin"}}"#).unwrap();
+    let mut env = Env::new();
+    let _ = env.insert("f", value);
+    let error = engine().evaluate("f(1)", &env).unwrap_err();
+    assert!(
+        matches!(error.without_context(), Error::MissingBuiltin { name, .. } if name == "missing_builtin"),
+        "{error:#}"
+    );
+    // A known name resolves to the built-in.
+    let value = serde_json::from_str::<EvalValue>(r#"{"Func":{"Builtin":"abs"}}"#).unwrap();
+    let _ = env.insert("f", value);
+    assert_eq!(engine().evaluate("f(-2)", &env).unwrap(), EvalValue::Int(2));
 }
 
 #[test]
@@ -1590,7 +1599,7 @@ fn formatting_and_escaped_dollar() {
         engine
             .format("$name has ${count + 1} items and $$3.".into(), &env)
             .unwrap(),
-        "\"Violet\" has 8 items and $3.".into()
+        "Violet has 8 items and $3.".into()
     );
 }
 
@@ -1723,7 +1732,7 @@ fn dictionary_formulas_are_delimited_correctly() {
                 &Env::new()
             )
             .unwrap(),
-        "Result: \"}\".".into()
+        "Result: }.".into()
     );
     assert_eq!(
         full_formula("${{'a': 1} + {'b': 2}}"),
@@ -1915,10 +1924,11 @@ fn allocation_budget_is_per_evaluation() {
     assert_eq!(engine.evaluate("range(0, 10, 3)", &env).unwrap().to_string(), "[0, 3, 6, 9]");
 }
 
+/// An engine with the recommended memory limit. The limit is off by default.
 fn engine_with_default_budget() -> FormulaEngine {
     let engine = FormulaEngine::new(Some(1));
-    assert_eq!(engine.get_max_alloc(), Some(FormulaEngine::DEFAULT_MAX_ALLOC));
-    engine
+    assert_eq!(engine.get_max_alloc(), None, "the memory limit is off by default");
+    engine.with_max_alloc(FormulaEngine::DEFAULT_MAX_ALLOC)
 }
 /// Error messages show a short preview of a huge value without rendering all of it.
 #[test]
@@ -1983,7 +1993,8 @@ fn limits_can_be_disabled() {
 #[test]
 fn without_the_tracker_memory_is_cumulative() {
     assert!(!crate::tracking::is_active());
-    let mut engine = FormulaEngine::new(Some(1));
+    // Memory is only counted when there is a limit to check it against.
+    let mut engine = FormulaEngine::new(Some(1)).with_max_alloc(FormulaEngine::DEFAULT_MAX_ALLOC);
     engine.evaluate("len(range(1000))", &Env::new()).unwrap();
     assert!(engine.allocated() >= 1000 * size_of::<EvalValue>());
 }

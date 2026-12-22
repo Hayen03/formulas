@@ -2161,9 +2161,9 @@ impl std::fmt::Display for CallName {
 
 /// Stores named values exposed to formula evaluation.
 ///
-/// Cloning an environment and adding up to [`INLINE_PARENTS`] parents never allocates, and
-/// neither does a [`frame`](Self::frame): this is what lets `let` bindings and function
-/// parameters work in allocation-free evaluation.
+/// Cloning an environment and adding up to four parents never allocates, and neither does
+/// binding one name in a stack frame on top of it: this is what lets `let` bindings and
+/// function parameters work in allocation-free evaluation.
 #[derive(Clone, Debug)]
 pub struct Env<'a> {
     /// Enclosing scopes, searched in order after this one's own bindings. Borrowed, so a child
@@ -2923,12 +2923,13 @@ impl From<&Function> for FunctionSerializer {
         }
     }
 }
-/// Rebuilds a function, looking built-ins up by name in [`builtins::ALL_BUILTINS`].
+/// Rebuilds a function. A built-in is stored by name only, as [`Function::Deferred`]: it is
+/// looked up in the engine's globals when it is called, and a name with no built-in fails
+/// then, with [`Error::MissingBuiltin`].
 ///
 /// # Errors
 ///
-/// [`Error::InvalidBuiltin`] when no built-in has that name, or when the registry entry
-/// is not a built-in function.
+/// When a user function's body is not a valid expression.
 impl TryFrom<FunctionSerializer> for Function {
     type Error = crate::err::Error;
     fn try_from(serializer: FunctionSerializer) -> Result<Self, Self::Error> {
@@ -3042,7 +3043,8 @@ impl FormulaEngine {
     }
 
     /// Sets the memory limit, in bytes, of one top-level evaluation, or disables it
-    /// with `None`. The default is [`DEFAULT_MAX_ALLOC`] (128 MiB).
+    /// with `None`. There is no limit by default; [`DEFAULT_MAX_ALLOC`](Self::DEFAULT_MAX_ALLOC)
+    /// (128 MiB) is a reasonable one for formulas written by users.
     ///
     /// ```
     /// # use formulas::FormulaEngine;
@@ -3093,7 +3095,8 @@ impl FormulaEngine {
     }
 
     /// Sets the step limit of one top-level evaluation, or disables it with `None`.
-    /// The default is [`DEFAULT_MAX_STEPS`].
+    /// There is no limit by default; [`DEFAULT_MAX_STEPS`](Self::DEFAULT_MAX_STEPS) is a
+    /// reasonable one for formulas written by users.
     ///
     /// ```
     /// # use formulas::FormulaEngine;
