@@ -3426,6 +3426,9 @@ impl FormulaEngine {
                     .context("Evaluating the let body")
             }
             Expr::Array(values) => {
+                if !self.allow_alloc {
+                    return Err(Error::AllocationNotAllowed);
+                }
                 let mut array = self.try_vec(values.len())?;
                 for (index, value) in values.iter().enumerate() {
                     array.push(
@@ -3436,6 +3439,9 @@ impl FormulaEngine {
                 Ok(EvalValue::Array(array.into()))
             }
             Expr::Object(entries) => {
+                if !self.allow_alloc {
+                    return Err(Error::AllocationNotAllowed);
+                }
                 let mut values = self.try_map(entries.len())?;
                 for (index, (key, value)) in entries.iter().enumerate() {
                     let key = self
@@ -3461,6 +3467,9 @@ impl FormulaEngine {
                 value,
                 comprehension,
             } => {
+                if !self.allow_alloc {
+                    return Err(Error::AllocationNotAllowed);
+                }
                 let bindings = self.comprehension_bindings(comprehension, env)?;
                 let mut values = Vec::new();
                 for local_env in bindings {
@@ -3480,6 +3489,9 @@ impl FormulaEngine {
                 value,
                 comprehension,
             } => {
+                if !self.allow_alloc {
+                    return Err(Error::AllocationNotAllowed);
+                }
                 let bindings = self.comprehension_bindings(comprehension, env)?;
                 let mut values = IndexMap::new();
                 for local_env in bindings {
@@ -3694,6 +3706,9 @@ impl FormulaEngine {
                     })
             }
             Expr::Slice { object, start, end, step } => {
+                if !self.allow_alloc {
+                    return Err(Error::AllocationNotAllowed);
+                }
                 let object = self.evaluate_ast(object, env)?;
                 let mut bound = |expr: &Option<Arc<Expr>>| -> Result<Option<i64>> {
                     match expr {
