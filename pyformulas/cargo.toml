@@ -19,3 +19,4 @@ crate-type = ["cdylib"]
 pyo3 = { version = "0.30", features = ["extension-module", "py-clone"] }
 formulas = { path = "../" }
 indexmap = {version="2",features=["serde"]}
+typed-arena = "2.0"

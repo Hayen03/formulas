@@ -1,114 +1,159 @@
-use indexmap::IndexMap;
-use pyo3::{exceptions::PyValueError, prelude::*, types::{PyDict}};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
-#[pyclass]
-#[derive(Clone)]
-pub(crate) struct StaticEnv {
-    pub(crate) inner: &'static formulas::Env<'static>,
-}
-#[pyclass]
-#[derive(Clone)]
-pub(crate) struct OwnedEnv {
-    pub(crate) inner: formulas::Env<'static>,
-}
+use pyo3::{exceptions::{PyKeyError, PyTypeError, PyValueError}, prelude::*, types::{PyDict, PyTuple}};
+use typed_arena::Arena;
 
-#[derive(Clone)]
-pub(crate) enum EnvInner {
-    Static(Py<StaticEnv>),
-    Owned{
-        inner: Py<OwnedEnv>,
-    },
-}
+use crate::values::{ev_to_py, py_to_ev};
 
-#[pyclass]
-#[derive(Clone)]
+/// A scope: its own variables, plus parents searched in order when a name is missing.
+/// The parents are fixed at creation, so the graph can never contain a cycle;
+/// the variables can change, and children see those changes (like `collections.ChainMap`).
+#[pyclass(frozen, mapping)]
 pub struct Env {
-    pub(crate) inner: EnvInner,
+    vars: RwLock<formulas::Env<'static>>,
+    parents: Vec<Py<Env>>,
+    read_only: bool,
 }
 
-#[pymethods]
 impl Env {
-    #[new]
-    #[pyo3(signature = (**kwargs))]
-    pub fn new<'py>(py: Python<'py>, kwargs: Option<&Bound<'py, PyDict>>) -> PyResult<Self> {
-        let mut inner = formulas::Env::new();
-        if let Some(kwargs) = kwargs {
-            for (key, val) in kwargs.iter() {
-                let key = key.extract::<String>()?;
-                let key: Arc<str> = Arc::from(key);
-                let val = crate::values::py_to_ev(py, val.unbind())?;
-                inner.insert(key, val)
-                    .map_err(|err| PyValueError::new_err(format!("{:#}", err)))?;
-            }
-        }
-        let inner = EnvInner::Owned{
-            inner: Py::new(py, OwnedEnv { inner })?,
-        };
-        Ok(Self{ inner })
+    fn from_parts(vars: formulas::Env<'static>, parents: Vec<Py<Env>>, read_only: bool) -> Self {
+        Self { vars: RwLock::new(vars), parents, read_only }
     }
 
-    #[pyo3(signature = (**kwargs))]
-    pub fn add<'py>(&mut self, py: Python<'py>, kwargs: Option<&Bound<'py, PyDict>>) -> PyResult<()> {
-        if let EnvInner::Owned{inner, ..} = &mut self.inner {
-            if let Some(kwargs) = kwargs {
-                let to_add = kwargs.iter().map(|(key, val)| {
-                    let key = key.extract::<String>()?;
-                    let key: Arc<str> = Arc::from(key);
-                    let val = crate::values::py_to_ev(py, val.unbind())?;
-                    Ok((key, val))
-                }).collect::<Result<IndexMap<_, _>, PyErr>>()?;
-                inner.bind(py).borrow_mut().inner.extend(&to_add).map_err(|err| PyValueError::new_err(format!("{:#}", err)))?;
-            }
-        } else {
-            return Err(PyValueError::new_err("Cannot add to a static environment"));
+    fn insert(&self, key: Arc<str>, value: formulas::EvalValue) -> PyResult<()> {
+        if self.read_only {
+            return Err(PyTypeError::new_err("this environment is read-only"));
+        }
+        self.vars.write().unwrap().insert(key, value)
+            .map_err(|err| PyValueError::new_err(format!("{err:#}")))
+    }
+
+    fn insert_dict(&self, py: Python<'_>, dict: &Bound<'_, PyDict>) -> PyResult<()> {
+        for (key, value) in dict.iter() {
+            let key: String = key.extract()?;
+            self.insert(key.into(), py_to_ev(py, value.unbind())?)?;
         }
         Ok(())
     }
 
-    /* TODO: find a way to properly implement `.with_parents` method
-    #[pyo3(signature = (*args))]
-    pub fn with_parents<'py>(&self, py: Python<'py>, args: &Bound<'py, PyTuple>) -> PyResult<Self> {
-        if let Self::Owned{inner, parents} = self {
-            let next_parents: Vec<Py<Env>> = args.iter()
-                .map(|arg| {
-                    // find a way to extract a Py<Env> from the argument
-                    todo!()
-                    //arg.extract::<Py<Env>>()
-                })
-                .collect::<Result<Vec<_>, CastError<'_, '_>>>()?;
-            let mut new_env = inner.clone();
-            let mut new_parents: Vec<Py<Env>> = parents.iter().cloned().collect();
-            for parent in next_parents {
-                let parent_ref: &Bound<'py, Env> = parent.bind(py);
-                match parent_ref.get() {
-                    Self::Static(env) => {
-                        let reference: &'static formulas::Env = env.bind(py).borrow().inner;
-                        let mut bind = new_env.bind(py);
-                        let mut bind_mut = bind.borrow_mut();
-                        bind_mut.inner = bind_mut.clone().inner.with_parent(reference);
-                    },
-                    Self::Owned{inner: _parent_inner, ..} => {
-                        // find a way to add parents...
-                        todo!();
-                    },
+    /// Builds the borrowed `formulas::Env` chain for this node inside `arena`.
+    /// Each node's own variables are cloned (cheap: they are behind an `Arc`).
+    pub(crate) fn materialize<'a>(
+        &self,
+        py: Python<'_>,
+        arena: &'a Arena<formulas::Env<'a>>,
+    ) -> &'a formulas::Env<'a> {
+        let mut env: formulas::Env<'a> = self.vars.read().unwrap().clone();
+        for parent in &self.parents {
+            env = env.with_parent(parent.get().materialize(py, arena));
+        }
+        arena.alloc(env)
+    }
+
+    /// Flattens this node and its parents into one owned environment.
+    pub(crate) fn to_owned_env(&self, py: Python<'_>) -> formulas::Env<'static> {
+        let arena = Arena::new();
+        self.materialize(py, &arena).solidified()
+    }
+
+    pub(crate) fn child_of(py: Python<'_>, parent: Py<Env>, vars: &Bound<'_, PyDict>) -> PyResult<Self> {
+        let env = Env::from_parts(formulas::Env::new(), vec![parent], false);
+        env.insert_dict(py, vars)?;
+        Ok(env)
+    }
+
+    /// Accepts an `Env`, a `dict`, or `None` (an empty scope).
+    pub(crate) fn coerce(py: Python<'_>, value: Option<&Bound<'_, PyAny>>) -> PyResult<Py<Env>> {
+        match value {
+            None => Py::new(py, Env::from_parts(formulas::Env::new(), Vec::new(), false)),
+            Some(value) => {
+                if let Ok(env) = value.cast::<Env>() {
+                    return Ok(env.clone().unbind());
                 }
-                
-                new_parents.push(parent);
+                let dict = value.cast::<PyDict>().map_err(|_| {
+                    PyTypeError::new_err("expected an Env or a dict")
+                })?;
+                let env = Env::from_parts(formulas::Env::new(), Vec::new(), false);
+                env.insert_dict(py, dict)?;
+                Py::new(py, env)
             }
-            Ok(Self::Owned{
-                inner: new_env,
-                parents: new_parents,
-            })
-        } else {
-            Err(PyValueError::new_err("Cannot create with_parents from a static environment"))
         }
     }
-    */
+}
 
+#[pymethods]
+impl Env {
+    /// `Env(*parents, **vars)`: each parent is an `Env` or a dict, searched in order.
+    #[new]
+    #[pyo3(signature = (*parents, **vars))]
+    fn new(
+        py: Python<'_>,
+        parents: &Bound<'_, PyTuple>,
+        vars: Option<&Bound<'_, PyDict>>,
+    ) -> PyResult<Self> {
+        let parents = parents.iter()
+            .map(|parent| Env::coerce(py, Some(&parent)))
+            .collect::<PyResult<Vec<_>>>()?;
+        let env = Env::from_parts(formulas::Env::new(), parents, false);
+        if let Some(vars) = vars { env.insert_dict(py, vars)?; }
+        Ok(env)
+    }
+
+    /// A new child scope of this one: `scope.child(x=1)`.
+    #[pyo3(signature = (vars=None, **kwargs))]
+    fn child(
+        slf: &Bound<'_, Self>,
+        vars: Option<&Bound<'_, PyDict>>,
+        kwargs: Option<&Bound<'_, PyDict>>,
+    ) -> PyResult<Self> {
+        let py = slf.py();
+        let env = Env::from_parts(formulas::Env::new(), vec![slf.clone().unbind()], false);
+        if let Some(vars) = vars { env.insert_dict(py, vars)?; }
+        if let Some(kwargs) = kwargs { env.insert_dict(py, kwargs)?; }
+        Ok(env)
+    }
+
+    #[getter]
+    fn parents(&self, py: Python<'_>) -> Vec<Py<Env>> {
+        self.parents.iter().map(|parent| parent.clone_ref(py)).collect()
+    }
+
+    fn __getitem__(&self, py: Python<'_>, key: &str) -> PyResult<Py<PyAny>> {
+        let arena = Arena::new();
+        let env = self.materialize(py, &arena);
+        match env.get(key) {
+            Some(value) => ev_to_py(py, value.clone()),
+            None => Err(PyKeyError::new_err(key.to_owned())),
+        }
+    }
+
+    fn __setitem__(&self, py: Python<'_>, key: String, value: Py<PyAny>) -> PyResult<()> {
+        self.insert(key.into(), py_to_ev(py, value)?)
+    }
+
+    fn __contains__(&self, py: Python<'_>, key: &str) -> bool {
+        let arena = Arena::new();
+        self.materialize(py, &arena).get(key).is_some()
+    }
+
+    #[pyo3(signature = (vars=None, **kwargs))]
+    fn update(&self, py: Python<'_>, vars: Option<&Bound<'_, PyDict>>, kwargs: Option<&Bound<'_, PyDict>>) -> PyResult<()> {
+        if let Some(vars) = vars { self.insert_dict(py, vars)?; }
+        if let Some(kwargs) = kwargs { self.insert_dict(py, kwargs)?; }
+        Ok(())
+    }
+
+    fn __repr__(&self) -> String {
+        let vars = self.vars.read().unwrap();
+        if self.read_only {
+            return "Env.builtins".to_owned();
+        }
+        format!("Env(<{} names>, parents={})", vars.vars.len(), self.parents.len())
+    }
+
+    /// The built-in functions, as a read-only scope to use as a parent.
     #[classattr]
-    pub fn builtins(py: Python<'_>) -> Self {
-        let inner = EnvInner::Static(Py::new(py, StaticEnv{ inner: &*formulas::builtins::GLOBAL_ENV }).unwrap());
-        Self{ inner }
+    fn builtins(py: Python<'_>) -> PyResult<Py<Env>> {
+        Py::new(py, Env::from_parts(formulas::builtins::GLOBAL_ENV.clone(), Vec::new(), true))
     }
 }
