@@ -11,7 +11,7 @@ use rand::{Rng, SeedableRng, RngExt};
 use rand_chacha::ChaCha8Rng;
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashSet, VecDeque};
 use std::sync::Arc;
 use serde::de::{Error as DeError};
 use std::sync::LazyLock as Lazy;
@@ -1305,6 +1305,15 @@ impl EvalValue {
             ),
         }
     }
+    /// Like [`try_add`](Self::try_add), but checks the engine's allocation policy for str, list, and dict (concatenations).
+    pub fn checked_try_add(&self, other: &Self, engine: &FormulaEngine) -> Result<Self> {
+        match (self, other) {
+            (Self::Array(_), Self::Array(_)) if !engine.allow_alloc => Err(Error::ForbiddenAllocation),
+            (Self::String(_), Self::String(_)) if !engine.allow_alloc => Err(Error::ForbiddenAllocation),
+            (Self::Object(_), Self::Object(_)) if !engine.allow_alloc => Err(Error::ForbiddenAllocation),
+            _ => self.try_add(other),
+        }
+    }
     /// Formula `-` on numbers. Two integers subtract with overflow checking; any float makes
     /// the result a float.
     ///
@@ -1388,11 +1397,49 @@ impl EvalValue {
                     Ok(Self::String((*b).repeat(*a as usize).into()))
                 }
             }
+            (Self::Array(arr), Self::Int(b)) => {
+                if *b < 0 {
+                    bail!(InvalidArgument,
+                        "Cannot multiply {} by {}: an array repetition count cannot be negative",
+                        self.diagnostic(),
+                        other.diagnostic()
+                    );
+                }
+                if *b == 1 {
+                    Ok(Self::Array(arr.clone()))
+                } else {
+                    Ok(Self::Array(arr.iter().cloned().cycle().take(arr.len() * (*b as usize)).collect()))
+                }
+            },
+            (Self::Int(b), Self::Array(arr)) => {
+                if *b < 0 {
+                    bail!(InvalidArgument,
+                        "Cannot multiply {} by {}: an array repetition count cannot be negative",
+                        self.diagnostic(),
+                        other.diagnostic()
+                    );
+                }
+                if *b == 1 {
+                    Ok(Self::Array(arr.clone()))
+                } else {
+                    Ok(Self::Array(arr.iter().cloned().cycle().take(arr.len() * (*b as usize)).collect()))
+                }
+            },
             _ => bail!(Type,
                 "Cannot multiply {} and {}: both values must be numeric, or one must be a string and the other an integer",
                 self.diagnostic(),
                 other.diagnostic()
             ),
+        }
+    }
+    /// Checked multiplication that respects the allocation rules of the engine.
+    pub fn checked_try_mul(&self, other: &Self, engine: &FormulaEngine) -> Result<Self> {
+        match (self, other) {
+            (Self::String(_), Self::Int(_)) if !engine.allow_alloc => {Err(Error::ForbiddenAllocation).context("Attempted to repeat a str while allocation are not allowed")},
+            (Self::Int(_), Self::String(_)) if !engine.allow_alloc => {Err(Error::ForbiddenAllocation).context("Attempted to repeat a str while allocation are not allowed")},
+            (Self::Array(_), Self::Int(_)) if !engine.allow_alloc => {Err(Error::ForbiddenAllocation).context("Attempted to repeat an array while allocation are not allowed")},
+            (Self::Int(_), Self::Array(_)) if !engine.allow_alloc => {Err(Error::ForbiddenAllocation).context("Attempted to repeat an array while allocation are not allowed")},
+            _ => self.try_mul(other),
         }
     }
     /// Formula `/`: true division. The result is always a float, even for two integers
@@ -2717,9 +2764,6 @@ pub struct FormulaEngine {
     /// Source of every random number (`dice`, `random`, `shuffle`, ...). Seeded from
     /// [`FormulaEngine::new`], so a fixed seed replays the same rolls.
     rng: ChaCha8Rng,
-    /// Parsed formulas keyed by their source text, so a formula evaluated repeatedly is only
-    /// tokenized and parsed once. Never evicted: it grows with the number of distinct formulas.
-    cache: HashMap<Arc<str>, Expr>,
     /// Engine globals: the built-ins plus anything set with [`FormulaEngine::with_globals`].
     /// Every evaluation uses them as the outermost scope.
     globals: Env<'static>,
@@ -2747,6 +2791,8 @@ pub struct FormulaEngine {
     /// Nesting of evaluations and calls. Both budgets reset when it rises from zero, so a
     /// function called from inside an evaluation shares the caller's budgets.
     scope_depth: usize,
+    /// Whether allocations are allowed by the engine.
+    allow_alloc: bool,
 }
 
 impl FormulaEngine {
@@ -2766,7 +2812,6 @@ impl FormulaEngine {
         };
         Self {
             rng,
-            cache: HashMap::new(),
             globals: GLOBAL_ENV.clone().into_engine_globals(),
             call_stack: Vec::new(),
             max_rec: 32,
@@ -2777,6 +2822,7 @@ impl FormulaEngine {
             max_steps: None,
             steps: 0,
             scope_depth: 0,
+            allow_alloc: true,
         }
     }
 
@@ -2800,6 +2846,12 @@ impl FormulaEngine {
     /// Returns the maximum active call depth shared by built-in and user-defined functions.
     pub fn get_max_rec(&self) -> usize {
         self.max_rec
+    }
+    /// Sets whether allocations are allowed by the engine.
+    /// The default is `true`.
+    pub fn with_allow_alloc(mut self, allow_alloc: bool) -> Self {
+        self.allow_alloc = allow_alloc;
+        self
     }
 
     /// Sets the memory limit, in bytes, of one top-level evaluation, or disables it
@@ -2967,6 +3019,9 @@ impl FormulaEngine {
     /// when the system allocator refuses the reservation (this can happen even with the
     /// limit disabled).
     pub fn try_vec<T>(&mut self, capacity: usize) -> Result<Vec<T>> {
+        if !self.allow_alloc {
+            return Err(Error::ForbiddenAllocation);
+        }
         self.charge_items::<T>(capacity)?;
         let mut values = Vec::new();
         values.try_reserve_exact(capacity).map_err(|_| Error::AllocationFailed {
@@ -2977,6 +3032,9 @@ impl FormulaEngine {
 
     /// Returns an empty string with room for `capacity` bytes, checked against the limit.
     fn try_string(&mut self, capacity: usize) -> Result<String> {
+        if !self.allow_alloc {
+            return Err(Error::ForbiddenAllocation);
+        }
         self.charge_alloc(capacity)?;
         let mut text = String::new();
         text.try_reserve_exact(capacity)
@@ -2986,6 +3044,9 @@ impl FormulaEngine {
 
     /// Returns an empty dictionary with room for `capacity` entries, checked against the limit.
     fn try_map(&mut self, capacity: usize) -> Result<IndexMap<EvalKey, EvalValue>> {
+        if !self.allow_alloc {
+            return Err(Error::ForbiddenAllocation);
+        }
         // IndexMap stores each entry with its hash, hence the extra u64.
         self.charge_items::<(EvalKey, EvalValue, u64)>(capacity)?;
         let mut map = IndexMap::new();
@@ -2997,6 +3058,9 @@ impl FormulaEngine {
 
     /// Checks one more element pushed into a growing vector, then reserves room for it.
     fn grow<T>(&mut self, values: &mut Vec<T>) -> Result<()> {
+        if !self.allow_alloc {
+            return Err(Error::ForbiddenAllocation);
+        }
         self.charge_items::<T>(1)?;
         values.try_reserve(1).map_err(|_| Error::AllocationFailed {
             requested: values.len().saturating_add(1).saturating_mul(size_of::<T>()),
@@ -3074,7 +3138,7 @@ impl FormulaEngine {
     pub fn d20(&mut self) -> i64 {
         self.rng.random_range(1..=20)
     }
-    /// Parses (or retrieves the cached AST for) `expression` and evaluates it against `env`.
+    /// Parses `expression` and evaluates it against `env`.
     ///
     /// An optional outer `${...}` wrapper is stripped before parsing.
     ///
@@ -3088,19 +3152,16 @@ impl FormulaEngine {
     /// The body of [`evaluate`](Self::evaluate), run inside the evaluation scope.
     ///
     /// Strips an outer `${...}` and the `$` sigils of `$name` variables, then parses the text
-    /// (or reuses the cached AST) and evaluates it with the engine globals as the outermost
+    /// and evaluates it with the engine globals as the outermost
     /// scope. Errors are wrapped with the formula's source text for context.
     fn evaluate_inner(&mut self, expression: &str, env: &Env) -> Result<EvalValue> {
         let expression = full_formula(expression).unwrap_or(expression);
         let expression: Arc<str> = Arc::from(strip_formula_dollars(expression));
-        let ast = if let Some(ast) = self.cache.get(&expression) {
-            ast.clone()
-        } else {
+        let ast = {
             let tokens = Tokenizer::new(&expression)
                 .tokenize()
                 .with_context(|| format!("Lexical error in formula '{expression}'"))?;
             let ast = Parser::new(tokens).parse().with_context(|| format!("Syntax error in formula '{expression}'"))?;
-            self.cache.insert(expression.clone(), ast.clone());
             ast
         };
         
@@ -3524,13 +3585,13 @@ impl FormulaEngine {
                 let left = self.evaluate_ast(left, env)?;
                 let right = self.evaluate_ast(right, env)?;
                 self.charge_binary(operator, &left, &right)?;
-                evaluate_binary(operator, left, right)
+                evaluate_binary(operator, left, right, self)
             }
             Expr::CompareChain(first, comparisons) => {
                 let mut left = self.evaluate_ast(first, env)?;
                 for (operator, right_expression) in comparisons.iter() {
                     let right = self.evaluate_ast(right_expression, env)?;
-                    let result = evaluate_binary(operator, left.clone(), right.clone())?;
+                    let result = evaluate_binary(operator, left.clone(), right.clone(), self)?;
                     if !result.truthy() {
                         return Ok(EvalValue::Bool(false));
                     }
@@ -3677,6 +3738,14 @@ impl FormulaEngine {
     pub fn evalexpr(&mut self, expression: &Expr, env: &Env) -> Result<EvalValue> {
         let globals = self.globals.clone();
         self.scoped(|engine| engine.evaluate_ast(expression, &env.clone().with_parent(&globals)))
+    }
+    /// Evaluates an expression in the given environment without allowing any allocations.
+    pub fn evalexpr_noalloc(&mut self, expression: &Expr, env: &Env) -> Result<EvalValue> {
+        let old = self.allow_alloc;
+        self.allow_alloc = false;
+        let result = self.evalexpr(expression, env);
+        self.allow_alloc = old;
+        result
     }
 
     /// Calls a stored member or registered method with the correct receiver semantics.
@@ -4547,13 +4616,14 @@ fn evaluate_binary(
     operator: &BinaryOperator,
     left: EvalValue,
     right: EvalValue,
+    engine: &FormulaEngine,
 ) -> Result<EvalValue> {
     match operator {
-        BinaryOperator::Add => add_values(left, right),
+        BinaryOperator::Add => left.checked_try_add(&right, engine),
         BinaryOperator::Subtract => {
             numeric_binary(left, right, |a, b| a - b, |a, b| a.checked_sub(b))
         }
-        BinaryOperator::Multiply => multiply_values(left, right),
+        BinaryOperator::Multiply => left.checked_try_mul(&right, engine),
         BinaryOperator::Divide => {
             let divisor = right
                 .to_f64()
@@ -4621,14 +4691,7 @@ fn evaluate_binary(
         ),
     }
 }
-/// Applies formula-language `+` semantics to two already evaluated operands.
-///
-/// # Errors
-///
-/// Returns an error for unsupported type pairs.
-fn add_values(left: EvalValue, right: EvalValue) -> Result<EvalValue> {
-    left.try_add(&right)
-}
+
 /// Implements `range(stop)`, `range(start, stop)` and `range(start, stop, step)`, with
 /// Python's semantics: integers from `start` (default 0) up to but excluding `stop`, every
 /// `step` (default 1, may be negative). An empty range is not an error.
@@ -4706,11 +4769,6 @@ fn pop_values(array: &[&EvalValue], i: Option<usize>) -> Result<EvalValue> {
     Ok(EvalValue::Array(
         vec![EvalValue::Array(values.into()), popped].into(),
     ))
-}
-
-/// Multiplies numeric values or repeats supported sequence values.
-fn multiply_values(left: EvalValue, right: EvalValue) -> Result<EvalValue> {
-    left.try_mul(&right)
 }
 
 /// Applies a numeric binary operator after coercing compatible operands.
@@ -7642,6 +7700,9 @@ use rand::{Rng, RngExt};
         if args.is_empty() {
             bail!(Type, "zip requires at least one list");
         }
+        if !formula.allow_alloc {
+            return Err(Error::ForbiddenAllocation.context("Attempted to use `zip` when allocations are not allowed"));
+        }
         Ok(zip_arrays(&args))
     }
     /// `len(value)`: the number of elements of a list, entries of a dictionary, or characters
@@ -7699,6 +7760,9 @@ use rand::{Rng, RngExt};
         expect_arity("fromentries", &arguments, 1)?;
         match &arguments[0] {
             EvalValue::Array(entries) => {
+                if !formula.allow_alloc {
+                    return Err(Error::ForbiddenAllocation.context("Attempted to use `fromentries` when allocations are not allowed"));
+                }
                 let mut obj = IndexMap::new();
                 for entry in entries.iter() {
                     match entry {
@@ -7732,6 +7796,9 @@ use rand::{Rng, RngExt};
         formula: &mut FormulaEngine,
         env: &Env,
     ) -> Result<EvalValue> {
+        if !formula.allow_alloc {
+            return Err(Error::ForbiddenAllocation.context("Attempted to use `range` when allocations are not allowed"));
+        }
         range_values(&arguments.iter().collect::<Vec<_>>(), formula)
     }
     /// `eval(text)` or `eval(text, variables)`: evaluates text as a formula at run time.
@@ -7751,6 +7818,9 @@ use rand::{Rng, RngExt};
         env: &Env,
     ) -> Result<EvalValue> {
         expect_arity_between("eval", arguments.len(), 1, 2)?;
+        if !formula.allow_alloc {
+            return Err(Error::ForbiddenAllocation.context("Attempted to use `eval` when allocations are not allowed"));
+        }
         let expr = &arguments[0];
         let expression = match expr {
             EvalValue::String(s) => s.clone(),
@@ -8557,6 +8627,7 @@ use rand::{Rng, RngExt};
         build_dict(&mut map, "list", "coalesce", array_coalesce);
         build_dict(&mut map, "list", "tryget", array_tryget);
         build_dict(&mut map, "list", "pop", array_pop);
+        build_dict(&mut map, "list", "remove", array_remove);
         build_dict(&mut map, "list", "map", array_map);
         build_dict(&mut map, "list", "filter", array_filter);
         build_dict(&mut map, "list", "drop", array_drop);
@@ -8627,6 +8698,9 @@ use rand::{Rng, RngExt};
         expect_arity("enum", &arguments, 1)?;
         match &arguments[0] {
             EvalValue::Array(values) => {
+                if !formula.allow_alloc {
+                    return Err(Error::ForbiddenAllocation.context("Attempted to use `enum` when allocations are not allowed"));
+                }
                 let mut enumerated = Vec::new();
                 for (i, value) in values.iter().enumerate() {
                     enumerated.push(EvalValue::Array(Arc::from(vec![
@@ -8650,6 +8724,9 @@ use rand::{Rng, RngExt};
         expect_arity("flatten", &arguments, 1)?;
         match &arguments[0] {
             EvalValue::Array(values) => {
+                if !formula.allow_alloc {
+                    return Err(Error::ForbiddenAllocation.context("Attempted to use `flatten` when allocations are not allowed"));
+                }
                 let size = values.iter().fold(0_usize, |size, value| match value {
                     EvalValue::Array(inner) => size.saturating_add(inner.len()),
                     _ => size.saturating_add(1),
@@ -8678,6 +8755,9 @@ use rand::{Rng, RngExt};
         let EvalValue::Array(values) = &arguments[0] else {
             bail!(Type, "flat requires a list");
         };
+        if !formula.allow_alloc {
+            return Err(Error::ForbiddenAllocation.context("Attempted to use `flat` when allocations are not allowed"));
+        }
         let mut flattened = Vec::new();
         let mut stack = vec![values.iter()];
         // Shared sublists can make the flat result far larger than the input: charge
@@ -8723,6 +8803,9 @@ use rand::{Rng, RngExt};
         expect_arity("unique", &arguments, 1)?;
         match &arguments[0] {
             EvalValue::Array(values) => {
+                if !formula.allow_alloc {
+                    return Err(Error::ForbiddenAllocation.context("Attempted to use `unique` when allocations are not allowed"));
+                }
                 let mut seen = Vec::new();
                 for value in values.iter() {
                     if !seen.contains(value) {
@@ -8744,6 +8827,9 @@ use rand::{Rng, RngExt};
         expect_arity("sort", &arguments, 1)?;
         match &arguments[0] {
             EvalValue::Array(values) => {
+                if !formula.allow_alloc {
+                    return Err(Error::ForbiddenAllocation.context("Attempted to use `sort` when allocations are not allowed"));
+                }
                 let mut sorted = values.to_vec();
                 sorted.sort_by(EvalValue::total_cmp);
                 Ok(EvalValue::Array(Arc::from(sorted)))
@@ -8764,6 +8850,9 @@ use rand::{Rng, RngExt};
         };
         if !arguments[1].is_callable() {
             bail!(Type, "{name} requires a key function");
+        }
+        if !formula.allow_alloc {
+            return Err(Error::ForbiddenAllocation.context("Attempted to use `keyed_values` when allocations are not allowed"));
         }
         values
             .iter()
@@ -8810,6 +8899,9 @@ use rand::{Rng, RngExt};
         formula: &mut FormulaEngine,
         env: &Env,
     ) -> Result<EvalValue> {
+        if !formula.allow_alloc {
+            return Err(Error::ForbiddenAllocation.context("Attempted to use `sort_by` when allocations are not allowed"));
+        }
         let values = keyed_values("sortby", arguments, formula, env)?;
         for (key, _) in &values {
             super::compare_values(key, key)?;
@@ -8896,6 +8988,9 @@ use rand::{Rng, RngExt};
         formula: &mut FormulaEngine,
         env: &Env,
     ) -> Result<EvalValue> {
+        if !formula.allow_alloc {
+            return Err(Error::ForbiddenAllocation.context("Attempted to use `groupby` when allocations are not allowed"));
+        }
         let values = keyed_values("groupby", arguments, formula, env)?;
         let mut groups: IndexMap<EvalKey, Vec<EvalValue>> = IndexMap::new();
         for (key, value) in values {
@@ -8919,6 +9014,9 @@ use rand::{Rng, RngExt};
         expect_arity("reverse", &arguments, 1)?;
         match &arguments[0] {
             EvalValue::Array(values) => {
+                if !formula.allow_alloc {
+                    return Err(Error::ForbiddenAllocation.context("Attempted to use `reverse` when allocations are not allowed"));
+                }
                 let mut reversed = values.to_vec();
                 reversed.reverse();
                 Ok(EvalValue::Array(Arc::from(reversed)))
@@ -8948,6 +9046,9 @@ use rand::{Rng, RngExt};
         if count < 0 {
             bail!(InvalidArgument, "take requires a nonnegative integer as its second argument")
         }
+        if !formula.allow_alloc {
+            return Err(Error::ForbiddenAllocation.context("Attempted to use `take` when allocations are not allowed"));
+        }
         Ok(EvalValue::Array(
             values.iter().take(count as usize).cloned().collect(),
         ))
@@ -8973,6 +9074,9 @@ use rand::{Rng, RngExt};
         };
         if count < 0 {
             bail!(InvalidArgument, "skip requires a nonnegative integer as its second argument")
+        }
+        if !formula.allow_alloc {
+            return Err(Error::ForbiddenAllocation.context("Attempted to use `skip` when allocations are not allowed"));
         }
         Ok(EvalValue::Array(
             values.iter().skip(count as usize).cloned().collect(),
@@ -9008,6 +9112,9 @@ use rand::{Rng, RngExt};
         if end < start {
             bail!(InvalidArgument, "slice requires a first argument less than or equal to the second")
         }
+        if !formula.allow_alloc {
+            return Err(Error::ForbiddenAllocation.context("Attempted to use `slice` when allocations are not allowed"));
+        }
         Ok(EvalValue::Array(
             values
                 .iter()
@@ -9039,6 +9146,9 @@ use rand::{Rng, RngExt};
         };
         if size <= 0 {
             bail!(InvalidArgument, "chunks requires a positive integer as its second argument")
+        }
+        if !formula.allow_alloc {
+            return Err(Error::ForbiddenAllocation.context("Attempted to use `chunks` when allocations are not allowed"));
         }
         Ok(EvalValue::Array(
             values
@@ -9072,6 +9182,9 @@ use rand::{Rng, RngExt};
             bail!(InvalidArgument, "windows requires a positive integer as its second argument")
         }
         let size = usize::try_from(size).unwrap_or(usize::MAX);
+        if !formula.allow_alloc {
+            return Err(Error::ForbiddenAllocation.context("Attempted to use `windows` when allocations are not allowed"));
+        }
         // Every window copies `size` values: the result grows with len × size.
         let count = (values.len() + 1).saturating_sub(size);
         formula.charge_items::<EvalValue>(count.saturating_mul(size.saturating_add(1)))?;
@@ -9154,6 +9267,9 @@ use rand::{Rng, RngExt};
             _ => bail!(Type, "join requires a string as its second argument"),
         };
         let mut size = separator.len().saturating_mul(values.len().saturating_sub(1));
+        if !formula.allow_alloc {
+            return Err(Error::ForbiddenAllocation.context("Attempted to use `join` when allocations are not allowed"));
+        }
         for value in values.iter() {
             size = size.saturating_add(formula.charge_text(value)?);
         }
@@ -9255,6 +9371,9 @@ use rand::{Rng, RngExt};
             EvalValue::Array(values) => values,
             _ => bail!(Type, "shuffle requires a list as its first argument"),
         };
+        if !formula.allow_alloc {
+            return Err(Error::ForbiddenAllocation.context("Attempted to use `shuffle` when allocations are not allowed"));
+        }
         let mut shuffled = values.clone();
         shuffle(Arc::make_mut(&mut shuffled), &mut formula.rng);
         Ok(EvalValue::Array(shuffled))
@@ -9331,7 +9450,41 @@ use rand::{Rng, RngExt};
             .transpose()?
             .map(|index| normalize_index(index, values.len()))
             .transpose()?;
+        if !formula.allow_alloc {
+            return Err(Error::ForbiddenAllocation.context("Attempted to use `pop` when allocations are not allowed"));
+        }
         pop_values(&values.iter().collect::<Vec<_>>(), index)
+    }
+
+    /// Removes the first instance of a value from the list and return the [remainder, removed] (or [remainder] if not found).
+    pub fn array_remove(
+        arguments: &[EvalValue],
+        formula: &mut FormulaEngine,
+        env: &Env,
+    ) -> Result<EvalValue> {
+        expect_arity("remove", arguments, 2)?;
+        let values = match &arguments[0] {
+            EvalValue::Array(values) => values,
+            _ => bail!(Type, "remove requires a list as its first argument"),
+        };
+        let target = &arguments[1];
+        if !formula.allow_alloc {
+            return Err(Error::ForbiddenAllocation.context("Attempted to use `remove` when allocations are not allowed"));
+        }
+        let mut found = false;
+        let result: Vec<_> = values.iter().filter(|v| {
+            if !found && *v == target {
+                found = true;
+                false
+            } else {
+                true
+            }
+        }).cloned().collect();
+        if found {
+            Ok(EvalValue::Array(vec![EvalValue::Array(result.into()), target.clone()].into()))
+        } else {
+            Ok(EvalValue::Array(vec![EvalValue::Array(result.into())].into()))
+        }
     }
 
     /// Applies a callback to every list item. The callback receives value and index.
@@ -9345,6 +9498,9 @@ use rand::{Rng, RngExt};
             bail!(Type, "map requires a list as its first argument")
         };
         let function = arguments[1].clone();
+        if !formula.allow_alloc {
+            return Err(Error::ForbiddenAllocation.context("Attempted to use `map` when allocations are not allowed"));
+        }
         let mut mapped = Vec::with_capacity(values.len());
         for (index, value) in values.iter().enumerate() {
             mapped.push(function.clone().call(
@@ -9367,6 +9523,9 @@ use rand::{Rng, RngExt};
             bail!(Type, "filter requires a list as its first argument")
         };
         let function = arguments[1].clone();
+        if !formula.allow_alloc {
+            return Err(Error::ForbiddenAllocation.context("Attempted to use `filter` when allocations are not allowed"));
+        }
         let mut filtered = Vec::new();
         for (index, value) in values.iter().enumerate() {
             if function
@@ -9399,6 +9558,9 @@ use rand::{Rng, RngExt};
             bail!(InvalidArgument, "skip requires a nonnegative integer as its second argument")
         }
         let rev_count = values.len() as i64 - count;
+        if !formula.allow_alloc {
+            return Err(Error::ForbiddenAllocation.context("Attempted to use `skip` when allocations are not allowed"));
+        }
         if rev_count < 0 {
             return Ok(EvalValue::Array(Vec::new().into()));
         }
@@ -9672,6 +9834,9 @@ use rand::{Rng, RngExt};
         _env: &Env,
     ) -> Result<EvalValue> {
         expect_arity("keys", arguments, 1)?;
+        if !_formula.allow_alloc {
+            return Err(Error::ForbiddenAllocation.context("Attempted to use `keys` when allocations are not allowed"));
+        }
         Ok(EvalValue::Array(
             object_argument("keys", arguments)?
                 .keys()
@@ -9688,6 +9853,9 @@ use rand::{Rng, RngExt};
         _env: &Env,
     ) -> Result<EvalValue> {
         expect_arity("values", arguments, 1)?;
+        if !_formula.allow_alloc {
+            return Err(Error::ForbiddenAllocation.context("Attempted to use `values` when allocations are not allowed"));
+        }
         Ok(EvalValue::Array(
             object_argument("values", arguments)?
                 .values()
@@ -9704,6 +9872,9 @@ use rand::{Rng, RngExt};
         _env: &Env,
     ) -> Result<EvalValue> {
         expect_arity("entries", arguments, 1)?;
+        if !_formula.allow_alloc {
+            return Err(Error::ForbiddenAllocation.context("Attempted to use `entries` when allocations are not allowed"));
+        }
         Ok(EvalValue::Array(
             object_argument("entries", arguments)?
                 .iter()
@@ -9735,6 +9906,9 @@ use rand::{Rng, RngExt};
     ) -> Result<EvalValue> {
         expect_arity("haspath", arguments, 2)?;
         object_argument("haspath", arguments)?;
+        if !_formula.allow_alloc {
+            return Err(Error::ForbiddenAllocation.context("Attempted to use `haspath` when allocations are not allowed"));
+        }
         Ok(EvalValue::Bool(has_path(
             &arguments[0],
             &object_path("haspath", &arguments[1])?,
@@ -9755,6 +9929,9 @@ use rand::{Rng, RngExt};
     ) -> Result<EvalValue> {
         expect_arity_between("getpath", arguments.len(), 2, 3)?;
         object_argument("getpath", arguments)?;
+        if !_formula.allow_alloc {
+            return Err(Error::ForbiddenAllocation.context("Attempted to use `getpath` when allocations are not allowed"));
+        }
         get_path(
             &arguments[0],
             &object_path("getpath", &arguments[1])?,
@@ -9788,6 +9965,9 @@ use rand::{Rng, RngExt};
         expect_arity("remove", arguments, 2)?;
         let values = object_argument("remove", arguments)?;
         let key = EvalKey(arguments[1].clone());
+        if !_formula.allow_alloc {
+            return Err(Error::ForbiddenAllocation.context("Attempted to use `remove` when allocations are not allowed"));
+        }
         let mut result = values.clone();
         Arc::make_mut(&mut result).shift_remove(&key);
         Ok(EvalValue::Object(result))
@@ -9802,6 +9982,9 @@ use rand::{Rng, RngExt};
         expect_arity("map", arguments, 2)?;
         let values = object_argument("map", arguments)?;
         let function = arguments[1].clone();
+        if !formula.allow_alloc {
+            return Err(Error::ForbiddenAllocation.context("Attempted to use `map` when allocations are not allowed"));
+        }
         let mut result = IndexMap::with_capacity(values.len());
         for (key, value) in values.iter() {
             result.insert(
@@ -9825,6 +10008,9 @@ use rand::{Rng, RngExt};
         expect_arity("filter", arguments, 2)?;
         let values = object_argument("filter", arguments)?;
         let function = arguments[1].clone();
+        if !formula.allow_alloc {
+            return Err(Error::ForbiddenAllocation.context("Attempted to use `filter` when allocations are not allowed"));
+        }
         let mut result = IndexMap::new();
         for (key, value) in values.iter() {
             if function
@@ -9909,6 +10095,9 @@ use rand::{Rng, RngExt};
         _env: &Env,
     ) -> Result<EvalValue> {
         expect_arity("lower", arguments, 1)?;
+        if !_formula.allow_alloc {
+            return Err(Error::ForbiddenAllocation.context("Attempted to use `lower` when allocations are not allowed"));
+        }
         Ok(EvalValue::String(
             string_argument("lower", arguments)?.to_lowercase().into(),
         ))
@@ -9921,6 +10110,9 @@ use rand::{Rng, RngExt};
         _env: &Env,
     ) -> Result<EvalValue> {
         expect_arity("upper", arguments, 1)?;
+        if !_formula.allow_alloc {
+            return Err(Error::ForbiddenAllocation.context("Attempted to use `upper` when allocations are not allowed"));
+        }
         Ok(EvalValue::String(
             string_argument("upper", arguments)?.to_uppercase().into(),
         ))
@@ -9933,6 +10125,9 @@ use rand::{Rng, RngExt};
         _env: &Env,
     ) -> Result<EvalValue> {
         expect_arity("trim", arguments, 1)?;
+        if !_formula.allow_alloc {
+            return Err(Error::ForbiddenAllocation.context("Attempted to use `trim` when allocations are not allowed"));
+        }
         let value = string_argument("trim", arguments)?;
         let trimmed = value.trim();
         Ok(EvalValue::String(if trimmed == value.as_ref() {
@@ -9952,6 +10147,9 @@ use rand::{Rng, RngExt};
     ) -> Result<EvalValue> {
         expect_arity("replace", arguments, 3)?;
         let value = string_argument("replace", arguments)?;
+        if !formula.allow_alloc {
+            return Err(Error::ForbiddenAllocation.context("Attempted to use `replace` when allocations are not allowed"));
+        }
         let (EvalValue::String(from), EvalValue::String(to)) = (&arguments[1], &arguments[2])
         else {
             bail!(Type, "replace requires two string arguments")
@@ -9981,6 +10179,9 @@ use rand::{Rng, RngExt};
     ) -> Result<EvalValue> {
         expect_arity("split", arguments, 2)?;
         let value = string_argument("split", arguments)?;
+        if !_formula.allow_alloc {
+            return Err(Error::ForbiddenAllocation.context("Attempted to use `split` when allocations are not allowed"));
+        }
         let EvalValue::String(separator) = &arguments[1] else {
             bail!(Type, "split requires a string separator")
         };
@@ -10029,6 +10230,9 @@ use rand::{Rng, RngExt};
     ) -> Result<EvalValue> {
         expect_arity("capitalize", arguments, 1)?;
         let value = string_argument("capitalize", arguments)?;
+        if !_formula.allow_alloc {
+            return Err(Error::ForbiddenAllocation.context("Attempted to use `capitalize` when allocations are not allowed"));
+        }
         let mut characters = value.chars();
         let result = characters.next().map_or_else(String::new, |first| {
             first.to_uppercase().collect::<String>() + characters.as_str()
@@ -10044,6 +10248,9 @@ use rand::{Rng, RngExt};
         _env: &Env,
     ) -> Result<EvalValue> {
         expect_arity("title", arguments, 1)?;
+        if !_formula.allow_alloc {
+            return Err(Error::ForbiddenAllocation.context("Attempted to use `title` when allocations are not allowed"));
+        }
         let value = string_argument("title", arguments)?;
         let result = value
             .split_whitespace()
@@ -10067,6 +10274,9 @@ use rand::{Rng, RngExt};
         _env: &Env,
     ) -> Result<EvalValue> {
         expect_arity("slug", arguments, 1)?;
+        if !_formula.allow_alloc {
+            return Err(Error::ForbiddenAllocation.context("Attempted to use `slug` when allocations are not allowed"));
+        }
         let result = string_argument("slug", arguments)?
             .to_lowercase()
             .chars()
@@ -10093,6 +10303,9 @@ use rand::{Rng, RngExt};
         _env: &Env,
     ) -> Result<EvalValue> {
         expect_arity_between("zfill", arguments.len(), 2, 3)?;
+        if !formula.allow_alloc {
+            return Err(Error::ForbiddenAllocation.context("Attempted to use `zfill` when allocations are not allowed"));
+        }
         let value = string_argument("zfill", arguments)?;
         let width = arguments[1].to_i64()?;
         if width < 0 {
@@ -10126,6 +10339,10 @@ use rand::{Rng, RngExt};
     /// Fails when an embedded formula fails, or when `variables` is not a dictionary with string
     /// keys.
     pub fn string_fmt(arguments: &[EvalValue], formula: &mut FormulaEngine, env: &Env) -> Result<EvalValue> {
+        expect_arity_between("fmt", arguments.len(), 1, 2)?;
+        if !formula.allow_alloc {
+            return Err(Error::ForbiddenAllocation.context("Attempted to use `fmt` when allocations are not allowed"));
+        }
         let Some(EvalValue::String(fmtstr)) = arguments.get(0) else {
             bail!(Type, "The first argument to fmt must be a string.");
         };
@@ -10152,6 +10369,9 @@ use rand::{Rng, RngExt};
     /// Returns a substring of a string, given start and end indices.
     pub fn string_slice(arguments: &[EvalValue], formula: &mut FormulaEngine, env: &Env) -> Result<EvalValue> {
         expect_arity("slice", arguments, 3)?;
+        if !formula.allow_alloc {
+            return Err(Error::ForbiddenAllocation.context("Attempted to use `slice` when allocations are not allowed"));
+        }
         let value = string_argument("slice", arguments)?;
         let start = arguments[1].to_i64()?;
         let end = arguments[2].to_i64()?;
