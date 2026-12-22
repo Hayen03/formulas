@@ -1,0 +1,166 @@
+# pyformulas
+
+Python bindings for [`formulas`](https://github.com/Hayen03/formulas), a small sandboxed expression language for tabletop tools: dice, arithmetic, lists, dictionaries, strings, functions and comprehensions. The language itself is described in [`syntax.pdf`](../syntax.pdf).
+
+```python
+from pyformulas import Engine
+
+engine = Engine(seed=42)
+engine.eval("level * 2 + max(1, 4)", level=3)   # 10
+engine.eval("2d6 + bonus", bonus=1)             # dice roll, 3..13
+engine.fmt("Level ${level + 1}", level=3)       # 'Level 4'
+```
+
+## Installation
+
+You need a Rust toolchain and [maturin](https://www.maturin.rs). From the `pyformulas/` folder, with your virtual environment active:
+
+```bash
+maturin develop --release   # build and install into the active environment
+```
+
+To build a wheel instead, run `maturin build --release`, then `pip install` the file it writes to `target/wheels/`.
+
+## Evaluating
+
+```python
+engine.eval(expr, env=None, **vars)   # -> the formula's value
+engine.fmt(text, env=None, **vars)    # -> str
+```
+
+- `expr` is a formula, either as a `str` or as a compiled `Expr` (see [Compiling once](#compiling-once)).
+- `text` is text with `${...}` substitutions, either as a `str` or as an `Expr` from `Expr.compile_fmt`. When the whole text is a single `${...}`, its value is formatted on its own: `fmt("${level + 1}", level=3)` gives `'4'`.
+- `env` holds the variables: an `Env`, a `dict`, or nothing.
+- Keyword arguments are added in a scope on top of `env`, so they hide variables of the same name without changing `env`.
+
+```python
+engine.eval("x * 2", {"x": 21})            # 42
+engine.eval("round + extra", scene, extra=1)
+```
+
+## Environments
+
+An `Env` holds variables. It can have **parents**, which are searched in order when a name isn't found in the `Env` itself, like `collections.ChainMap`.
+
+```python
+from pyformulas import Env
+
+hero  = Env(level=3, name="Ayla")
+party = Env(level=1, gold=120)
+scene = Env(hero, party, round=2)          # Env(*parents, **vars)
+
+engine.eval("[name, level, gold, round]", scene)   # ['Ayla', 3, 120, 2]: `level` comes from hero
+
+hero["level"] = 4                          # parents are live: children see the change
+engine.eval("level", scene)                # 4
+
+turn = scene.child(round=3)                # new scope on top of `scene`
+engine.eval("round", turn)                 # 3
+engine.eval("round", scene)                # 2: `scene` is unchanged
+```
+
+| Operation | Effect |
+|---|---|
+| `Env(*parents, **vars)` | New scope. Each parent is an `Env` or a `dict`. |
+| `env.child(vars=None, **kwargs)` | New scope with `env` as its only parent. |
+| `env[name]`, `name in env` | Looks the name up through the parents. Missing names raise `KeyError`. |
+| `env[name] = value`, `env.update(vars=None, **kwargs)` | Sets variables in this scope only. |
+| `env.parents` | The list of parents. It can't change after creation, so cycles are impossible. |
+| `Env.builtins` | The built-in functions, as a read-only scope. Setting a variable in it raises `TypeError`. |
+
+Variable names must be valid identifiers. Anything else raises `ValueError`.
+
+## Engine
+
+```python
+Engine(seed=None, *, globals=None, builtins=True, max_steps=None, max_mem=None, max_rec=None)
+```
+
+| Argument | Meaning |
+|---|---|
+| `seed` | Seed for dice and other random functions. Engines with the same seed roll the same results. `None` seeds from the OS. |
+| `globals` | An `Env` or `dict` visible to every evaluation, searched after the evaluation's own `env`. |
+| `builtins` | Put the built-in functions behind `globals`. With `False`, only `globals` is available, so even `max` is unknown. |
+| `max_steps` | Maximum work per evaluation. One step is one expression node, one function call or one die rolled. |
+| `max_mem` | Maximum memory per evaluation, in bytes. |
+| `max_rec` | Maximum depth of nested function calls. The default is 32. |
+
+`globals` is copied when the engine is created: later changes to that `Env` aren't seen by the engine. To change globals, create a new engine, or pass the variables through `env` instead.
+
+### Resource limits
+
+**Without `max_steps` and `max_mem`, evaluations are unlimited.** Passing `None` or `0` both mean no limit. If formulas come from users, set both:
+
+```python
+engine = Engine(max_steps=1_000_000, max_mem=16 * 1024 * 1024)
+engine.eval("range(10**9)")    # ValueError: ... Memory limit exceeded: ...
+```
+
+## Compiling once
+
+`eval` and `fmt` parse a string every time they're called. To evaluate the same formula many times, compile it once:
+
+```python
+from pyformulas import Expr
+
+damage = Expr.compile_expr("2d6 + strength")
+line   = Expr.compile_fmt("${name} has ${gold} gold")
+
+engine.eval(damage, strength=2)
+engine.fmt(line, name="Ayla", gold=120)    # 'Ayla has 120 gold'
+str(damage)                                # '2d6 + strength', the source text
+repr(damage)                               # the parsed tree
+```
+
+Compiling checks the syntax, so `compile_expr` is also a quick way to validate a formula. A syntax error raises `ValueError`.
+
+## Python functions
+
+To make a Python function callable from formulas, wrap it with `Function.wrap(name, callable)`, then pass it like any other variable:
+
+```python
+from pyformulas import Function
+
+def advantage(a, b):
+    return max(a, b)
+
+engine = Engine(globals={"advantage": Function.wrap("advantage", advantage)})
+engine.eval("advantage(3, max(1, 7))")     # 7: built-ins are still available
+```
+
+- Arguments arrive as Python values, and the return value is converted back (see [Values](#values)).
+- `name` is shown in error messages. Use the same name as the variable.
+- An exception raised by the function ends the evaluation with a `ValueError` whose message includes the original exception, e.g. `ZeroDivisionError: division by zero`.
+- Wrapped functions don't count against `max_steps` or `max_mem`.
+
+## Values
+
+| Formula | Python |
+|---|---|
+| `null` | `None` |
+| `true` / `false` | `bool` |
+| int (64-bit) | `int`. A Python `int` outside the 64-bit range raises `OverflowError`. |
+| float | `float` |
+| string | `str` |
+| list | `list`. Tuples are also accepted and become lists. |
+| dictionary | `dict` |
+| function | `Function` |
+| type (`int`, `str`, ...) | `Type` |
+
+- **Results are copies.** Changing a returned list or dict doesn't affect the engine.
+- **`Function`** values returned by a formula (`engine.eval("max")`) can't be called from Python, but they can be passed back into a formula: `engine.eval("f(1, 2)", f=f)`.
+- **`Type`** values compare equal to the matching `Type` constant (`Type.INT`, `Type.FLOAT`, `Type.STRING`, `Type.BOOL`, `Type.NULL`, `Type.LIST`, `Type.DICT`, `Type.FUNC`, `Type.TYPE`) and to the matching Python type: `engine.eval("int") == int` is `True`.
+- **Other Python objects** raise `TypeError: Unsupported type`.
+
+## Errors
+
+| Exception | When |
+|---|---|
+| `ValueError` | Syntax errors, evaluation errors (unknown name, wrong type, division by zero, a resource limit reached, ...), an invalid variable name, or an exception raised in a wrapped function. The message includes the full context, e.g. ``Call `range`: Call to builtin `range` failed with ...``. |
+| `OverflowError` | A Python `int` that doesn't fit in 64 bits. |
+| `TypeError` | An unsupported Python value, an `env` that isn't an `Env` or `dict`, or a write to `Env.builtins`. |
+| `KeyError` | `env[name]` for a name that isn't defined. |
+
+## License
+
+MIT or Apache-2.0, at your option.
