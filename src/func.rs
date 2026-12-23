@@ -50,6 +50,18 @@ impl UserFunction {
         }
     }
 
+    pub fn get_params(&self) -> Option<Arc<[BindingPattern]>> {
+        self.parameters.clone()
+    }
+
+    pub fn get_body(&self) -> Arc<Expr> {
+        self.body.clone()
+    }
+
+    pub fn get_uses_args(&self) -> bool {
+        self.uses_args
+    }
+
     /// Returns a new `FormulaFunction` with all joker expressions replaced by the given `replacement`.
     /// The replacement is applied recursively to the body of the function.
     pub(crate) fn replace_joker(&self, replacement: &Expr) -> ReplaceJokerResult<Self> {
