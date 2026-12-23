@@ -63,10 +63,10 @@ pub(crate) mod err;
 pub(crate) mod tracking;
 
 pub use utils::{split_fmt_str, validate_formula_syntax, has_formula_substitution, parse_next, full_formula, fully_wrapped_formula, is_identifier, value_or_formula};
-pub use func::{UserFunction, Closure, Function};
+pub use func::{UserFunction, Closure, Function, FunctionSerializer, BuiltinFn};
 pub use values::{Key, Value, Type, ValueSerializer, DictSerializer};
 pub use parser::{UnaryOperator, BinaryOperator, Token, Tokenizer, Parser, is_reserved_binding, compile_expr, compile_fmt};
-pub use expr::{Index, Expr, Comprehension};
+pub use expr::{Index, Expr, Comprehension, ExprSerializer};
 pub use env::{BindingOrigin, BindingPattern, Env, EnvIterator};
 pub use engine::{Engine};
 pub use err::{Error, Result, Message, EvalError, LexError, SyntaxError, ArgumentCount, HostError};

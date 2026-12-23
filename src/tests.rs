@@ -125,15 +125,7 @@ fn type_values_survive_closures_and_legacy_builtin_loading() {
     let closure = engine.evaluate("let convert = int for fn x -> convert(x)", &env).unwrap();
     let restored: Value = serde_json::from_str(&serde_json::to_string(&closure).unwrap()).unwrap();
     assert_eq!(restored.call(&[Value::String("42".into())], &mut engine, &Env::new()).unwrap(), Value::Int(42));
-    /*
-    for name in ["int", "float", "str", "bool", "type"] {
-        let function = Function::try_from(FunctionSerializer::Builtin(name.into())).unwrap();
-        let actual = EvalValue::Func(Arc::new(function))
-            .call(&[EvalValue::Int(2)], &mut engine, &Env::new()).unwrap();
-        let expected = engine.evaluate(&format!("{name}(2)"), &Env::new()).unwrap();
-        assert_eq!(actual, expected);
-    }
-    */
+    
     engine = engine.with_max_rec(0);
     let error = engine.evaluate("int(1)", &Env::new()).unwrap_err();
     assert!(matches!(error.without_context(), Error::RecursionLimit { .. }));

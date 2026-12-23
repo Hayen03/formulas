@@ -1095,24 +1095,10 @@ impl Value {
     ) -> Result<Option<Value>> {
         match (self, member) {
             (Self::Dict(values), key) => Ok(values.get(&Key(key.clone())).cloned()),
-            /*
-            (Self::Object(values), Self::Int(key)) => {
-                Ok(values.get(key.to_string().as_str()).cloned())
-            }
-            */
             (Self::List(values), Self::Int(index)) => {
                 let index = normalize_index(*index, values.len())?;
                 Ok(values.get(index).cloned())
             }
-            /*
-            (Self::Array(values), Self::String(index)) => {
-                let Ok(index) = index.parse::<i64>() else {
-                    return Ok(None);
-                };
-                let index = normalize_index(index, values.len())?;
-                Ok(values.get(index).cloned())
-            }
-            */
             (Self::String(_), Self::Int(_)) if crate::err::alloc_forbidden() => Err(Error::ForbiddenAllocation(Some(
                 "Attempted to index a str when allocations are not allowed",
             ))),

@@ -770,15 +770,6 @@ impl Engine {
                     let key = self
                         .evaluate_ast(key, env)
                         .with_context(|| format!("Evaluating dictionary key {index}"))?;
-                    /*
-                    let key = match key {
-                        EvalValue::String(key) => key,
-                        other => bail!(Type,
-                            "Dictionary key {index} is {}: a key must be a string",
-                            other.diagnostic()
-                        ),
-                    };
-                    */
                     let resolved = self
                         .evaluate_ast(value, env)
                         .with_context(|| format!("Evaluating the value associated with key `{key}`"))?;
@@ -823,15 +814,6 @@ impl Engine {
                             continue;
                         }
                     }
-                    /*
-                    let resolved_key = match self.evaluate_ast(key, &local_env)? {
-                        EvalValue::String(key) => key,
-                        other => bail!(Type,
-                            "The comprehension produced key {}: a dictionary key must be a string",
-                            other.diagnostic()
-                        ),
-                    };
-                    */
                     let resolved_key = Key(self.evaluate_ast(key, &local_env)?);
                     let resolved = self.evaluate_ast(value, &local_env)?;
                     self.charge_items::<(Key, Value, u64)>(1)?;

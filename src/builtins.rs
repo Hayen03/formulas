@@ -22,16 +22,6 @@ fn build_dict(dict: &mut IndexMap<Arc<str>, Value>, typ: &str, name: &str, func:
     let key: Arc<str> = Arc::from(format!("{typ}_{name}"));
     dict.insert(name.into(), Value::Func(Function::Builtin(key, Arc::new(func)).into()));
 }
-/// Copies every built-in of a registry into `dict`, keyed by its unique built-in name.
-fn insert_registry(dict: &mut IndexMap<Arc<str>, Value>, reg: &IndexMap<Arc<str>, Value>) {
-    for value in reg.values() {
-        if let Value::Func(function) = value {
-            if let Function::Builtin(key, _) = function.as_ref() {
-                dict.insert(key.clone(), value.clone());
-            }
-        }
-    }
-}
 
 // ---- Globals ----
 
@@ -3541,48 +3531,15 @@ pub fn t_int_max(arguments: &[Value], _engine: &mut Engine, _env: &Env) -> Resul
     expect_arity("max", arguments, 1)?;
     Ok(Value::Int(i64::MAX))
 }
-// TODO gen for lists
+
 /// `list.gen(n, f)`: `[f(0), f(1), ..., f(n - 1)]`, like the global `genlist(n, f)`.
 ///
 /// # Errors
 ///
 /// Fails when `n` is negative or not an integer, `f` is not a function, or a call to `f` fails.
 pub fn t_list_gen(arguments: &[Value], engine: &mut Engine, env: &Env) -> Result<Value> {
-    expect_arity("gen", arguments, 3)?;
-    let Value::Int(n) = arguments[1] else {
-        return Err(Error::InvalidArgument("gen expects a positive integer as its second argument".into()));
-    };
-    if n < 0 {
-        return Err(Error::InvalidArgument("gen expects a positive integer as its second argument".into()));
-    }
-    let Value::Func(_func) = &arguments[2] else {
-        return Err(Error::InvalidArgument("gen expects a function as its third argument".into()));
-    };
     // Same body as the global `genlist`, which reserves the list through the engine so
     // a huge `n` fails with `AllocationLimit` / `AllocationFailed` instead of aborting
     // the process (`Vec::with_capacity` aborts when the allocation is refused).
     genlist(&arguments[1..], engine, env)
 }
-
-/// Every built-in function, keyed by its unique built-in name: globals under their own
-/// name (`sum`), methods as `{type}_{method}` (`list_sum`), type methods as
-/// `{type}type_{method}` (`floattype_pi`).
-///
-/// Used to restore built-ins when deserializing values ([`super::FunctionSerializer::Builtin`]).
-/// A built-in registered by a host is not in it, so a value holding one cannot be
-/// deserialized.
-#[allow(unused)]
-pub static ALL_BUILTINS: Lazy<IndexMap<Arc<str>, Value>> = Lazy::new(|| {
-    let mut map = IndexMap::new();
-    insert_registry(&mut map, &GLOBAL_ENV.vars);
-    insert_registry(&mut map, &ARRAY_METHODS);
-    insert_registry(&mut map, &OBJECT_METHODS);
-    insert_registry(&mut map, &STRING_METHODS);
-    insert_registry(&mut map, &INT_METHODS);
-    insert_registry(&mut map, &FLOAT_METHODS);
-    // insert type static methods
-    for dict in T_METHODS.values() {
-        insert_registry(&mut map, dict);
-    }
-    map
-});

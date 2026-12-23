@@ -600,9 +600,6 @@ pub(crate) fn python_round(value: f64, digits: i64) -> Result<f64> {
     if !scaled.is_finite() {
         bail!(NumericDomain, "Cannot round this value")
     }
-    // let floor = scaled.floor();
-    // let fraction = scaled - floor;
-    // let tolerance = f64::EPSILON * scaled.abs().max(1.0) * 4.0;
     let rounded = scaled.round_ties_even();
     Ok(rounded / factor)
 }
