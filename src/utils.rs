@@ -10,7 +10,7 @@ pub fn is_identifier(s: &str) -> bool {
     if s.is_empty() {
         return false;
     }
-    if s.chars().next().map_or(false, |c| c.is_ascii_digit()) {
+    if s.chars().next().is_some_and(|c| c.is_ascii_digit()) {
         return false;
     }
     for c in s.chars() {
@@ -18,10 +18,7 @@ pub fn is_identifier(s: &str) -> bool {
             return false;
         }
     }
-    if is_reserved_binding(s) {
-        return false;
-    }
-    true
+    !is_reserved_binding(s)
 }
 
 /// Estimates the length of `value`'s text form (`Display`, `repr` or `display`),
@@ -67,7 +64,7 @@ pub(crate) fn try_i64_to_f64(value: i64) -> Result<f64> {
     const MAX_SAFE_INT: i64 = (1 << 53) - 1;
     const MIN_SAFE_INT: i64 = -MAX_SAFE_INT;
 
-    if value >= MIN_SAFE_INT && value <= MAX_SAFE_INT {
+    if (MIN_SAFE_INT..=MAX_SAFE_INT).contains(&value) {
         Ok(value as f64)
     } else {
         Err(Error::Overflow("int unrepresentable as a float".into()))
@@ -361,10 +358,10 @@ pub(crate) fn has_path(obj: &Value, path: &[&str]) -> bool {
     match (obj, path[0].parse::<usize>()) {
         (Value::List(values), Ok(index)) => values
             .get(index)
-            .map_or(false, |value| has_path(value, &path[1..])),
+            .is_some_and(|value| has_path(value, &path[1..])),
         (Value::Dict(values), Err(_)) => values
             .get(&Key(Value::String(path[0].into())))
-            .map_or(false, |value| has_path(value, &path[1..])),
+            .is_some_and(|value| has_path(value, &path[1..])),
         _ => false,
     }
 }
@@ -555,7 +552,7 @@ pub(crate) fn find_formula_end(chars: &[char], start: usize) -> Option<usize> {
 /// Converts an iterable value into rows suitable for comprehension variable binding.
 pub(crate) fn comprehension_rows(iterable: Value, target_count: usize) -> Result<Arc<[Arc<[Value]>]>> {
     match (iterable, target_count) {
-        (Value::List(values), 1) => Ok(values.into_iter().map(|value| vec![value.clone()].into()).collect::<Arc<[Arc<[Value]>]>>()),
+        (Value::List(values), 1) => Ok(values.iter().map(|value| vec![value.clone()].into()).collect::<Arc<[Arc<[Value]>]>>()),
         (Value::List(values), _) => values
             .iter()
             .map(|value| match value {
@@ -1107,7 +1104,7 @@ pub fn split_fmt_str(text: &str) -> Result<Value>{
         }
 
         let name: String = chars[index + 1..end].iter().collect();
-        let formulastr = format!("{name}");
+        let formulastr = name.to_string();
         let tokens = Tokenizer::new(&formulastr)
             .tokenize()
             .with_context(|| format!("Lexical error in formula '{formulastr}'"))?;

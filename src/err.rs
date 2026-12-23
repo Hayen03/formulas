@@ -653,7 +653,7 @@ impl Error {
                 "User"
             },
             Error::UnknownVariable { name, available: _ } => {
-                data.insert(Key("name".into()), Value::String(name.clone().into()));
+                data.insert(Key("name".into()), Value::String(name.clone()));
                 "UnknownVariable"
             },
             Error::UnknownMember { member, value } => {

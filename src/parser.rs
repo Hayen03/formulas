@@ -433,7 +433,7 @@ impl Tokenizer {
         while self
             .chars
             .get(self.position)
-            .is_some_and(|character| character.to_digit(radix).is_some())
+            .is_some_and(|character| character.is_digit(radix))
         {
             self.position += 1;
         }

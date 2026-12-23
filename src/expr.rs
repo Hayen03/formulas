@@ -236,7 +236,7 @@ impl From<&Expr> for ExprSerializer {
             },
             Expr::Call(callee, arguments) => Self::Call(
                 Box::new(ExprSerializer::from(callee.as_ref())),
-                arguments.iter().map(|arg| ExprSerializer::from(arg)).collect(),
+                arguments.iter().map(ExprSerializer::from).collect(),
             ),
             Expr::Get(object, key) => {
                 let key = match key {
@@ -284,7 +284,7 @@ impl TryFrom<ExprSerializer> for Expr {
                     .into(),
                 body: Arc::new(Expr::try_from(*body)?),
             }),
-            ExprSerializer::Array(values) => Ok(Self::Array(values.into_vec().into_iter().map(|expr| Expr::try_from(expr)).collect::<Result<Vec<_>, _>>()?.into())),
+            ExprSerializer::Array(values) => Ok(Self::Array(values.into_vec().into_iter().map(Expr::try_from).collect::<Result<Vec<_>, _>>()?.into())),
             ExprSerializer::Object(entries) => Ok(Self::Object(
                 entries
                     .into_vec()
@@ -324,7 +324,7 @@ impl TryFrom<ExprSerializer> for Expr {
             }),
             ExprSerializer::Call(callee, arguments) => Ok(Self::Call(
                 Arc::new(Expr::try_from(*callee)?),
-                arguments.into_vec().into_iter().map(|expr| Expr::try_from(expr)).collect::<Result<Vec<_>>>()?.into(),
+                arguments.into_vec().into_iter().map(Expr::try_from).collect::<Result<Vec<_>>>()?.into(),
             )),
             ExprSerializer::Get(object, key) => {
                 let key = match key {
@@ -741,7 +741,7 @@ impl Expr {
                             ReplaceJokerResult::Replaced(e) => Arc::new(e),
                         };
                         let args: Arc<[Expr]> = if args_unchanged {
-                            args.clone().into()
+                            args.clone()
                         } else {
                             new_args.into_iter().enumerate().map(|(i, a)| match a {
                             ReplaceJokerResult::Unchanged => args[i].clone(),
@@ -782,9 +782,9 @@ impl Expr {
                 let new_start = start.as_ref().map(|s| s.replace_joker_inner(replacement));
                 let new_end = end.as_ref().map(|e| e.replace_joker_inner(replacement));
                 let new_step = step.as_ref().map(|s| s.replace_joker_inner(replacement));
-                let start_unchanged = new_start.as_ref().map_or(true, |s| matches!(s, ReplaceJokerResult::Unchanged));
-                let end_unchanged = new_end.as_ref().map_or(true, |e| matches!(e, ReplaceJokerResult::Unchanged));
-                let step_unchanged = new_step.as_ref().map_or(true, |s| matches!(s, ReplaceJokerResult::Unchanged));
+                let start_unchanged = new_start.as_ref().is_none_or(|s| matches!(s, ReplaceJokerResult::Unchanged));
+                let end_unchanged = new_end.as_ref().is_none_or(|e| matches!(e, ReplaceJokerResult::Unchanged));
+                let step_unchanged = new_step.as_ref().is_none_or(|s| matches!(s, ReplaceJokerResult::Unchanged));
                 let object_unchanged = matches!(new_object, ReplaceJokerResult::Unchanged);
                 let unchanged = object_unchanged && start_unchanged && end_unchanged && step_unchanged;
                 if unchanged {

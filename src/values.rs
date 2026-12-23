@@ -376,7 +376,7 @@ impl PartialOrd<i64> for Value {
 /// Mirror of `PartialOrd<i64> for EvalValue`, so the integer can be on the left.
 impl PartialOrd<Value> for i64 {
     fn partial_cmp(&self, other: &Value) -> Option<Ordering> {
-        return other.partial_cmp(self).map(|o| o.reverse());
+        other.partial_cmp(self).map(|o| o.reverse())
     }
 }
 /// Mirror of `PartialEq<i64> for EvalValue`.
@@ -427,7 +427,7 @@ impl PartialEq<f64> for Value {
 /// Mirror of `PartialOrd<f64> for EvalValue`.
 impl PartialOrd<Value> for f64 {
     fn partial_cmp(&self, other: &Value) -> Option<Ordering> {
-        return other.partial_cmp(self).map(|o| o.reverse());
+        other.partial_cmp(self).map(|o| o.reverse())
     }
 }
 /// Mirror of `PartialEq<f64> for EvalValue`.
@@ -463,7 +463,7 @@ impl PartialEq<bool> for Value {
 /// Mirror of `PartialOrd<bool> for EvalValue`.
 impl PartialOrd<Value> for bool {
     fn partial_cmp(&self, other: &Value) -> Option<Ordering> {
-        return other.partial_cmp(self).map(|o| o.reverse());
+        other.partial_cmp(self).map(|o| o.reverse())
     }
 }
 /// Mirror of `PartialEq<bool> for EvalValue`.
@@ -493,7 +493,7 @@ impl PartialEq<str> for Value {
 /// Mirror of `PartialOrd<str> for EvalValue`.
 impl PartialOrd<Value> for str {
     fn partial_cmp(&self, other: &Value) -> Option<Ordering> {
-        return other.partial_cmp(self).map(|o| o.reverse());
+        other.partial_cmp(self).map(|o| o.reverse())
     }
 }
 /// Mirror of `PartialEq<str> for EvalValue`.
@@ -537,7 +537,7 @@ impl std::fmt::Display for Value {
             Value::Dict(values) => {
                 let strings: Vec<String> = values
                     .iter()
-                    .map(|(k, v)| format!("\"{}\": {}", &k.0, v))
+                    .map(|(k, v)| format!("\"{}\": {}", k.0, v))
                     .collect();
                 write!(f, "{{{}}}", strings.join(", "))
             }
@@ -582,7 +582,7 @@ impl<'de> Deserialize<'de> for Value {
         D: serde::Deserializer<'de>,
     {
         let deser = ValueSerializer::deserialize(deserializer)?;
-        Self::try_from(deser).map_err(|err| <D as serde::Deserializer<'de>>::Error::custom(err))
+        Self::try_from(deser).map_err(<D as serde::Deserializer<'de>>::Error::custom)
     }
 }
 /// Serializes through [`EvalValueSerializer`], which represents non-finite floats
@@ -688,7 +688,7 @@ impl TryFrom<ValueSerializer> for Value {
             ValueSerializer::String(s) => Value::String(Arc::from(s)),
             ValueSerializer::Array(arr) => {
                 let deserialized_arr: Arc<[Value]> =
-                    arr.into_vec().into_iter().map(|value| Value::try_from(value)).collect::<Result<Vec<Value>, crate::err::Error>>()?.into();
+                    arr.into_vec().into_iter().map(Value::try_from).collect::<Result<Vec<Value>, crate::err::Error>>()?.into();
                 Value::List(deserialized_arr)
             }
             ValueSerializer::Object(obj) => {
@@ -1276,7 +1276,7 @@ impl Value {
             (Self::Float(a), Self::Float(b)) => Ok(Self::Float(a + b)),
             (Self::Int(a), Self::Float(b)) => Ok(Self::Float((*a as f64) + b)),
             (Self::Float(a), Self::Int(b)) => Ok(Self::Float(a + (*b as f64))),
-            (Self::String(a), Self::String(b)) => Ok(Self::String(format!("{a}{b}").into()).into()),
+            (Self::String(a), Self::String(b)) => Ok(Self::String(format!("{a}{b}").into())),
             (Self::List(a), Self::List(b)) => {
                 Ok(Self::List(a.iter().chain(b.iter()).cloned().collect()))
             }
@@ -1563,8 +1563,8 @@ impl Value {
                     a.total_cmp(b)
                 }
             },
-            (Value::Int(a), Value::Float(b)) => cmp_int_float(*a, *b).into(),
-            (Value::Float(a), Value::Int(b)) => cmp_int_float(*b, *a).reverse().into(),
+            (Value::Int(a), Value::Float(b)) => cmp_int_float(*a, *b),
+            (Value::Float(a), Value::Int(b)) => cmp_int_float(*b, *a).reverse(),
             (Value::String(a), Value::String(b)) => a.cmp(b),
             (Value::Bool(a), Value::Bool(b)) => a.cmp(b),
             (Value::Null, Value::Null) => Ordering::Equal,
@@ -1780,7 +1780,7 @@ impl Value {
                 sorted_a.sort_by(|(key_a, _), (key_b, _)| key_a.0.total_strict_cmp(&key_b.0));
                 let mut sorted_b: Vec<_> = b.iter().collect();
                 sorted_b.sort_by(|(key_a, _), (key_b, _)| key_a.0.total_strict_cmp(&key_b.0));
-                for ((key_a, value_a), (key_b, value_b)) in sorted_a.into_iter().zip(sorted_b.into_iter()) {
+                for ((key_a, value_a), (key_b, value_b)) in sorted_a.into_iter().zip(sorted_b) {
                     if key_a != key_b || !value_a.total_strict_eq(value_b) {
                         return false;
                     }
@@ -1847,7 +1847,7 @@ impl Value {
                 let indentp1 = "\t".repeat(idt + 1);
                 let strings: Vec<String> = values
                     .iter()
-                    .map(|(k, v)| format!("{indentp1}{}: {}", &k.0.pretty_print_inner(idt+1, false), v.pretty_print_inner(idt+1, false)))
+                    .map(|(k, v)| format!("{indentp1}{}: {}", k.0.pretty_print_inner(idt+1, false), v.pretty_print_inner(idt+1, false)))
                     .collect();
                 if strings.is_empty() {
                     format!("{indent}{{}}")
@@ -1893,7 +1893,7 @@ impl Value {
                 format!("[{}]", strings.join(", "))
             },
             Value::Dict(values) => {
-                let strings: Vec<String> = values.iter().map(|(k, v)| format!("{}: {}", k.0.repr().to_string(), v.repr().to_string())).collect();
+                let strings: Vec<String> = values.iter().map(|(k, v)| format!("{}: {}", k.0.repr(), v.repr())).collect();
                 format!("{{{}}}", strings.join(", "))
             }
             other => other.display(),

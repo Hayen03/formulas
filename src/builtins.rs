@@ -112,7 +112,7 @@ pub fn dice(
     formula: &mut Engine,
     _env: &Env,
 ) -> Result<Value> {
-    expect_arity("dice", &arguments, 2)?;
+    expect_arity("dice", arguments, 2)?;
     let number = arguments[0].to_i64()?;
     let sides = arguments[1].to_i64()?;
     if number < 0 || sides <= 0 {
@@ -172,7 +172,7 @@ pub fn min(
     _formula: &mut Engine,
     _env: &Env,
 ) -> Result<Value> {
-    minmax(&arguments, Ordering::Less)
+    minmax(arguments, Ordering::Less)
 }
 /// `max(a, b, ...)`, or the method `x.max(y, ...)` on numbers: the largest argument by
 /// formula ordering. Arguments that cannot be compared with the current largest are
@@ -186,7 +186,7 @@ pub fn max(
     _formula: &mut Engine,
     _env: &Env,
 ) -> Result<Value> {
-    minmax(&arguments, Ordering::Greater)
+    minmax(arguments, Ordering::Greater)
 }
 
 /// `zip(list1, list2, ...)`: pairs up lists element by element, as a list of rows. Stops at
@@ -226,7 +226,7 @@ pub fn len(
     _formula: &mut Engine,
     _env: &Env,
 ) -> Result<Value> {
-    expect_arity("len", &arguments, 1)?;
+    expect_arity("len", arguments, 1)?;
     match &arguments[0] {
         Value::List(values) => Ok(Value::Int(values.len() as i64)),
         Value::Dict(entries) => Ok(Value::Int(entries.len() as i64)),
@@ -241,7 +241,7 @@ pub fn exists(
     _formula: &mut Engine,
     env: &Env,
 ) -> Result<Value> {
-    expect_arity("exists", &arguments, 1)?;
+    expect_arity("exists", arguments, 1)?;
     match &arguments[0] {
         Value::String(name) => Ok(Value::Bool(env.get(name).is_some())),
         _ => bail!(Type, "exists requires a string"),
@@ -258,7 +258,7 @@ pub fn fromentries(
     formula: &mut Engine,
     _env: &Env,
 ) -> Result<Value> {
-    expect_arity("fromentries", &arguments, 1)?;
+    expect_arity("fromentries", arguments, 1)?;
     match &arguments[0] {
         Value::List(entries) => {
             if !formula.allow_alloc {
@@ -286,7 +286,7 @@ pub fn random(
     formula: &mut Engine,
     _env: &Env,
 ) -> Result<Value> {
-    expect_arity("random", &arguments, 0)?;
+    expect_arity("random", arguments, 0)?;
     Ok(Value::Float(formula.rng.random_range(0.0..1.0)))
 }
 /// `range(stop)`, `range(start, stop)`, `range(start, stop, step)`: the list of integers from
@@ -358,7 +358,7 @@ pub fn error(
     formula: &mut Engine,
     _env: &Env,
 ) -> Result<Value> {
-    if let Some(msg) = arguments.get(0) {
+    if let Some(msg) = arguments.first() {
         if !formula.allow_alloc {
             // Formatting the value allocates. A string the formula already holds is
             // shared instead.
@@ -451,7 +451,7 @@ pub fn fn_try(
     formula: &mut Engine,
     env: &Env,
 ) -> Result<Value> {
-    if arguments.len() < 1 || arguments.len() > 2 {
+    if arguments.is_empty() || arguments.len() > 2 {
         return Err(Error::Arity { 
             function: "try".into(), 
             expected: crate::err::ArgumentCount::Between { min: 1, max: 2 }, 
@@ -1157,7 +1157,7 @@ pub fn array_sum(
     _formula: &mut Engine,
     _env: &Env,
 ) -> Result<Value> {
-    expect_arity("sum", &arguments, 1)?;
+    expect_arity("sum", arguments, 1)?;
     match &arguments[0] {
         Value::List(values) => sum_values(values),
         _ => bail!(Type, "sum requires a list"),
@@ -1170,7 +1170,7 @@ pub fn array_mul(
     _formula: &mut Engine,
     _env: &Env,
 ) -> Result<Value> {
-    expect_arity("mul", &arguments, 1)?;
+    expect_arity("mul", arguments, 1)?;
     match &arguments[0] {
         Value::List(values) => mul_values(values),
         _ => bail!(Type, "mul requires a list"),
@@ -1183,7 +1183,7 @@ pub fn array_indexof(
     _formula: &mut Engine,
     _env: &Env,
 ) -> Result<Value> {
-    expect_arity("indexof", &arguments, 2)?;
+    expect_arity("indexof", arguments, 2)?;
     match &arguments[0] {
         Value::List(values) => {
             let target = &arguments[1];
@@ -1204,7 +1204,7 @@ pub fn array_enum(
     formula: &mut Engine,
     _env: &Env,
 ) -> Result<Value> {
-    expect_arity("enum", &arguments, 1)?;
+    expect_arity("enum", arguments, 1)?;
     match &arguments[0] {
         Value::List(values) => {
             if !formula.allow_alloc {
@@ -1230,7 +1230,7 @@ pub fn array_flatten(
     formula: &mut Engine,
     _env: &Env,
 ) -> Result<Value> {
-    expect_arity("flatten", &arguments, 1)?;
+    expect_arity("flatten", arguments, 1)?;
     match &arguments[0] {
         Value::List(values) => {
             if !formula.allow_alloc {
@@ -1295,7 +1295,7 @@ pub fn array_len(
     _formula: &mut Engine,
     _env: &Env,
 ) -> Result<Value> {
-    expect_arity("len", &arguments, 1)?;
+    expect_arity("len", arguments, 1)?;
     match &arguments[0] {
         Value::List(values) => Ok(Value::Int(values.len() as i64)),
         _ => bail!(Type, "len requires a list"),
@@ -1309,7 +1309,7 @@ pub fn array_unique(
     formula: &mut Engine,
     _env: &Env,
 ) -> Result<Value> {
-    expect_arity("unique", &arguments, 1)?;
+    expect_arity("unique", arguments, 1)?;
     match &arguments[0] {
         Value::List(values) => {
             if !formula.allow_alloc {
@@ -1333,7 +1333,7 @@ pub fn array_sort(
     formula: &mut Engine,
     _env: &Env,
 ) -> Result<Value> {
-    expect_arity("sort", &arguments, 1)?;
+    expect_arity("sort", arguments, 1)?;
     match &arguments[0] {
         Value::List(values) => {
             if !formula.allow_alloc {
@@ -1520,7 +1520,7 @@ pub fn array_reverse(
     formula: &mut Engine,
     _env: &Env,
 ) -> Result<Value> {
-    expect_arity("reverse", &arguments, 1)?;
+    expect_arity("reverse", arguments, 1)?;
     match &arguments[0] {
         Value::List(values) => {
             if !formula.allow_alloc {
@@ -1543,7 +1543,7 @@ pub fn array_take(
     formula: &mut Engine,
     _env: &Env,
 ) -> Result<Value> {
-    expect_arity("take", &arguments, 2)?;
+    expect_arity("take", arguments, 2)?;
     let values = match &arguments[0] {
         Value::List(values) => values,
         _ => bail!(Type, "take requires a list as its first argument"),
@@ -1572,7 +1572,7 @@ pub fn array_skip(
     formula: &mut Engine,
     _env: &Env,
 ) -> Result<Value> {
-    expect_arity("skip", &arguments, 2)?;
+    expect_arity("skip", arguments, 2)?;
     let values = match &arguments[0] {
         Value::List(values) => values,
         _ => bail!(Type, "skip requires a list as its first argument"),
@@ -1603,7 +1603,7 @@ pub fn array_slice(
     formula: &mut Engine,
     _env: &Env,
 ) -> Result<Value> {
-    expect_arity("slice", &arguments, 3)?;
+    expect_arity("slice", arguments, 3)?;
     let values = match &arguments[0] {
         Value::List(values) => values,
         _ => bail!(Type, "slice requires a list as its first argument"),
@@ -1644,7 +1644,7 @@ pub fn array_chunks(
     formula: &mut Engine,
     _env: &Env,
 ) -> Result<Value> {
-    expect_arity("chunks", &arguments, 2)?;
+    expect_arity("chunks", arguments, 2)?;
     let values = match &arguments[0] {
         Value::List(values) => values,
         _ => bail!(Type, "chunks requires a list as its first argument"),
@@ -1678,7 +1678,7 @@ pub fn array_windows(
     formula: &mut Engine,
     _env: &Env,
 ) -> Result<Value> {
-    expect_arity("windows", &arguments, 2)?;
+    expect_arity("windows", arguments, 2)?;
     let values = match &arguments[0] {
         Value::List(values) => values,
         _ => bail!(Type, "windows requires a list as its first argument"),
@@ -1766,7 +1766,7 @@ pub fn array_join(
     formula: &mut Engine,
     _env: &Env,
 ) -> Result<Value> {
-    expect_arity("join", &arguments, 2)?;
+    expect_arity("join", arguments, 2)?;
     let values = match &arguments[0] {
         Value::List(values) => values,
         _ => bail!(Type, "join requires a list as its first argument"),
@@ -1803,7 +1803,7 @@ pub fn array_choice(
     formula: &mut Engine,
     _env: &Env,
 ) -> Result<Value> {
-    expect_arity("choice", &arguments, 1)?;
+    expect_arity("choice", arguments, 1)?;
     match &arguments[0] {
         Value::List(values) => {
             if values.is_empty() {
@@ -1827,7 +1827,7 @@ pub fn array_weighted(
     formula: &mut Engine,
     _env: &Env,
 ) -> Result<Value> {
-    expect_arity("weighted", &arguments, 1)?;
+    expect_arity("weighted", arguments, 1)?;
     match &arguments[0] {
         Value::List(values) => {
             if values.is_empty() {
@@ -1875,7 +1875,7 @@ pub fn array_shuffle(
     formula: &mut Engine,
     _env: &Env,
 ) -> Result<Value> {
-    expect_arity("shuffle", &arguments, 1)?;
+    expect_arity("shuffle", arguments, 1)?;
     let values = match &arguments[0] {
         Value::List(values) => values,
         _ => bail!(Type, "shuffle requires a list as its first argument"),
@@ -1893,7 +1893,7 @@ pub fn array_coalesce(
     _formula: &mut Engine,
     _env: &Env,
 ) -> Result<Value> {
-    expect_arity("coalesce", &arguments, 1)?;
+    expect_arity("coalesce", arguments, 1)?;
     let values = match &arguments[0] {
         Value::List(values) => values,
         _ => bail!(Type, "coalesce requires a list as its first argument"),
@@ -1924,7 +1924,7 @@ pub fn array_tryget(
         _ => bail!(Type, "tryget requires an integer as its second argument"),
     };
     if index < 0 {
-        index = values.len() as i64 + index;
+        index += values.len() as i64;
     }
     if index < 0 || index >= values.len() as i64 {
         let default = arguments.get(1).cloned().unwrap_or(Value::Null);
@@ -1950,8 +1950,7 @@ pub fn array_pop(
         _ => bail!(Type, "pop requires a list as its first argument"),
     };
     let arguments = &arguments[1..];
-    let index = arguments
-        .get(0)
+    let index = arguments.first()
         .map(|v| match v {
             Value::Int(i) => Ok(*i),
             _ => bail!(Type, "pop requires an integer as its second argument"),
@@ -2054,7 +2053,7 @@ pub fn array_drop(
     formula: &mut Engine,
     _env: &Env,
 ) -> Result<Value> {
-    expect_arity("drop", &arguments, 2)?;
+    expect_arity("drop", arguments, 2)?;
     let values = match &arguments[0] {
         Value::List(values) => values,
         _ => bail!(Type, "drop requires a list as its first argument"),
@@ -2852,7 +2851,7 @@ pub fn string_fmt(arguments: &[Value], formula: &mut Engine, env: &Env) -> Resul
     if !formula.allow_alloc {
         return Err(Error::ForbiddenAllocation(Some("Attempted to use `fmt` when allocations are not allowed")));
     }
-    let Some(Value::String(fmtstr)) = arguments.get(0) else {
+    let Some(Value::String(fmtstr)) = arguments.first() else {
         bail!(Type, "The first argument to fmt must be a string.");
     };
     let local_env = match arguments.get(1) {

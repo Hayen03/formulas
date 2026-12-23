@@ -304,7 +304,7 @@ impl Engine {
     /// Checks `count` values of type `T` against the memory limit.
     pub fn charge_items<T>(&mut self, count: usize) -> Result<()> {
         // An overflowing size can never fit, so treat it as "everything".
-        let bytes = count.checked_mul(size_of::<T>().max(1)).unwrap_or(usize::MAX);
+        let bytes = count.saturating_mul(size_of::<T>().max(1));
         self.charge_alloc(bytes)
     }
 
@@ -475,9 +475,9 @@ impl Engine {
         
         let globals = self.globals.clone();
         let env = env.clone().with_parent(&globals);
-        return self
+        self
             .evaluate_ast(&ast, &env)
-            .with_context(|| format!("Error in formula '{expression}'"));
+            .with_context(|| format!("Error in formula '{expression}'"))
     }
     /// Resolves one [`EvalValue`] against `env`.
     ///
@@ -1283,7 +1283,7 @@ impl Engine {
         } else {
             BindingPattern::List(comprehension.targets.to_vec())
         };
-        rows.into_iter()
+        rows.iter()
             .map(|row| {
                 let mut local_env = env.clone();
                 let value = if comprehension.targets.len() == 1 {
@@ -1302,19 +1302,16 @@ impl Engine {
     /// Returns an error if the builtin is missing or not defined.
     pub(crate) fn find_builtin(&self, name: &str) -> Result<Arc<dyn Fn(&[Value], &mut Engine, &Env) -> Result<Value>>> {
         for (_, builtin) in self.globals.iter() {
-            match builtin {
-                Value::Func(f) => {
-                    match f.as_ref() {
-                        Function::Builtin(builtin_name, code) if builtin_name.as_ref() == name => {
-                            return Ok(code.clone());
-                        },
-                        Function::Deferred(builtin_name) if builtin_name.as_ref() == name => {
-                            return Err(Error::MissingBuiltin { name: name.to_string(), message: "The builtin exists but is not defined".into() });
-                        },
-                        _ => {},
-                    }
-                },
-                _ => {},
+            if let Value::Func(f) = builtin {
+                match f.as_ref() {
+                    Function::Builtin(builtin_name, code) if builtin_name.as_ref() == name => {
+                        return Ok(code.clone());
+                    },
+                    Function::Deferred(builtin_name) if builtin_name.as_ref() == name => {
+                        return Err(Error::MissingBuiltin { name: name.to_string(), message: "The builtin exists but is not defined".into() });
+                    },
+                    _ => {},
+                }
             }
         }
         Err(Error::MissingBuiltin { name: name.to_string(), message: "The builtin does not exist".into() })
