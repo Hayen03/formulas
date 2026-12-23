@@ -1,6 +1,6 @@
 # pyformulas
 
-Python bindings for [`formulas`](https://github.com/Hayen03/formulas), a small sandboxed expression language for tabletop tools: dice, arithmetic, lists, dictionaries, strings, functions and comprehensions. The language itself is described in [`syntax.pdf`](../syntax.pdf).
+Python bindings for [`formulas`](https://github.com/Hayen03/formulas), a small sandboxed expression language for tools: dice, arithmetic, lists, dictionaries, strings, functions and comprehensions. The language itself is described in [`syntax.pdf`](../syntax.pdf).
 
 ```python
 from pyformulas import Engine
@@ -60,7 +60,7 @@ engine.eval("round", scene)                # 2: `scene` is unchanged
 ```
 
 | Operation | Effect |
-|---|---|
+| --- | --- |
 | `Env(*parents, **vars)` | New scope. Each parent is an `Env` or a `dict`. |
 | `env.child(vars=None, **kwargs)` | New scope with `env` as its only parent. |
 | `env[name]`, `name in env` | Looks the name up through the parents. Missing names raise `KeyError`. |
@@ -77,7 +77,7 @@ Engine(seed=None, *, globals=None, builtins=True, max_steps=None, max_mem=None, 
 ```
 
 | Argument | Meaning |
-|---|---|
+| --- | --- |
 | `seed` | Seed for dice and other random functions. Engines with the same seed roll the same results. `None` seeds from the OS. |
 | `globals` | An `Env` or `dict` visible to every evaluation, searched after the evaluation's own `env`. |
 | `builtins` | Put the built-in functions behind `globals`. With `False`, only `globals` is available, so even `max` is unknown. |
@@ -138,7 +138,7 @@ engine.eval("advantage(3, max(1, 7))")
 Formula errors raise `FormulaError`, or one of its subclasses:
 
 | Exception | Raised for |
-|---|---|
+| --- | --- |
 | `FormulaError` | Any formula error. A subclass of `ValueError`. |
 | `FormulaSyntaxError` | A formula that can't be parsed. |
 | `FormulaLimitError` | An evaluation stopped by `max_steps`, `max_mem` or `max_rec`. |
@@ -163,7 +163,7 @@ except FormulaError as error:
 ## Values
 
 | Formula | Python |
-|---|---|
+| --- | --- |
 | `null` | `None` |
 | `true` / `false` | `bool` |
 | int (64-bit) | `int`. A Python `int` outside the 64-bit range raises `OverflowError`. |

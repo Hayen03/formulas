@@ -16,8 +16,7 @@ fn build_env(env: &mut Env, name: &str, func: fn(&[Value], &mut Engine, &Env) ->
     env.insert(key, f).unwrap();
 }
 /// Registers `func` as the method `name` of the type `typ`. The built-in's own name is
-/// `{typ}_{name}` (for example `list_sum`), which keeps it unique in [`ALL_BUILTINS`] and is
-/// the name used when the function is serialized.
+/// `{typ}_{name}` (for example `list_sum`): unique, and the name it serializes under.
 fn build_dict(dict: &mut IndexMap<Arc<str>, Value>, typ: &str, name: &str, func: fn(&[Value], &mut Engine, &Env) -> Result<Value>) {
     let key: Arc<str> = Arc::from(format!("{typ}_{name}"));
     dict.insert(name.into(), Value::Func(Function::Builtin(key, Arc::new(func)).into()));
@@ -25,11 +24,12 @@ fn build_dict(dict: &mut IndexMap<Arc<str>, Value>, typ: &str, name: &str, func:
 
 // ---- Globals ----
 
-/// The functions and type names available to every formula: `dice`, `min`, `range`, `sum`,
-/// the math functions, `int`, `str`, and so on.
+/// The global functions of every formula: `dice`, `min`, `range`, `sum`, the math
+/// functions, and so on. Type names such as `int` and `str` are literals, outside this
+/// environment.
 ///
-/// [`FormulaEngine::new`] uses it as its globals; [`FormulaEngine::with_globals`] replaces
-/// it, so pass an environment whose parent is `GLOBAL_ENV` to keep the built-ins.
+/// [`Engine::new`] uses it as its globals. [`Engine::with_globals`] replaces it, so give
+/// the new environment the parent `GLOBAL_ENV` to keep the built-ins.
 pub static GLOBAL_ENV: Lazy<Env<'static>> = Lazy::new(|| {
     let mut env = Env::new();
 
@@ -97,16 +97,16 @@ pub static GLOBAL_ENV: Lazy<Env<'static>> = Lazy::new(|| {
     env
 });
 
-/// `dice(count, sides)`, also written `2d6` in formulas: the sum of `count` rolls of a die
-/// with `sides` faces.
+/// `dice(count, sides)`, also written `2d6`: the sum of `count` rolls of a die with
+/// `sides` faces.
 ///
 /// Up to [`DICE_EXACT_LIMIT`] dice, every die is rolled, one step each. Above it, the sum is
-/// sampled in constant time from a normal approximation (see `approximate_dice_sum`).
-/// Arguments are converted with [`EvalValue::to_i64`].
+/// drawn in constant time from a normal approximation (see `approximate_dice_sum`).
+/// Arguments are converted with [`Value::to_i64`].
 ///
 /// # Errors
 ///
-/// Fails for a negative count, fewer than one side, or a sum too large for an integer.
+/// Fails for a negative count, fewer than one side, or a sum outside the integer range.
 pub fn dice(
     arguments: &[Value],
     formula: &mut Engine,
@@ -134,8 +134,7 @@ pub fn dice(
     Ok(Value::Int(total))
 }
 
-/// Above this many dice, [`dice`] samples the sum from a normal approximation
-/// instead of rolling every die.
+/// Above this many dice, [`dice`] draws the sum from a normal approximation.
 pub const DICE_EXACT_LIMIT: i64 = 100;
 
 /// Samples the sum of `number` dice with `sides` sides in constant time.
@@ -216,7 +215,7 @@ pub fn zip(
     Ok(zip_arrays(&args))
 }
 /// `len(value)`: the number of elements of a list, entries of a dictionary, or characters
-/// (not bytes) of a string.
+/// of a string.
 ///
 /// # Errors
 ///
@@ -235,7 +234,11 @@ pub fn len(
     }
 }
 
-/// Tests if there is a variable with the name given as the argument within the environment.
+/// `exists(name)`: whether a variable called `name` is visible from the caller.
+///
+/// # Errors
+///
+/// A type error when `name` is not a string.
 pub fn exists(
     arguments: &[Value],
     _formula: &mut Engine,
@@ -279,8 +282,7 @@ pub fn fromentries(
         _ => bail!(Type, "fromentries requires a list"),
     }
 }
-/// `random()`: a uniformly distributed float between [0.0, 1.0), drawn
-/// from the engine's RNG.
+/// `random()`: a float drawn uniformly from `[0.0, 1.0)` with the engine's RNG.
 pub fn random(
     arguments: &[Value],
     formula: &mut Engine,
@@ -373,7 +375,9 @@ pub fn error(
         bail!(User, "Error!")
     }
 }
-/// Finds a value in a list, substring in a string, or value in a dictionary.
+/// `indexof(container, value)`: the position of `value` in a list, of a substring in a
+/// string, or the key of `value` in a dictionary; `null` when absent. See the methods
+/// `list.indexof`, `str.indexof` and `dict.indexof`.
 pub fn indexof(
     arguments: &[Value],
     formula: &mut Engine,
@@ -396,7 +400,7 @@ pub fn indexof(
     }
 }
 
-/// Calls a function with every item from a list as one positional argument.
+/// `apply(f, list)`: calls `f` with the elements of `list` as its arguments.
 pub fn apply(
     arguments: &[Value],
     formula: &mut Engine,
@@ -409,7 +413,7 @@ pub fn apply(
     arguments[0].clone().call(values, formula, env)
 }
 
-/// Returns a NaN (Not a Number) float value.
+/// `nan()`: a float NaN.
 pub fn nan(
     arguments: &[Value],
     _formula: &mut Engine,
@@ -418,7 +422,7 @@ pub fn nan(
     expect_arity("nan", arguments, 0)?;
     Ok(Value::Float(f64::NAN))
 }
-/// Returns an infinite float value.
+/// `inf()`: positive infinity.
 pub fn inf(
     arguments: &[Value],
     _formula: &mut Engine,
@@ -427,11 +431,8 @@ pub fn inf(
     expect_arity("inf", arguments, 0)?;
     Ok(Value::Float(f64::INFINITY))
 }
-/// Compares two numeric values and returns an integer indicating their order.
-/// Returns a negative integer if the first is less than the second,
-/// zero if they are equal, and a positive integer if the first is greater.
-/// Both arguments must be numeric (either integers or floats).
-/// Uses total ordering for floating-point comparisons.
+/// `order(a, b)`: `-1`, `0` or `1` as `a` comes before, with or after `b` in the total
+/// order of [`Value::total_cmp`]. Any two values can be ordered.
 pub fn order(
     arguments: &[Value],
     _formula: &mut Engine,
@@ -442,10 +443,13 @@ pub fn order(
     let b = &arguments[1];
     Ok(Value::Int(a.total_cmp(b) as i64))
 }
-/// Tries to call a function and optionally handles errors.
-/// The first argument must be a function.
-/// The second argument, if provided, must be a function that takes an error dictionary.
-/// Returns the result of the first function if it succeeds, otherwise calls the error handler or returns `null`.
+/// `try(f)` or `try(f, handler)`: calls `f` with no arguments and returns its result.
+/// When the call fails, returns `handler(error)`, where `error` is the dictionary of
+/// [`Error::to_dict`], or `null` without a handler.
+///
+/// # Errors
+///
+/// A type error when `f` or `handler` is not callable; errors from `handler` itself.
 pub fn fn_try(
     arguments: &[Value],
     formula: &mut Engine,
@@ -483,8 +487,9 @@ pub fn fn_try(
     }
     
 }
-/// Look up a method on a value and returns it if found (null otherwise).
-/// Usefull in case a field in a dictionary shadows a registered method.
+/// `method(value, name)`: the method `name` of `value`'s type, or `null` when the type has
+/// none. Reaches a method that a dictionary key of the same name shadows for
+/// `value.name`.
 pub fn method(
     arguments: &[Value],
     _formula: &mut Engine,
@@ -506,8 +511,12 @@ pub fn method(
     }
 }
 
-/// Generates a list by calling a function for each index from 0 to n-1.
-/// equiv to range(n).map(f), but avoid generating the whole range list in memory.
+/// `genlist(n, f)`: `[f(0), f(1), ..., f(n - 1)]`, like `range(n).map(f)` without
+/// building the range.
+///
+/// # Errors
+///
+/// Fails when `n` is negative or not an integer, or a call to `f` fails.
 pub fn genlist(
     arguments: &[Value],
     formula: &mut Engine,
@@ -699,8 +708,8 @@ pub fn sec(
     // error or nan when cos(x) is zero?
     Ok(Value::Float(1.0 / x.cos()))
 }
-/// `csc(x)`, or `x.csc()`: the cosecant of `x` radians, `1 / sin(x)`. At `x = 0` the result
-/// is infinite rather than an error.
+/// `csc(x)`, or `x.csc()`: the cosecant of `x` radians, `1 / sin(x)`. At `x = 0` the
+/// result is infinite.
 ///
 /// # Errors
 ///
@@ -1254,7 +1263,8 @@ pub fn array_flatten(
         _ => bail!(Type, "flatten requires a list"),
     }
 }
-/// Flattens all nested lists in source order without recursive Rust calls.
+/// `list.flat()`: flattens every level of nesting, in source order.
+/// `[1, [2, [3]]].flat() == [1, 2, 3]`.
 pub fn array_flat(
     arguments: &[Value],
     formula: &mut Engine,
@@ -1326,8 +1336,8 @@ pub fn array_unique(
         _ => bail!(Type, "unique requires a list"),
     }
 }
-/// `list.sort()`: a sorted copy of the list, using the total order of
-/// [`EvalValue::total_cmp`], so lists mixing types can still be sorted. The sort is stable.
+/// `list.sort()`: a sorted copy of the list, by the total order of [`Value::total_cmp`],
+/// so lists mixing types sort too. The sort is stable.
 pub fn array_sort(
     arguments: &[Value],
     formula: &mut Engine,
@@ -1346,7 +1356,8 @@ pub fn array_sort(
         _ => bail!(Type, "sort requires a list"),
     }
 }
-/// Evaluates each key exactly once, in input order, with the usual value/index callback.
+/// Evaluates each sort key once, in list order, passing the callback the element and its
+/// index.
 fn keyed_values(
     name: &str,
     arguments: &[Value],
@@ -1376,7 +1387,7 @@ fn keyed_values(
         .collect()
 }
 
-/// A fallible stable merge sort propagates incomparable-key errors without panicking.
+/// A stable merge sort that returns the first incomparable-key error.
 fn sort_keyed(mut values: Vec<(Value, Value)>) -> Result<Vec<(Value, Value)>> {
     if values.len() < 2 {
         return Ok(values);
@@ -1421,8 +1432,7 @@ pub fn array_sort_by(
     ))
 }
 
-/// Returns the extreme element (min or max) of an array based on a key function.
-/// Uses total ordering for comparison of keys
+/// Returns the elements with the smallest and largest key, by total order.
 fn array_extreme_by_inner(
     name: &str,
     direction: Ordering,
@@ -1756,11 +1766,11 @@ fn array_quantify(
     }
     Ok(Value::Bool(all))
 }
-/// `list.join(separator)`: one string made of the elements separated by `separator`.
+/// `list.join(separator)`: the elements, separated by `separator`, as one string.
 ///
-/// Each element is written as formula source ([`EvalValue::repr`]), so string elements keep
-/// their quotes: `['a', 'b'].join(', ')` gives the text `"a", "b"`. The size of the result is checked
-/// against the memory limit before it is built.
+/// Each element is written as formula source ([`Value::repr`]), so string elements keep
+/// their quotes: `['a', 'b'].join(', ')` gives the text `"a", "b"`. The result's size is
+/// checked against the memory limit before it is built.
 pub fn array_join(
     arguments: &[Value],
     formula: &mut Engine,
@@ -1905,9 +1915,9 @@ pub fn array_coalesce(
     }
     Ok(Value::Null)
 }
-/// `list.tryget(index)` or `list.tryget(index, default)`: the element at `index` (negative
-/// counts from the end), or `default` (`null` if omitted) when the index is out of range,
-/// instead of failing like `list[index]`.
+/// `list.tryget(index)` or `list.tryget(index, default)`: the element at `index`
+/// (negative counts from the end), or `default` (`null` if omitted) when the index is out
+/// of range.
 pub fn array_tryget(
     arguments: &[Value],
     _formula: &mut Engine,
@@ -1964,7 +1974,8 @@ pub fn array_pop(
     pop_values(&values.iter().collect::<Vec<_>>(), index)
 }
 
-/// Removes the first instance of a value from the list and return the [remainder, removed] (or [remainder] if not found).
+/// `list.remove(value)`: `[rest, value]`, where `rest` is the list without the first
+/// element equal to `value`; `[list]` when `value` is absent.
 pub fn array_remove(
     arguments: &[Value],
     formula: &mut Engine,
@@ -1995,7 +2006,7 @@ pub fn array_remove(
     }
 }
 
-/// Applies a callback to every list item. The callback receives value and index.
+/// `map(list, f)`, or `list.map(f)`: `[f(x, i) for each element x at index i]`.
 pub fn array_map(
     arguments: &[Value],
     formula: &mut Engine,
@@ -2020,7 +2031,8 @@ pub fn array_map(
     Ok(Value::List(mapped.into()))
 }
 
-/// Keeps list items for which the callback returns a true value.
+/// `filter(list, f)`, or `list.filter(f)`: the elements `x` at index `i` for which
+/// `f(x, i)` is truthy.
 pub fn array_filter(
     arguments: &[Value],
     formula: &mut Engine,
@@ -2047,7 +2059,12 @@ pub fn array_filter(
     Ok(Value::List(filtered.into()))
 }
 
-/// Removes the last `count` values from a list.
+/// `drop(list, count)`, or `list.drop(count)`: the list without its last `count`
+/// elements; empty when `count` exceeds the length.
+///
+/// # Errors
+///
+/// Fails when `count` is negative or not an integer.
 pub fn array_drop(
     arguments: &[Value],
     formula: &mut Engine,
@@ -2077,10 +2094,12 @@ pub fn array_drop(
     ))
 }
 
-/// Returns every intermediate accumulator produced by a callback.
+/// `cumul(list, f)` or `cumul(list, f, initial)`, or the method `list.cumul(...)`: every
+/// intermediate accumulator of a fold. `f` receives the accumulator, the element and its
+/// index.
 ///
-/// The callback receives accumulator, current value, and index. Without an explicit
-/// initial value the first list item is both the initial accumulator and the first output.
+/// Without `initial`, the first element is the first accumulator and the first output; an
+/// empty list gives an empty list.
 pub fn array_cumul(
     arguments: &[Value],
     formula: &mut Engine,
@@ -2111,7 +2130,13 @@ pub fn array_cumul(
     Ok(Value::List(output.into()))
 }
 
-/// Folds a list into one value with an optional initial accumulator.
+/// `list.reduce(f)` or `list.reduce(f, initial)`: folds the list into one value. `f`
+/// receives the accumulator, the element and its index. Without `initial`, the first
+/// element is the first accumulator.
+///
+/// # Errors
+///
+/// Fails on an empty list without `initial`, or when a call to `f` fails.
 pub fn array_reduce(
     arguments: &[Value],
     formula: &mut Engine,
@@ -2141,7 +2166,7 @@ pub fn array_reduce(
     Ok(accumulator)
 }
 
-/// Calls a function with the list's values as positional arguments.
+/// `list.apply(f)`: calls `f` with the elements of the list as its arguments.
 pub fn array_apply(
     arguments: &[Value],
     formula: &mut Engine,
@@ -2154,7 +2179,8 @@ pub fn array_apply(
     arguments[1].clone().call(values, formula, env)
 }
 
-/// Returns the first list item accepted by a callback, or an optional default.
+/// `list.find(f)` or `list.find(f, default)`: the first element `x` at index `i` for
+/// which `f(x, i)` is truthy, or `default` (`null` if omitted).
 pub fn array_find(
     arguments: &[Value],
     formula: &mut Engine,
@@ -2176,8 +2202,14 @@ pub fn array_find(
     }
     Ok(arguments.get(2).cloned().unwrap_or(Value::Null))
 }
-/// Iter through a list of values, transforming each values into a str. If a value is a func, it is evaluated with no arguments.
-/// The second argument can be a dict (with string keys) providing additional environment variables for formatting.
+/// `list.fmt()` or `list.fmt(variables)`: concatenates the elements as text. A function
+/// is called with no arguments first; each value is written with [`Value::display_raw`].
+/// The optional dictionary adds variables, which shadow the caller's, for those calls.
+/// [`compile_fmt`](crate::compile_fmt) compiles format strings to this method.
+///
+/// # Errors
+///
+/// Fails when a call fails, or when `variables` is not a dictionary with string keys.
 pub fn array_fmt(
     arguments: &[Value],
     formula: &mut Engine,
@@ -2226,8 +2258,8 @@ pub fn array_fmt(
     Ok(Value::String(final_string.into()))
 }
 
-/// `list.max()`: the largest element by formula ordering. Incomparable elements are treated
-/// as equal, so the result is unspecified for lists mixing types or containing NaN.
+/// `list.max()`: the largest element by formula ordering. Incomparable elements count as
+/// equal, so for lists mixing types or holding NaN the result depends on element order.
 ///
 /// # Errors
 ///
@@ -2250,8 +2282,8 @@ pub fn array_max(
         .unwrap();
     Ok(max_value.clone())
 }
-/// `list.min()`: the smallest element by formula ordering. Incomparable elements are treated
-/// as equal, so the result is unspecified for lists mixing types or containing NaN.
+/// `list.min()`: the smallest element by formula ordering. Incomparable elements count as
+/// equal, so for lists mixing types or holding NaN the result depends on element order.
 ///
 /// # Errors
 ///
@@ -2481,7 +2513,8 @@ pub fn object_remove(
     Ok(Value::Dict(result))
 }
 
-/// Maps dictionary values while preserving their keys. The callback receives value and key.
+/// `dict.map(f)`: a dictionary with the same keys, each value `v` of key `k` replaced by
+/// `f(v, k)`.
 pub fn object_map(
     arguments: &[Value],
     formula: &mut Engine,
@@ -2507,7 +2540,7 @@ pub fn object_map(
     Ok(Value::Dict(result.into()))
 }
 
-/// Keeps dictionary entries accepted by a callback receiving value and key.
+/// `dict.filter(f)`: the entries for which `f(value, key)` is truthy, in order.
 pub fn object_filter(
     arguments: &[Value],
     formula: &mut Engine,
@@ -2570,7 +2603,7 @@ fn string_argument<'a>(name: &str, arguments: &'a [Value]) -> Result<&'a Arc<str
     }
 }
 
-/// `str.len()`: the number of characters (Unicode scalar values, not bytes).
+/// `str.len()`: the number of characters (Unicode scalar values).
 pub fn string_len(
     arguments: &[Value],
     _formula: &mut Engine,
@@ -2729,8 +2762,8 @@ pub fn string_endswith(
     Ok(Value::Bool(value.ends_with(suffix.as_ref())))
 }
 
-/// `str.capitalize()`: the string with its first character in upper case. The rest is left
-/// unchanged (unlike Python, it is not lowered).
+/// `str.capitalize()`: the string with its first character in upper case and the rest
+/// kept as is.
 pub fn string_capitalize(
     arguments: &[Value],
     _formula: &mut Engine,
@@ -2837,15 +2870,15 @@ pub fn string_zfill(
     Ok(Value::String(result.into()))
 }
 
-/// `text.fmt()` or `text.fmt(variables)`: expands `${...}` and `$name` substitutions in the
-/// text, like [`FormulaEngine::format`]. The optional dictionary adds variables that shadow
-/// the caller's. Substituted values are written in their `Display` form, so string values
-/// appear in double quotes.
+/// `text.fmt()` or `text.fmt(variables)`: expands `${...}` and `$name` substitutions in
+/// the text, like [`Engine::format`]. The optional dictionary adds variables, which shadow
+/// the caller's. Values are written as in [`Engine::format`]: a string bare, strings
+/// inside collections quoted.
 ///
 /// # Errors
 ///
-/// Fails when an embedded formula fails, or when `variables` is not a dictionary with string
-/// keys.
+/// Fails when an embedded formula fails, or when `variables` is not a dictionary with
+/// string keys.
 pub fn string_fmt(arguments: &[Value], formula: &mut Engine, env: &Env) -> Result<Value> {
     expect_arity_between("fmt", arguments.len(), 1, 2)?;
     if !formula.allow_alloc {
@@ -2874,7 +2907,13 @@ pub fn string_fmt(arguments: &[Value], formula: &mut Engine, env: &Env) -> Resul
     Ok(Value::String(res))
 }
 
-/// Returns a substring of a string, given start and end indices.
+/// `str.slice(start, end)`: the characters from `start` up to but excluding `end`.
+/// Negative indexes count from the end.
+///
+/// # Errors
+///
+/// [`Error::InvalidArgument`] when an index falls outside the string or `start` comes after
+/// `end`.
 pub fn string_slice(arguments: &[Value], formula: &mut Engine, _env: &Env) -> Result<Value> {
     expect_arity("slice", arguments, 3)?;
     if !formula.allow_alloc {
@@ -3194,9 +3233,13 @@ pub fn int_divmod(
         .into(),
     ))
 }
-/// Performs integer division and returns the quotient and remainder as `[quotient, remainder]`.
-/// The quotient is rounded toward zero (truncated).
-/// The remainder can be negative when the dividend is negative.
+/// `n.tdivmod(divisor)`: `[quotient, remainder]` of truncating division: the quotient is
+/// rounded towards zero and the remainder has the sign of `n`, so
+/// `(-7).tdivmod(2) == [-3, -1]`. See `divmod` for floor division.
+///
+/// # Errors
+///
+/// Fails for a zero divisor, or `i64::MIN` divided by `-1`.
 pub fn int_tdivmod(
     arguments: &[Value],
     _formula: &mut Engine,
@@ -3434,13 +3477,13 @@ pub static T_FLOAT_METHODS: Lazy<Arc<IndexMap<Arc<str>, Value>>> = Lazy::new(|| 
     build_dict(&mut map, "floattype", "max", t_float_max);
     Arc::new(map)
 });
-/// Methods of the `str` type value. None yet.
+/// Methods of the `str` type value. Empty.
 pub static T_STR_METHODS: Lazy<Arc<IndexMap<Arc<str>, Value>>> = Lazy::new(|| {
     #[allow(unused_mut)]
     let mut map = IndexMap::new();
     Arc::new(map)
 });
-/// Methods of the `bool` type value. None yet.
+/// Methods of the `bool` type value. Empty.
 pub static T_BOOL_METHODS: Lazy<Arc<IndexMap<Arc<str>, Value>>> = Lazy::new(|| {
     #[allow(unused_mut)]
     let mut map = IndexMap::new();
@@ -3452,26 +3495,26 @@ pub static T_LIST_METHODS: Lazy<Arc<IndexMap<Arc<str>, Value>>> = Lazy::new(|| {
     build_dict(&mut map, "listtype", "gen", t_list_gen);
     Arc::new(map)
 });
-/// Methods of the `dict` type value. None yet.
+/// Methods of the `dict` type value. Empty.
 pub static T_DICT_METHODS: Lazy<Arc<IndexMap<Arc<str>, Value>>> = Lazy::new(|| {
     #[allow(unused_mut)]
     let mut map = IndexMap::new();
     Arc::new(map)
 });
-/// Methods of the null type. None yet.
+/// Methods of the null type. Empty.
 pub static T_NULL_METHODS: Lazy<Arc<IndexMap<Arc<str>, Value>>> = Lazy::new(|| {
     #[allow(unused_mut)]
     let mut map = IndexMap::new();
     Arc::new(map)
 });
-/// Methods of the `type` type value. None yet.
+/// Methods of the `type` type value. Empty.
 pub static T_TYPE_METHODS: Lazy<Arc<IndexMap<Arc<str>, Value>>> = Lazy::new(|| {
     #[allow(unused_mut)]
     let mut map = IndexMap::new();
     Arc::new(map)
 });
-/// Registry of "static" methods, called on a type value rather than an instance
-/// (`float.pi()`, `list.gen(...)`). The type value itself is passed as the first argument.
+/// Methods called on a type value (`float.pi()`, `list.gen(...)`), by type. The type
+/// value itself is passed as the first argument.
 pub static T_METHODS: Lazy<IndexMap<Type, Arc<IndexMap<Arc<str>, Value>>>> = Lazy::new(|| {
     let mut map = IndexMap::new();
     map.insert(Type::Int, Arc::clone(&T_INT_METHODS));
@@ -3510,7 +3553,7 @@ pub fn t_float_nan(arguments: &[Value], _engine: &mut Engine, _env: &Env) -> Res
     expect_arity("nan", arguments, 1)?;
     Ok(Value::Float(f64::NAN))
 }
-/// `float.min()`: the most negative finite float (not the smallest positive one).
+/// `float.min()`: the most negative finite float, `-float.max()`.
 pub fn t_float_min(arguments: &[Value], _engine: &mut Engine, _env: &Env) -> Result<Value> {
     expect_arity("min", arguments, 1)?;
     Ok(Value::Float(f64::MIN))

@@ -1,12 +1,11 @@
 //! Typed formula errors and their diagnostic context.
 //!
-//! Match on [`Error::without_context`] to handle a failure regardless of how many
-//! formula or function calls it passed through. [`Error::chain`] and alternate
-//! display (`format!("{error:#}")`) include the diagnostic context.
+//! An error that passes through formulas and function calls gathers
+//! [`Error::Context`] layers. Match on [`Error::without_context`] to reach the underlying
+//! variant. [`Error::chain`] and alternate display (`format!("{error:#}")`) show the context.
 //!
 //! ```
-//! use formulas::{parse_next, Error};
-//! use formulas::SyntaxError;
+//! use formulas::{parse_next, Error, SyntaxError};
 //!
 //! let error = parse_next("1 +").unwrap_err();
 //! assert!(matches!(error.without_context(), Error::Syntax {
@@ -20,13 +19,13 @@ use std::{
     borrow::Cow, cell::Cell, error::Error as StdError, fmt, num::{ParseFloatError, ParseIntError}, sync::Arc,
 };
 
-/// A diagnostic message. Building one from a fixed message or from a string the formula
-/// already holds never allocates; only formatted messages are owned.
+/// A diagnostic message. A fixed message, or a string the formula already holds, is
+/// stored without allocating; only formatted messages are owned.
 ///
-/// It dereferences to `str` and compares with `&str`, so it reads like a string.
+/// It dereferences to `str` and compares with `&str`.
 #[derive(Clone)]
 pub enum Message {
-    /// A fixed message, or a format string left unformatted because the evaluation forbids
+    /// A fixed message, or a format string kept unformatted because the evaluation forbids
     /// allocations.
     Static(&'static str),
     /// A formatted message.
@@ -121,15 +120,15 @@ pub(crate) fn set_alloc_forbidden(forbidden: bool) -> bool {
     ALLOC_FORBIDDEN.replace(forbidden)
 }
 
-/// The result type used by formula parsing, evaluation, and builtin functions.
+/// The result type of parsing, evaluation and built-in functions.
 pub type Result<T, E = Error> = std::result::Result<T, E>;
 
-/// Classifies formula evaluation and conversion failures.
+/// Classifies evaluation and conversion failures.
 #[derive(Clone, Debug, PartialEq)]
 pub enum EvalError {
     /// A value could not be read as a number.
     InvalidNumber,
-    /// A value cannot be serialized.
+    /// A value without a serialized form.
     NonSerializableValue,
 }
 impl std::fmt::Display for EvalError {
@@ -147,22 +146,22 @@ impl std::error::Error for EvalError {}
 pub enum LexError {
     /// A character that starts no token, such as `@` or `#`.
     UnexpectedCharacter(char),
-    /// A single `?`. The only operator using it is the null-coalescing `??`.
+    /// A single `?`. Only the null-coalescing `??` uses it.
     LoneQuestionMark,
     /// A radix prefix (`0x`, `0o`, `0b`) with no digits after it.
     MissingDigits {
         radix: u32,
     },
-    /// A digit that does not belong to the literal's base, as in `0b102`.
+    /// A digit outside the literal's base, as in `0b102`.
     InvalidDigit {
         radix: u32,
     },
-    /// An integer literal that does not fit in an `i64`. `literal` is the source text.
+    /// An integer literal outside the `i64` range. `literal` is the source text.
     InvalidInteger {
         literal: String,
         source: ParseIntError,
     },
-    /// A float literal that Rust's parser refuses. `literal` is the source text.
+    /// A float literal Rust's parser rejects. `literal` is the source text.
     InvalidFloat {
         literal: String,
         source: ParseFloatError,
@@ -171,10 +170,10 @@ pub enum LexError {
     IncompleteEscape,
     /// A string whose closing quote is missing.
     UnterminatedString,
-    /// A place that needs a name (for example after `$` or a `.`) holds none.
+    /// A missing name where one is required, for example after `$` or `.`.
     ExpectedIdentifier,
-    /// A malformed `\u{...}` escape: bad hex digits (`source` is the parse error) or a code
-    /// point that is not a Unicode scalar value (`source` is `None`).
+    /// A malformed `\u{...}` escape: bad hex digits (`source` is the parse error), or a
+    /// code point outside the Unicode scalar values (`source` is `None`).
     InvalidUnicodeEscape {
         literal: String,
         source: Option<ParseIntError>,
@@ -276,13 +275,13 @@ pub enum SyntaxError {
     /// A binding position (after `let`, `fn` or `for`) holds something other than a name or a
     /// list pattern.
     ExpectedBinding { found: Token },
-    /// The token after `.` is neither a name nor an integer index.
+    /// The token after `.` is neither a name nor a non-negative integer.
     ExpectedProperty { found: Token },
-    /// A binding uses a reserved word or an otherwise invalid name.
+    /// A binding uses a reserved word or an invalid name.
     InvalidBinding { name: String },
     /// The same name is bound twice in one set of patterns, as in `fn x, x -> x`.
     DuplicateBinding { name: String },
-    /// A list pattern has more than one rest capture (`...rest`).
+    /// A list pattern has more than one rest capture (`*rest` or `*_`).
     MultipleRestPatterns,
 }
 
@@ -421,17 +420,19 @@ impl ArgumentCount {
     }
 }
 
-/// A formula failure. Context wrappers preserve the underlying error variant.
+/// A formula failure. [`Error::Context`] layers keep the underlying variant; reach it
+/// with [`Error::without_context`].
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub enum Error {
-    /// The source could not be split into tokens. `position` counts characters from the start
-    /// of the source.
+    /// The source could not be split into tokens. `position` counts characters from the
+    /// start of the source.
     Lexical {
         position: usize,
         kind: LexError,
     },
-    /// `token_index` is a zero-based token offset, including expanded dice tokens.
+    /// The tokens do not form a valid formula. `token_index` is a zero-based token offset,
+    /// counting the tokens dice notation expands to (`2d6` reads as `dice(2, 6)`).
     Syntax {
         token_index: usize,
         kind: SyntaxError,
@@ -440,9 +441,9 @@ pub enum Error {
     Type(Message),
     /// An argument of the right type but an unacceptable value, such as a negative count.
     InvalidArgument(Message),
-    /// Integer division or remainder by zero. (Float division by zero gives `inf` or NaN.)
+    /// Integer division or remainder by zero. Float division by zero gives `inf` or NaN.
     DivisionByZero(Message),
-    /// An integer result outside the `i64` range, or a float that cannot be represented.
+    /// An integer result outside the `i64` range, or a float without a representation.
     Overflow(Message),
     /// A math function outside its domain, such as `sqrt(-1)` or `ln(0)`.
     NumericDomain(Message),
@@ -451,8 +452,8 @@ pub enum Error {
         name: Arc<str>,
         available: String,
     },
-    /// `value.member` where the value has no such key and its type no such method. `value` is a
-    /// short rendering of the value.
+    /// `value.member` where the value has no such key and its type no such method. `value`
+    /// is a short rendering of the value.
     UnknownMember {
         member: String,
         value: String,
@@ -461,86 +462,94 @@ pub enum Error {
     UnknownKey {
         key: String,
     },
-    /// Uses `i128` to represent both signed formula indexes and native `usize` indexes.
+    /// An index outside a list or string. `i128` holds both signed formula indexes and
+    /// native `usize` indexes.
     IndexOutOfBounds {
         index: i128,
         length: usize,
     },
-    /// A function was called with the wrong number of arguments. For methods, the counts
-    /// include the receiver.
+    /// A function received the wrong number of arguments. For methods, the counts include
+    /// the receiver.
     Arity {
         function: String,
         expected: ArgumentCount,
         actual: usize,
     },
-    /// The call depth exceeded the engine's limit (see [`crate::FormulaEngine::with_max_rec`]).
+    /// The call depth exceeded the engine's limit (see [`Engine::with_max_rec`](crate::Engine::with_max_rec)).
     /// `call_chain` describes the innermost calls.
     RecursionLimit {
         limit: usize,
         call_chain: String,
     },
-    /// One evaluation tried to use more memory than the engine's memory limit
-    /// (see [`crate::FormulaEngine::with_max_alloc`]). Sizes are in bytes; `used` is live
-    /// memory when the [`crate::TrackingAllocator`] is installed, cumulative otherwise.
+    /// An evaluation needed more memory than the engine's limit
+    /// (see [`Engine::with_max_alloc`](crate::Engine::with_max_alloc)). Sizes are in bytes;
+    /// `used` is live memory with the [`TrackingAllocator`](crate::TrackingAllocator) installed,
+    /// cumulative otherwise.
     AllocationLimit {
         requested: usize,
         used: usize,
         limit: usize,
     },
-    /// The system allocator refused an allocation that was within the memory limit,
-    /// or any allocation when the limit is disabled.
+    /// The system allocator refused an allocation within the memory limit, or any
+    /// allocation with the limit disabled.
     AllocationFailed {
         requested: usize,
     },
-    /// One evaluation took more steps than the engine's step limit
-    /// (see [`crate::FormulaEngine::with_max_steps`]).
+    /// An evaluation took more steps than the engine's limit
+    /// (see [`Engine::with_max_steps`](crate::Engine::with_max_steps)).
     StepLimit {
         limit: u64,
     },
-    /// A string that cannot be converted to an integer, as in `int('abc')`.
+    /// A string without an integer reading, as in `int('abc')`.
     InvalidInteger {
         value: String,
         source: ParseIntError,
     },
-    /// A string that cannot be converted to a float, as in `float('abc')`.
+    /// A string without a float reading, as in `float('abc')`.
     InvalidFloat {
         value: String,
         source: ParseFloatError,
     },
-    /// The joker `_` used outside of a partial application, or as a `$_` substitution.
+    /// The joker `_` outside a partial application, or as a `$_` substitution.
     InvalidJoker,
+    /// A variable name that is not a valid identifier, given to an [`Env`](crate::Env).
+    /// See [`is_identifier`](crate::is_identifier).
     InvalidIdentifier {
         value: String,
     },
-    /// An unclosed spliced formula in a format string, such as `${...` without a closing `}`.
+    /// An unclosed formula in a format string, such as `${...` without its `}`.
     UnclosedFormula,
-    /// An error explicitly raised by the formula's `error` builtin.
+    /// An error raised by the formula's `error` built-in.
     User(Message),
+    /// A deserialized built-in ([`Function::Deferred`](crate::Function::Deferred)) whose name
+    /// matches no global built-in of the engine.
     MissingBuiltin {
         name: String,
         message: String,
     },
-    /// An allocation was attempted when allocations are forbidden by the engine.
+    /// An allocation in an evaluation that forbids them (see
+    /// [`Engine::with_allow_alloc`](crate::Engine::with_allow_alloc)). Holds a description of
+    /// the operation, when one is available.
     ForbiddenAllocation(Option<&'static str>),
-    /// Wraps another error with a description of where it happened ("in function foo", "in
-    /// argument 2", ...). [`Error::without_context`] strips these layers.
+    /// Wraps another error with where it happened ("in function foo", "in argument 2",
+    /// ...). [`Error::without_context`] strips these layers.
     Context {
         message: String,
         source: Box<Error>,
     },
-    /// A miscellaneous error with a custom message.
+    /// Any other failure, with its message.
     Misc {
         message: String,
     },
-    /// An error raised by the host's own code, such as a Python exception raised by a
-    /// function the host registered. Kept as is, so the host can recover it with
+    /// An error raised by the host's own code, such as a Python exception from a function
+    /// the host registered. Kept as is, so the host recovers it with
     /// [`HostError::downcast_ref`] once the evaluation fails.
     Host(HostError),
 }
 
 /// A host error carried through an evaluation. Cloning shares it.
 ///
-/// Two host errors are equal only when they are the same error.
+/// Two host errors are equal when they are the same error object.
 #[derive(Clone, Debug)]
 pub struct HostError(Arc<dyn StdError + Send + Sync>);
 
@@ -574,10 +583,10 @@ impl fmt::Display for HostError {
 }
 
 impl Error {
-    /// Adds diagnostic context without erasing the underlying error type.
+    /// Wraps the error in [`Error::Context`] with `message`.
     ///
-    /// During an evaluation that forbids allocations the error is returned unchanged: the
-    /// context would need a boxed copy of the error and an owned message.
+    /// During an evaluation that forbids allocations, the error is returned unchanged: the
+    /// context needs a boxed copy of the error and an owned message.
     pub fn context(self, message: impl Into<String>) -> Self {
         if alloc_forbidden() {
             return self;
@@ -588,7 +597,7 @@ impl Error {
         }
     }
 
-    /// Returns the typed formula error beneath any diagnostic context wrappers.
+    /// Returns the underlying error, beneath every [`Error::Context`] layer.
     pub fn without_context(&self) -> &Self {
         let mut error = self;
         while let Self::Context { source, .. } = error {
@@ -607,15 +616,15 @@ impl Error {
         })
     }
 
-    /// The error as a formula dictionary, as given to the handler of `try(f, handler)`:
+    /// The error as a formula dictionary, as the handler of `try(f, handler)` receives it:
     ///
     /// ```text
     /// {kind: "IndexOutOfBounds", msg: "Index 5 out of bounds: ...", data: {index: 5, length: 3}}
     /// ```
     ///
     /// `kind` is the name of the innermost variant (context layers are skipped), `msg` is the
-    /// full message including context, and `data` holds the variant's fields. Lexical and
-    /// syntax errors nest their own `{kind, data}` under `data.source`.
+    /// full message with context, and `data` holds the variant's fields. Lexical and syntax
+    /// errors nest their own `{kind, data}` under `data.source`.
     pub fn to_dict(&self) -> Value {
         let source = self.without_context();
         let mut dict = IndexMap::new();
@@ -874,11 +883,11 @@ impl StdError for Error {
     }
 }
 
-/// Internal convenience for attaching context only when an operation fails.
+/// Attaches context to an error result.
 pub(crate) trait ResultContext<T> {
     /// Wraps the error, if any, in [`Error::Context`] with `message`.
     fn context(self, message: impl Into<String>) -> Result<T>;
-    /// Like `context`, but only builds the message when there is an error.
+    /// Like `context`, building the message only when there is an error.
     fn with_context(self, message: impl FnOnce() -> String) -> Result<T>;
 }
 

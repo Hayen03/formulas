@@ -1579,6 +1579,8 @@ fn formula_substitution_detection() {
     assert!(has_formula_substitution("section_${number}"));
     assert!(!has_formula_substitution("plain_text"));
     assert!(!has_formula_substitution("$$destination"));
+    assert!(!has_formula_substitution("costs $5"));
+    assert!(has_formula_substitution("unclosed ${"));
 }
 
 // Verifies that formatting and escaped dollar.
@@ -1594,6 +1596,78 @@ fn formatting_and_escaped_dollar() {
             .unwrap(),
         "Violet has 8 items and $3.".into()
     );
+}
+
+// `format`, `compile_fmt` and `split_fmt_str` share one scanner, so they agree on every
+// format string whose names are all defined.
+#[test]
+fn format_compile_fmt_and_split_fmt_str_agree() {
+    let mut engine = engine();
+    let mut env = Env::new();
+    env.insert("x", Value::Int(5)).unwrap();
+    env.insert("name", Value::String("Violet".into())).unwrap();
+    env.insert("items", Value::List(Arc::from([Value::String("a".into())]))).unwrap();
+    let cases = [
+        ("plain text", "plain text"),
+        ("", ""),
+        ("a ${\"}\"} b", "a } b"),
+        ("${ {'k': x}['k'] } and ${'{'}", "5 and {"),
+        ("cost: $$5, x=$x", "cost: $5, x=5"),
+        ("$5 and $ alone", "$5 and $ alone"),
+        ("$name.upper() is $int", "Violet.upper() is int"),
+        ("${$x + 1}", "6"),
+        ("list: $items", "list: [\"a\"]"),
+        ("é ${x} ü", "é 5 ü"),
+    ];
+    for (text, expected) in cases {
+        assert_eq!(engine.format(text.into(), &env).unwrap().as_ref(), expected, "format {text:?}");
+        let compiled = compile_fmt(text).unwrap();
+        assert_eq!(engine.evalexpr(&compiled, &env).unwrap().display_raw(), expected, "compile_fmt {text:?}");
+        let split = split_fmt_str(text).unwrap();
+        assert_eq!(engine.resolve_formula(&split, &env).unwrap().display_raw(), expected, "split_fmt_str {text:?}");
+    }
+}
+
+// `format` keeps what it cannot substitute; compiled formats report it.
+#[test]
+fn compiled_formats_are_strict_where_format_is_lenient() {
+    let mut engine = engine();
+    let env = Env::new();
+    assert_eq!(engine.format("hi $bob".into(), &env).unwrap().as_ref(), "hi $bob");
+    let compiled = compile_fmt("hi $bob").unwrap();
+    assert!(matches!(
+        engine.evalexpr(&compiled, &env).unwrap_err().without_context(),
+        Error::UnknownVariable { .. }
+    ));
+
+    assert_eq!(engine.format("${1} and ${".into(), &env).unwrap().as_ref(), "1 and ${");
+    assert!(matches!(compile_fmt("${1} and ${"), Err(Error::UnclosedFormula)));
+    assert!(matches!(split_fmt_str("${1} and ${"), Err(Error::UnclosedFormula)));
+}
+
+// Text without substitutions comes back as the same allocation.
+#[test]
+fn format_returns_plain_text_unchanged() {
+    let mut engine = engine();
+    let text: Arc<str> = Arc::from("no substitutions, $ alone, $5");
+    let formatted = engine.format(text.clone(), &Env::new()).unwrap();
+    assert!(Arc::ptr_eq(&text, &formatted));
+}
+
+// A whole-formula string keeps its value's type; mixed text produces a string.
+#[test]
+fn split_fmt_str_shapes() {
+    let mut engine = engine();
+    let mut env = Env::new();
+    env.insert("x", Value::Int(5)).unwrap();
+    assert_eq!(split_fmt_str("plain").unwrap(), Value::String("plain".into()));
+    assert_eq!(split_fmt_str("a $$ b").unwrap(), Value::String("a $ b".into()));
+    let whole = split_fmt_str("${x + 1}").unwrap();
+    assert_eq!(engine.resolve_formula(&whole, &env).unwrap(), Value::Int(6));
+    let name = split_fmt_str("$x").unwrap();
+    assert_eq!(engine.resolve_formula(&name, &env).unwrap(), Value::Int(5));
+    let mixed = split_fmt_str("x=$x").unwrap();
+    assert_eq!(engine.resolve_formula(&mixed, &env).unwrap(), Value::String("x=5".into()));
 }
 
 // Verifies list literals, concatenation, comprehensions, filters, and destructuring.

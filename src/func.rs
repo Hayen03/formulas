@@ -4,20 +4,20 @@ use std::sync::Arc;
 
 use crate::{engine::Engine, env::{BindingPattern, Env, format_patterns}, expr::{Expr, ExprSerializer, ReplaceJokerResult}, values::Value, err::Result};
 
-/// Declares the parsed definition of one user-defined formula function.
+/// The parsed definition of a user-defined function, `fn a, b -> body`.
 ///
-/// When `parameters` is `Some`, calls must provide at least that many arguments and each
-/// leading value is bound using the corresponding name or list pattern. Every call also exposes
-/// the complete argument list through `args`. The body uses ordinary formula syntax and is
-/// evaluated once per call in the closure environment extended with those bindings.
+/// With `parameters`, a call takes at least that many arguments and binds the leading ones
+/// to the patterns. Every call also binds the complete argument list to `args`. The body is
+/// evaluated once per call, in the closure's environment extended with those bindings.
 #[derive(Clone, Debug, PartialEq)]
 pub struct UserFunction {
-    /// Ordered parameter patterns, or `None` when the function accepts any arity through `args`.
+    /// Ordered parameter patterns, or `None` for `fn -> body`, which reads its arguments
+    /// through `args`.
     pub(crate) parameters: Option<Arc<[BindingPattern]>>,
-    /// Complete `${...}` formula resolved once for each call.
+    /// The expression evaluated by each call.
     pub(crate) body: Arc<Expr>,
-    /// Whether the body reads `args`. Computed by [`FormulaFunction::new`], so that calls
-    /// to the many functions that do not use it skip building the argument list.
+    /// Whether the body reads `args`. Computed by [`UserFunction::new`], so that calls to
+    /// functions that ignore it skip building the argument list.
     pub(crate) uses_args: bool,
 }
 /// Writes the function as formula source: `fn a, b -> body`, or `fn -> body` when it takes
@@ -50,20 +50,22 @@ impl UserFunction {
         }
     }
 
+    /// Returns the parameter patterns, or `None` for `fn -> body`.
     pub fn get_params(&self) -> Option<Arc<[BindingPattern]>> {
         self.parameters.clone()
     }
 
+    /// Returns the body expression.
     pub fn get_body(&self) -> Arc<Expr> {
         self.body.clone()
     }
 
+    /// Returns whether the body reads `args`.
     pub fn get_uses_args(&self) -> bool {
         self.uses_args
     }
 
-    /// Returns a new `FormulaFunction` with all joker expressions replaced by the given `replacement`.
-    /// The replacement is applied recursively to the body of the function.
+    /// Returns a copy with every joker in the body replaced by `replacement`.
     pub(crate) fn replace_joker(&self, replacement: &Expr) -> ReplaceJokerResult<Self> {
         let new_body = match self.body.replace_joker_inner(replacement) {
             ReplaceJokerResult::Replaced(expr) => expr,
@@ -73,7 +75,7 @@ impl UserFunction {
     }
 }
 
-/// Serde-friendly mirror of [`FormulaFunction`]; the body is stored as an [`ExprSerializer`].
+/// Serde-friendly mirror of [`UserFunction`]; the body is stored as an [`ExprSerializer`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FormulaFunctionSerializer {
     parameters: Option<Vec<BindingPattern>>,
@@ -106,19 +108,19 @@ impl TryFrom<FormulaFunctionSerializer> for UserFunction {
     }
 }
 
-/// Stores a function definition together with the lexical values captured when it was created.
+/// A function definition with the local values it captured when it was created.
 ///
-/// Only referenced local values are captured. Engine globals remain dynamic and are
-/// resolved at call time.
+/// A closure captures the local values its body references. Engine globals stay dynamic:
+/// they are looked up when the closure runs.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Closure {
-    /// Parsed function definition shared with the cached formula AST.
+    /// The function definition, shared with the parsed formula it comes from.
     pub definition: UserFunction,
-    /// Free lexical bindings copied by value when the function expression was evaluated.
+    /// Captured local bindings, copied by value when the `fn` expression was evaluated.
     pub captures: Arc<IndexMap<Arc<str>, Value>>,
 }
 
-/// Serde-friendly mirror of [`FormulaClosure`]: the definition and its captured values by name.
+/// Serde-friendly mirror of [`Closure`]: the definition and its captured values by name.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FormulaClosureSerializer {
     definition: FormulaFunctionSerializer,
@@ -159,7 +161,7 @@ impl TryFrom<FormulaClosureSerializer> for Closure {
 }
 
 impl Closure {
-    /// Wraps a function definition that has no lexical creation environment.
+    /// Wraps a function definition with no captures.
     pub fn without_captures(definition: UserFunction) -> Self {
         Self {
             definition,
@@ -187,20 +189,22 @@ impl std::fmt::Display for Closure {
 
 /// Signature of a built-in function.
 ///
-/// It receives the already-evaluated arguments (for a method, the receiver comes first), the
-/// engine (for randomness, limits and calling back into formulas) and the caller's
-/// environment. It must be `Send + Sync` so that registries can be shared between threads.
+/// It receives the evaluated arguments (for a method, the receiver comes first), the engine
+/// (for randomness, limits and calls back into formulas) and the caller's environment. It
+/// is `Send + Sync`, so registries can be shared between threads.
 pub type BuiltinFn = dyn Fn(&[Value], &mut Engine, &Env) -> Result<Value> + Send + Sync + 'static;
 
-/// Callable formula value backed by either a lexical closure or a registered built-in.
+/// A callable formula value: a user closure or a Rust built-in.
 #[derive(Clone)]
 pub enum Function {
     /// A function written in the formula language, with its captured variables.
     User(Closure),
-    /// A function implemented in Rust, with the name it is registered under. The name is what
-    /// gets serialized and shown in errors.
+    /// A function implemented in Rust, with the name it is registered under. The name is
+    /// serialized and shown in errors.
     Builtin(Arc<str>, Arc<BuiltinFn>),
-    /// A deserialized builtin with just the name it was registered under. Finds the associated builtin at runtime.
+    /// A deserialized built-in, holding its registered name. The first call looks the name up
+    /// among the engine globals and fails with [`Error::MissingBuiltin`](crate::Error::MissingBuiltin)
+    /// when no global built-in has it.
     Deferred(Arc<str>),
 }
 /// Writes `<closure source>` for user functions and `<builtin name>` for built-ins.
@@ -213,7 +217,7 @@ impl std::fmt::Display for Function {
     }
 }
 
-/// Like the derived `Debug`, except that built-ins show their name instead of a pointer.
+/// Like a derived `Debug`, with built-ins shown by name.
 impl std::fmt::Debug for Function {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -243,7 +247,7 @@ impl PartialEq for Function {
 pub enum FunctionSerializer {
     /// A user closure, stored in full.
     User(FormulaClosureSerializer),
-    /// A built-in, stored by its registered name and looked up again when deserialized.
+    /// A built-in, stored by its registered name.
     Builtin(String),
 }
 /// Stores closures in full and built-ins by name.
@@ -256,13 +260,11 @@ impl From<&Function> for FunctionSerializer {
         }
     }
 }
-/// Rebuilds a function. A built-in is stored by name only, as [`Function::Deferred`]: it is
-/// looked up in the engine's globals when it is called, and a name with no built-in fails
-/// then, with [`Error::MissingBuiltin`].
+/// Rebuilds a function. A built-in becomes a [`Function::Deferred`] holding its name.
 ///
 /// # Errors
 ///
-/// When a user function's body is not a valid expression.
+/// Fails when a user function's body is not a valid expression.
 impl TryFrom<FunctionSerializer> for Function {
     type Error = crate::err::Error;
     fn try_from(serializer: FunctionSerializer) -> Result<Self, Self::Error> {

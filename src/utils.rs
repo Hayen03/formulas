@@ -3,9 +3,11 @@ use rand::{Rng, RngExt};
 use std::cmp::Ordering;
 use std::sync::Arc;
 
-use crate::{engine::Engine, err::{ArgumentCount, Error, Result, ResultContext, bail, error}, expr::Expr, func::{Closure, UserFunction, Function}, parser::{BinaryOperator, Parser, Tokenizer, is_reserved_binding}, values::{Key, Value}};
+use crate::{engine::Engine, err::{ArgumentCount, Error, Result, ResultContext, bail, error}, expr::Expr, func::{Closure, UserFunction, Function}, parser::{BinaryOperator, Parser, Tokenizer, compile_expr, is_reserved_binding}, values::{Key, Type, Value}};
 
-/// Checks if the given string is a valid identifier, consisting only of word characters (not starting with a digit) and is non-empty.
+/// Returns whether `s` is a valid variable name: non-empty, made of letters, digits and
+/// `_`, starting with a non-digit, and outside the reserved words
+/// (see [`is_reserved_binding`](crate::is_reserved_binding)).
 pub fn is_identifier(s: &str) -> bool {
     if s.is_empty() {
         return false;
@@ -58,7 +60,7 @@ pub(crate) fn text_size_bound(value: &Value, limit: usize) -> usize {
     total
 }
 
-/// Attempts to convert an i64 to f64, ensuring no precision loss.
+/// Converts an `i64` to an `f64`, failing when the conversion loses precision.
 pub(crate) fn try_i64_to_f64(value: i64) -> Result<f64> {
     // Max integer f64 can represent precisely is 2^53 - 1
     const MAX_SAFE_INT: i64 = (1 << 53) - 1;
@@ -71,8 +73,8 @@ pub(crate) fn try_i64_to_f64(value: i64) -> Result<f64> {
     }
 }
 
-/// Validates the number of arguments supplied to a formula function or method.
-/// A function name for an error, or an empty name when allocations are forbidden.
+/// A function name for an error message, or an empty name when allocations are
+/// forbidden.
 pub(crate) fn owned_name(name: &str) -> String {
     if crate::err::alloc_forbidden() {
         String::new()
@@ -138,7 +140,7 @@ pub(crate) fn pow_mod(base: i64, exponent: i64, modulo: i64) -> Result<i64> {
     Ok(result as i64)
 }
 
-/// Raises one numeric value to another numeric power.
+/// Raises a number to a power, optionally modulo `modulo`. Backs `**` and `pow`.
 pub(crate) fn power_values(base: &Value, exponent: &Value, modulo: Option<&Value>) -> Result<Value> {
     let modulo = modulo.map(|m| match m {
         Value::Int(value) => Ok(*value),
@@ -184,7 +186,7 @@ pub(crate) fn power_values(base: &Value, exponent: &Value, modulo: Option<&Value
     Ok(Value::Float(result))
 }
 
-/// Sums numeric list values while preserving an integral result when possible.
+/// Sums numbers. The sum stays an integer until a float appears.
 pub(crate) fn sum_values(values: &[Value]) -> Result<Value> {
     let mut integer_total = 0_i64;
     let mut float_total = 0.0_f64;
@@ -230,7 +232,7 @@ pub(crate) fn sum_values(values: &[Value]) -> Result<Value> {
     }
 }
 
-/// Multiplies numeric list values while preserving an integral result when possible.
+/// Multiplies numbers. The product stays an integer until a float appears.
 pub(crate) fn mul_values(values: &[Value]) -> Result<Value> {
     let mut integer_total = 1_i64;
     let mut float_total = 1.0_f64;
@@ -277,7 +279,7 @@ pub(crate) fn mul_values(values: &[Value]) -> Result<Value> {
 }
 
 /// Returns the position of the first occurrence of `needle` in `haystack`, counted in
-/// characters (not bytes), or `null` when it does not occur.
+/// characters, or `null` when it is absent.
 pub(crate) fn indexof_str(haystack: &str, needle: &str) -> Value {
     if let Some(index) = haystack.find(needle) {
         let scalar_index = haystack[..index].chars().count();
@@ -373,9 +375,9 @@ pub(crate) fn shuffle(values: &mut [Value], rng: &mut impl Rng) {
         values.swap(i, j);
     }
 }
-/// Returns the smallest (`ord == Less`) or largest (`ord == Greater`) of `values` by formula
-/// ordering. On ties the first one wins. A value that cannot be compared with the current
-/// best (NaN, or a value of another type) is skipped rather than reported.
+/// Returns the smallest (`ord == Less`) or largest (`ord == Greater`) of `values` by
+/// formula ordering. On ties the first one wins. A value incomparable with the current best
+/// (NaN, or a value of another type) is skipped.
 ///
 /// # Errors
 ///
@@ -394,14 +396,14 @@ pub(crate) fn minmax(values: &[Value], ord: Ordering) -> Result<Value> {
     Ok(best)
 }
 
-/// Parses a formula expression without evaluating it.
+/// Checks the syntax of a formula without evaluating it.
 ///
-/// An optional outer `${...}` wrapper is accepted. This is used while loading declared
-/// functions and by authoring tools that need syntax validation without a runtime environment.
+/// The formula may be wrapped in `${...}`, and variables may be written `$name`. Names and
+/// types are checked only at evaluation.
 ///
 /// # Errors
 ///
-/// Returns tokenizer or parser errors for malformed input.
+/// The first lexical or syntax error.
 pub fn validate_formula_syntax(expression: &str) -> Result<()> {
     let expression = full_formula(expression).unwrap_or(expression);
     let expression = strip_formula_dollars(expression);
@@ -412,17 +414,16 @@ pub fn validate_formula_syntax(expression: &str) -> Result<()> {
     Ok(())
 }
 
-/// Parses the next expression, stopping when the grammar cannot extend it.
+/// Parses the expression at the start of `source`, as far as the grammar extends it, and
+/// returns it with the byte offset just after its last token.
 ///
-/// Returns the expression and the zero-based byte offset immediately after
-/// its last token. 
-/// The offset counts UTF-8 bytes, not Unicode scalar values.
-/// Text following the expression does not need to be valid formula syntax.
+/// The text after the expression may be anything, which makes this suited to formulas
+/// embedded in a larger text.
 ///
 /// # Errors
 ///
-/// Returns an error for an empty or invalid expression, including an incomplete
-/// continuation such as `a +` or `a(`.
+/// Fails for an empty or invalid expression, including an incomplete one such as `a +` or
+/// `a(`.
 ///
 /// # Examples
 ///
@@ -442,34 +443,17 @@ pub fn parse_next(source: &str) -> Result<(Expr, usize)> {
     Ok((expression, byte_end))
 }
 
-/// Returns whether a text contains at least one unescaped formula substitution.
+/// Returns whether `text` contains a substitution: a `${`, or a `$` followed by a name
+/// (a letter or `_` first). `$$` is a literal `$`.
 pub fn has_formula_substitution(text: &str) -> bool {
-    let chars = text.chars().collect::<Vec<_>>();
-    let mut index = 0;
-    while index < chars.len() {
-        if chars[index] != '$' {
-            index += 1;
-            continue;
-        }
-        if chars.get(index + 1) == Some(&'$') {
-            index += 2;
-            continue;
-        }
-        if chars.get(index + 1) == Some(&'{') {
-            return true;
-        }
-        if chars.get(index + 1).copied().map(is_word).unwrap_or(false) {
-            return true;
-        }
-        index += 1;
-    }
-    false
+    fmt_pieces(text).any(|piece| !matches!(piece, FmtPiece::Text(_) | FmtPiece::Dollar))
 }
 
-/// Extracts the expression from a string that consists entirely of one formula.
-/// 
-/// Leading and trailing whitespace is allowed outside the formula, but only if it is not wrapped in `${...}`, in which case the delimiters must be at the very start and end of the string.
+/// Returns the expression of a text that is entirely one formula: either `${expression}`,
+/// with the delimiters at its very start and end, or a bare expression, surrounding
+/// whitespace allowed.
 ///
+/// Returns `None` for any other text.
 pub fn full_formula(text: &str) -> Option<&str> {
     if !text.starts_with("${") {
         let text = text.trim();
@@ -486,10 +470,8 @@ pub fn full_formula(text: &str) -> Option<&str> {
     }
     Some(&text[2..text.len() - 1])
 }
-/// Extracts the expression from a string that consists entirely of one formula.
-/// 
-/// Only considers formulas that are fully wrapped in `${...}`.
-///
+/// Returns the expression of a text that is entirely `${expression}`, with the delimiters
+/// at its very start and end, or `None`.
 pub fn fully_wrapped_formula(text: &str) -> Option<&str> {
     if !text.starts_with("${") {
         return None;
@@ -502,13 +484,11 @@ pub fn fully_wrapped_formula(text: &str) -> Option<&str> {
     Some(&text[2..text.len() - 1])
 }
 
-/// Finds the closing quote of a string whose entire contents are one `${...}` formula.
+/// Finds the closing quote of a string whose whole content is one `${...}` formula.
 ///
-/// Embedded formulas can use the same quote character for the outer
-/// formula-language string and for literals inside the embedded formula, such
-/// as `'${status == 'ready'}'`. The `${...}` delimiters make the intended outer
-/// boundary unambiguous, so the tokenizer can preserve the complete formula
-/// string instead of stopping at its first inner quote.
+/// The embedded formula may use the outer quote character for its own strings, as in
+/// `'${status == 'ready'}'`. The `${...}` delimiters mark the outer boundary, so the
+/// tokenizer keeps the whole formula string.
 pub(crate) fn quoted_formula_literal_end(chars: &[char], quote_start: usize) -> Option<usize> {
     let quote = *chars.get(quote_start)?;
     if !matches!(quote, '\'' | '"')
@@ -522,12 +502,24 @@ pub(crate) fn quoted_formula_literal_end(chars: &[char], quote_start: usize) -> 
     (chars.get(formula_end + 1) == Some(&quote)).then_some(formula_end + 1)
 }
 
-/// Finds the closing delimiter of an inline formula while ignoring dictionary braces and strings.
+/// Finds the `}` closing an inline formula, skipping dictionary braces and strings.
+/// `chars` is the text as characters; `start` and the result are character indexes.
 pub(crate) fn find_formula_end(chars: &[char], start: usize) -> Option<usize> {
+    scan_formula_end(chars.iter().copied().enumerate().skip(start))
+}
+
+/// Like [`find_formula_end`], on a `&str`: `start` and the result are byte offsets.
+pub(crate) fn find_formula_end_in(text: &str, start: usize) -> Option<usize> {
+    scan_formula_end(text[start..].char_indices().map(|(index, character)| (start + index, character)))
+}
+
+/// Returns the position of the first `}` outside strings and nested braces, among
+/// `(position, character)` pairs.
+fn scan_formula_end(characters: impl Iterator<Item = (usize, char)>) -> Option<usize> {
     let mut brace_depth = 0_usize;
     let mut quote = None;
     let mut escaped = false;
-    for (index, character) in chars.iter().copied().enumerate().skip(start) {
+    for (index, character) in characters {
         if let Some(active_quote) = quote {
             if escaped {
                 escaped = false;
@@ -549,7 +541,129 @@ pub(crate) fn find_formula_end(chars: &[char], start: usize) -> Option<usize> {
     None
 }
 
-/// Converts an iterable value into rows suitable for comprehension variable binding.
+/// One piece of a format string, borrowed from it. See [`fmt_pieces`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FmtPiece<'a> {
+    /// Text without substitutions, copied as is. Includes a lone `$`, and a `$` followed by
+    /// a digit.
+    Text(&'a str),
+    /// `$$`, which stands for one `$`.
+    Dollar,
+    /// `${expression}`: the text between the delimiters.
+    Formula(&'a str),
+    /// `$name`: the name, which starts with a letter or `_`.
+    Name(&'a str),
+    /// The `$` of a `${` without its closing `}`. Scanning resumes after the `$`.
+    Unclosed,
+}
+
+/// Splits a format string into [`FmtPiece`]s, left to right, without allocating.
+///
+/// Every consumer of format strings ([`Engine::format`], [`compile_fmt`](crate::compile_fmt),
+/// [`split_fmt_str`], [`has_formula_substitution`]) reads them through this scanner, so they
+/// agree on where substitutions start and end.
+pub(crate) fn fmt_pieces(text: &str) -> impl Iterator<Item = FmtPiece<'_>> {
+    let mut position = 0;
+    std::iter::from_fn(move || {
+        let rest = &text[position..];
+        let mut characters = rest.chars();
+        let first = characters.next()?;
+        if first != '$' {
+            let length = rest.find('$').unwrap_or(rest.len());
+            position += length;
+            return Some(FmtPiece::Text(&rest[..length]));
+        }
+        let piece = match characters.next() {
+            Some('$') => {
+                position += 2;
+                FmtPiece::Dollar
+            }
+            Some('{') => match find_formula_end_in(text, position + 2) {
+                Some(end) => {
+                    let formula = &text[position + 2..end];
+                    position = end + 1;
+                    FmtPiece::Formula(formula)
+                }
+                None => {
+                    position += 1;
+                    FmtPiece::Unclosed
+                }
+            },
+            Some(character) if is_word(character) && !character.is_ascii_digit() => {
+                let length = rest[1..].find(|character| !is_word(character)).unwrap_or(rest.len() - 1);
+                position += 1 + length;
+                FmtPiece::Name(&rest[1..1 + length])
+            }
+            _ => {
+                position += 1;
+                FmtPiece::Text(&rest[..1])
+            }
+        };
+        Some(piece)
+    })
+}
+
+/// Compiles the pieces of a format string into the values `list.fmt` concatenates: the
+/// literal text, as strings, and one function with no parameters per substitution.
+/// Adjacent literal pieces are merged.
+///
+/// # Errors
+///
+/// [`Error::UnclosedFormula`] for a `${` without its `}`, and lexical or syntax errors in
+/// the substitutions.
+pub(crate) fn fmt_parts(text: &str) -> Result<Vec<Value>> {
+    let mut parts = Vec::new();
+    let mut literal = String::new();
+    for piece in fmt_pieces(text) {
+        let expression = match piece {
+            FmtPiece::Text(text) => {
+                literal.push_str(text);
+                continue;
+            }
+            FmtPiece::Dollar => {
+                literal.push('$');
+                continue;
+            }
+            FmtPiece::Unclosed => return Err(Error::UnclosedFormula),
+            FmtPiece::Formula(formula) => compile_expr(&strip_formula_dollars(formula))?,
+            FmtPiece::Name(name) => name_expression(name)?,
+        };
+        if !literal.is_empty() {
+            parts.push(Value::String(std::mem::take(&mut literal).into()));
+        }
+        parts.push(Value::Func(Arc::new(Function::User(Closure::without_captures(
+            UserFunction::new(None, Arc::new(expression)),
+        )))));
+    }
+    if !literal.is_empty() {
+        parts.push(Value::String(literal.into()));
+    }
+    Ok(parts)
+}
+
+/// The expression a `$name` substitution evaluates: the type when `name` is a type name,
+/// the joker for `_` (an error when evaluated), and the variable otherwise. Built directly,
+fn name_expression(name: &str) -> Result<Expr> {
+    match (Type::from_name(name), name) {
+        (Some(value_type), _) => Ok(Expr::Literal(Value::Type(value_type))),
+        (None, "_") => Ok(Expr::Joker),
+        (None, "true") => Ok(Expr::Literal(Value::Bool(true))),
+        (None, "false") => Ok(Expr::Literal(Value::Bool(false))),
+        (None, "null") => Ok(Expr::Literal(Value::Null)),
+        (None, reserved) if is_reserved_binding(reserved) => Err(Error::InvalidIdentifier { value: reserved.to_string() }),
+        (None, name) => Ok(Expr::Variable(name.into())),
+    }
+}
+
+/// Builds `parts.fmt()`, the expression that concatenates [`fmt_parts`] as text.
+pub(crate) fn fmt_call(parts: Vec<Value>) -> Expr {
+    Expr::Call(
+        Arc::new(Expr::Get(Arc::new(Expr::Literal(Value::List(parts.into()))), "fmt".into())),
+        Arc::from([]),
+    )
+}
+
+/// Turns an iterable value into the rows bound to a comprehension's targets.
 pub(crate) fn comprehension_rows(iterable: Value, target_count: usize) -> Result<Arc<[Arc<[Value]>]>> {
     match (iterable, target_count) {
         (Value::List(values), 1) => Ok(values.iter().map(|value| vec![value.clone()].into()).collect::<Arc<[Arc<[Value]>]>>()),
@@ -585,7 +699,7 @@ pub(crate) fn comprehension_rows(iterable: Value, target_count: usize) -> Result
     }
 }
 
-/// Rounds a number using Python-compatible halfway-to-even semantics.
+/// Rounds `value` to `digits` decimal places, ties to even, like Python's `round`.
 pub(crate) fn python_round(value: f64, digits: i64) -> Result<f64> {
     let digits = i32::try_from(digits).map_err(|_| error!(InvalidArgument, "Number of decimal places out of range"))?;
     let factor = 10_f64.powi(digits);
@@ -601,7 +715,7 @@ pub(crate) fn python_round(value: f64, digits: i64) -> Result<f64> {
     Ok(rounded / factor)
 }
 
-/// Removes optional formula sigils from a variable reference.
+/// Strips the `$` sigils of `$name` variables from an expression.
 pub(crate) fn strip_formula_dollars(expression: &str) -> String {
     let chars: Vec<char> = expression.chars().collect();
     let mut output = String::new();
@@ -647,12 +761,12 @@ pub(crate) fn strip_formula_dollars(expression: &str) -> String {
     output
 }
 
-/// Returns whether a character may participate in an identifier.
+/// Returns whether `character` may appear in an identifier.
 pub(crate) fn is_word(character: char) -> bool {
     character == '_' || character.is_alphanumeric()
 }
 
-/// Extracts a list or Unicode-character string slice with clamped, exclusive bounds.
+/// Slices a list or a string (by characters), with clamped, exclusive bounds.
 pub(crate) fn slice_value(
     value: &Value,
     start: Option<i64>,
@@ -710,7 +824,7 @@ pub(crate) fn slice_value(
     })
 }
 
-/// Normalizes a possibly negative index against a collection length.
+/// Turns a possibly negative index into a position in a collection of `length` elements.
 pub(crate) fn normalize_index(index: i64, length: usize) -> Result<usize> {
     let requested = index;
     let length = length as i64;
@@ -886,7 +1000,7 @@ pub(crate) fn pop_values(array: &[&Value], i: Option<usize>) -> Result<Value> {
     ))
 }
 
-/// Applies a numeric binary operator after coercing compatible operands.
+/// Applies a numeric operator, after converting compatible operands.
 pub(crate) fn numeric_binary(
     left: Value,
     right: Value,
@@ -904,12 +1018,16 @@ pub(crate) fn numeric_binary(
     }
 }
 
-/// Performs Python-style floor division and reports division by zero.
+/// Python-style floor division: rounds the quotient towards negative infinity.
 pub(crate) fn floor_divide(left: Value, right: Value) -> Result<Value> {
     left.try_floor_div(&right)
 }
 
-/// Computes the floor division and modulo of two integers, returning an error if division by zero or overflow occurs.
+/// Floor division and modulo of two integers, as in Python.
+///
+/// # Errors
+///
+/// On division by zero or overflow.
 pub(crate) fn checked_floor_div_mod(lhs: i64, rhs: i64) -> Result<(i64, i64)> {
     if rhs == 0 {
         return Err(Error::DivisionByZero("Division by zero in floor divmod".into()));
@@ -924,8 +1042,11 @@ pub(crate) fn checked_floor_div_mod(lhs: i64, rhs: i64) -> Result<(i64, i64)> {
     Ok((q, r))
 }
 
-/// Computes the floor division and modulo of two floating-point numbers, returning an error if division by zero occurs.
-/// follows Python's floor division and modulo rules.
+/// Floor division and modulo of two floats, as in Python.
+///
+/// # Errors
+///
+/// On division by zero.
 pub(crate) fn checked_floor_div_float(lhs: f64, rhs: f64) -> Result<(f64, f64)> {
     if rhs == 0.0 {
         return Err(Error::DivisionByZero("Division by zero in floor divmod".into()));
@@ -938,7 +1059,7 @@ pub(crate) fn checked_floor_div_float(lhs: f64, rhs: f64) -> Result<(f64, f64)> 
     Ok((q, r))
 }
 
-/// Computes a Python-style remainder and reports invalid operands.
+/// Python-style remainder, with the sign of the divisor.
 pub(crate) fn modulo_values(left: Value, right: Value) -> Result<Value> {
     left.try_mod(&right)
 }
@@ -980,12 +1101,12 @@ pub(crate) fn bitwise_binary(
     Ok(Value::Int(operation(*left, *right)))
 }
 
-/// Compares evaluated values using formula-language equality semantics.
+/// Formula equality, `==`.
 pub(crate) fn values_equal(left: &Value, right: &Value) -> bool {
     left == right
 }
 
-/// Orders compatible evaluated values for comparison operators.
+/// Formula ordering, for the comparison operators.
 pub(crate) fn compare_values(left: &Value, right: &Value) -> Result<Ordering> {
     left.partial_cmp(right).ok_or_else(|| {
         error!(Type,
@@ -996,7 +1117,7 @@ pub(crate) fn compare_values(left: &Value, right: &Value) -> Result<Ordering> {
     })
 }
 
-/// Tests membership using formula-language equality semantics.
+/// Formula membership, `in`.
 pub(crate) fn contains_value(container: &Value, needle: &Value) -> Result<bool> {
     match container {
         Value::List(values) => Ok(values.iter().any(|value| values_equal(value, needle))),
@@ -1019,8 +1140,12 @@ pub(crate) fn contains_value(container: &Value, needle: &Value) -> Result<bool> 
     }
 }
 
-/// Returns the current value except in the case it is a formula string, in which case it is parsed and transformed into a no argument function.
-/// Only considers formulas strings that are fully wrapped in `${...}`.
+/// Turns a string that is entirely `${expression}` into a function with no parameters
+/// that evaluates the expression. Any other value is returned as it is.
+///
+/// # Errors
+///
+/// Lexical and syntax errors in the formula.
 pub fn value_or_formula(
     value: Value,
 ) -> Result<Value> {
@@ -1045,108 +1170,24 @@ pub fn value_or_formula(
     }
 }
 
-/// Split a string into a vector of alternating literal and formula segments, preserving the original text.
-/// and returns a function that will evaluate the formula segments and concatenate the results with the literal segments.
-/// Or returns a str if there are no formula segments.
-pub fn split_fmt_str(text: &str) -> Result<Value>{
-    let mut segments = Vec::new();
-    let chars = text.chars().collect::<Vec<_>>();
-    let mut current_segment = String::new();
-    let mut index = 0;
-
-    while index < chars.len() {
-        if chars[index] != '$' {
-            current_segment.push(chars[index]);
-            index += 1;
-            continue;
-        }
-
-        if chars.get(index + 1) == Some(&'$') {
-            current_segment.push('$');
-            index += 2;
-            continue;
-        }
-
-        if chars.get(index + 1) == Some(&'{') {
-            let Some(end) = find_formula_end(&chars, index + 2) else {
-                current_segment.push('$');
-                index += 1;
-                continue;
-            };
-            let expression: String = chars[index + 2..end].iter().collect();
-            let expression = strip_formula_dollars(&expression);
-            
-            if !current_segment.is_empty() {
-                segments.push(Value::String(Arc::from(current_segment)));
-                current_segment = String::new();
-            }
-            let tokens = Tokenizer::new(&expression)
-                .tokenize()
-                .with_context(|| format!("Lexical error in formula '{expression}'"))?;
-            let ast = Parser::new(tokens).parse().with_context(|| format!("Syntax error in formula '{expression}'"))?;
-            segments.push(Value::Func(Arc::new(Function::User(Closure {
-                definition: UserFunction::new(None, Arc::from(ast)),
-                captures: IndexMap::new().into(),
-            }))));
-
-            index = end + 1;
-            continue;
-        }
-
-        let mut end = index + 1;
-        while end < chars.len() && is_word(chars[end]) {
-            end += 1;
-        }
-        if end == index + 1 {
-            current_segment.push('$');
-            index += 1;
-            continue;
-        }
-
-        let name: String = chars[index + 1..end].iter().collect();
-        let formulastr = name.to_string();
-        let tokens = Tokenizer::new(&formulastr)
-            .tokenize()
-            .with_context(|| format!("Lexical error in formula '{formulastr}'"))?;
-        let ast = Parser::new(tokens).parse().with_context(|| format!("Syntax error in formula '{formulastr}'"))?;
-        let func = Value::Func(Arc::new(Function::User(Closure {
-            definition: UserFunction::new(None, Arc::from(ast)),
-            captures: IndexMap::new().into(),
-        })));
-        if !current_segment.is_empty() {
-            segments.push(Value::String(Arc::from(current_segment)));
-            current_segment = String::new();
-        }
-        segments.push(func);
-        index = end;
-    }
-
-    if !current_segment.is_empty() {
-        segments.push(Value::String(Arc::from(current_segment)));
-    }
-
-    if segments.iter().all(|s| if let Value::String(_) = s {true} else {false}) {
-        let concatenated = segments.iter().map(|s| if let Value::String(s) = s {s.clone()} else {Arc::from("")}).collect::<Vec<_>>().join("");
-        //println!("Resolved string: {}", concatenated);
-        Ok(Value::String(Arc::from(concatenated)))
-    } else {
-        if segments.len() == 1 { // If there is only one segment, return it directly without creating a function.
-            //println!("Resolved single segment: {}", segments[0]);
-            return Ok(segments[0].clone());
-        }
-        let segments = Value::List(Arc::from(segments));
-        let body = Expr::Call(
-            Arc::new(Expr::Get(
-                Arc::new(Expr::Literal(segments)),
-                "fmt".into(),
-            )),
-            Arc::from([]),
-        );
-        let func = Value::Func(Arc::new(Function::User(Closure {
-            definition: UserFunction::new(None, Arc::from(body)),
-            captures: IndexMap::new().into(),
-        })));
-        //println!("Resolved function: {}", func);
-        Ok(func)
+/// Compiles text with substitutions into a value that produces it.
+///
+/// `${expression}` and `$name` are substitutions, and `$$` is a literal `$`. Text without
+/// substitutions returns a string; text that is one substitution returns a function with
+/// no parameters that evaluates it, keeping the value's type; other text returns a
+/// function with no parameters that formats the pieces with `list.fmt`.
+///
+/// # Errors
+///
+/// [`Error::UnclosedFormula`] for a `${` without its `}`, and lexical or syntax errors in
+/// the substitutions.
+pub fn split_fmt_str(text: &str) -> Result<Value> {
+    let mut parts = fmt_parts(text)?;
+    match parts.len() {
+        0 => Ok(Value::String(Arc::from(""))),
+        1 => Ok(parts.remove(0)),
+        _ => Ok(Value::Func(Arc::new(Function::User(Closure::without_captures(
+            UserFunction::new(None, Arc::new(fmt_call(parts))),
+        ))))),
     }
 }

@@ -9,13 +9,13 @@ use crate::err::{Error, Result, bail};
 use crate::utils::is_identifier;
 use crate::values::Value;
 
-/// Origin of the binding selected by environment lookup, independent of its value.
+/// Where the binding found by an environment lookup comes from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BindingOrigin {
-    /// Defined by the formula or by the environment the host passed to the evaluation.
+    /// Defined by the formula, or by an environment the host passed to the evaluation.
     Local,
-    /// One of the engine's globals: built-ins or values set with [`FormulaEngine::with_globals`].
-    /// Closures do not capture these; they are looked up when the closure runs.
+    /// One of the engine globals: a built-in, or a value set with [`Engine::with_globals`](crate::Engine::with_globals).
+    /// Closures look these up when they run, and leave them uncaptured.
     EngineGlobal,
 }
 
@@ -28,12 +28,12 @@ static EMPTY_ORIGINS: LazyLock<Arc<IndexMap<Arc<str>, BindingOrigin>>> = LazyLoc
 /// needs three (captures, globals, caller); a `let` frame needs one.
 const INLINE_PARENTS: usize = 4;
 
-/// The parents of an [`Env`], in lookup order. The first [`INLINE_PARENTS`] are stored inline;
-/// only more than that allocates.
+/// The parents of an [`Env`], in lookup order. The first [`INLINE_PARENTS`] are stored
+/// inline; more allocate.
 ///
-/// A hand-written list rather than a `SmallVec`: `SmallVec<[&'a Env<'a>; N]>` names its item
-/// through an associated type, which makes `Env<'a>` invariant in `'a`. The engine relies on
-/// covariance to use an `Env<'static>` where a shorter-lived one is expected.
+/// A hand-written list: `SmallVec<[&'a Env<'a>; N]>` names its item through an associated
+/// type, which makes `Env<'a>` invariant in `'a`. The engine relies on covariance to use an
+/// `Env<'static>` where a shorter-lived one is expected.
 #[derive(Clone, Debug, Default)]
 struct Parents<'a> {
     len: usize,
@@ -71,22 +71,32 @@ impl<'a> Parents<'a> {
     }
 }
 
-/// Stores named values exposed to formula evaluation.
+/// Named values visible to a formula.
 ///
-/// Cloning an environment and adding up to four parents never allocates, and neither does
-/// binding one name in a stack frame on top of it: this is what lets `let` bindings and
-/// function parameters work in allocation-free evaluation.
+/// An environment holds its own bindings and refers to up to four parents without
+/// allocating. Lookup searches its own bindings, then each parent in order. Cloning shares
+/// the bindings, and binding one name in a stack frame on top of an environment is free of
+/// allocation: `let` and function parameters rely on this in allocation-free evaluation.
+///
+/// ```
+/// # use formulas::{Env, Value};
+/// let mut env = Env::new();
+/// env.insert("level", Value::Int(3))?;
+/// assert_eq!(env.get("level"), Some(&Value::Int(3)));
+/// # Ok::<(), formulas::Error>(())
+/// ```
 #[derive(Clone, Debug)]
 pub struct Env<'a> {
-    /// Enclosing scopes, searched in order after this one's own bindings. Borrowed, so a child
-    /// scope is cheap to create and drop.
+    /// Enclosing scopes, searched in order after this one's own bindings. Borrowed, so a
+    /// child scope is cheap to create and drop.
     parent: Parents<'a>,
-    /// A single binding searched before `vars`: the one a `let` or a function parameter adds.
-    /// The name is borrowed from the formula, so creating the binding never allocates.
+    /// A single binding searched before `vars`: the one a `let` or a function parameter
+    /// adds. The name is borrowed from the formula, so creating the binding is free of
+    /// allocation.
     local: Option<(&'a str, Value)>,
-    /// This scope's own bindings. Shared, so cloning an environment does not copy them.
+    /// This scope's own bindings. Shared, so cloning an environment shares them.
     pub vars: Arc<IndexMap<Arc<str>, Value>>,
-    /// Origins of direct global bindings. An absent entry means a local binding.
+    /// Origins of direct global bindings. A name absent from it is a local binding.
     origins: Arc<IndexMap<Arc<str>, BindingOrigin>>,
 }
 
@@ -102,13 +112,13 @@ impl std::default::Default for Env<'_> {
 }
 
 impl<'a> Env<'a> {
-    /// Creates an empty formula environment.
+    /// Creates an empty environment.
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Creates a scope holding the single binding `name = value` on top of `parent`.
-    /// Never allocates: the name is borrowed and the parent is referenced.
+    /// Creates a scope holding the single binding `name = value` on top of `parent`, without
+    /// allocating: the name is borrowed and the parent referenced.
     ///
     /// `name` must be a valid identifier; callers pass names from parsed binding patterns.
     pub(crate) fn frame(parent: &'a Env<'a>, name: &'a str, value: Value) -> Env<'a> {
@@ -118,8 +128,12 @@ impl<'a> Env<'a> {
         frame
     }
 
-    /// Creates an environment by cloning an existing map of evaluated values.
-    /// Returns an error if any of the keys are not valid identifiers.
+    /// Creates an environment holding a copy of `values`.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidIdentifier`] when a key is not a valid identifier
+    /// (see [`is_identifier`](crate::is_identifier)).
     pub fn from_index_map(values: &IndexMap<Arc<str>, Value>) -> Result<Env<'static>> {
         Ok(Env {
             parent: Parents::default(),
@@ -141,14 +155,19 @@ impl<'a> Env<'a> {
     }
 
     /// Like [`from_arc`](Self::from_arc), without checking the names: for maps whose names
-    /// are already known to be identifiers, such as closure captures. Never allocates.
+    /// are known identifiers, such as closure captures. Free of allocation.
     pub(crate) fn from_arc_unchecked(values: Arc<IndexMap<Arc<str>, Value>>) -> Env<'static> {
         let mut env = Env::new();
         env.vars = values;
         env
     }
 
-    /// Creates an owned environment that shares an existing immutable value map.
+    /// Creates an environment that shares `values` without copying them.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidIdentifier`] when a key is not a valid identifier
+    /// (see [`is_identifier`](crate::is_identifier)).
     pub fn from_arc(values: Arc<IndexMap<Arc<str>, Value>>) -> Result<Env<'static>> {
         if let Some(key) = values.keys().find(|key| !is_identifier(key)) {
             return Err(Error::InvalidIdentifier { value: key.to_string() });
@@ -161,8 +180,8 @@ impl<'a> Env<'a> {
         })
     }
 
-    /// Takes an owned snapshot and marks every visible binding as an engine global.
-    /// This is done once when installing globals, including names inherited from parents.
+    /// Takes an owned snapshot and marks every visible binding, parents' included, as an
+    /// engine global. Done once, when the globals are installed.
     pub(crate) fn into_engine_globals(self) -> Env<'static> {
         let mut globals = self.solidified();
         globals.origins = Arc::new(
@@ -174,7 +193,12 @@ impl<'a> Env<'a> {
         );
         globals
     }
-    /// Creates a local binding, replacing any existing binding even when the value is equal.
+    /// Binds `key` to `value` in this environment, replacing any binding of the same name.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidIdentifier`] when `key` is not a valid identifier
+    /// (see [`is_identifier`](crate::is_identifier)).
     pub fn insert(&mut self, key: impl Into<Arc<str>>, value: Value) -> Result<()> {
         let key: Arc<str> = key.into();
         if !is_identifier(&key) {
@@ -189,7 +213,13 @@ impl<'a> Env<'a> {
         Ok(())
     }
 
-    /// Extends this environment with values from another environment.
+    /// Binds every entry of `values` in this environment, replacing bindings of the same
+    /// names.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidIdentifier`] when a key is not a valid identifier; the environment is
+    /// then left unchanged.
     pub fn extend(&mut self, values: &IndexMap<Arc<str>, Value>) -> Result<()> {
         let inner = Arc::make_mut(&mut self.vars);
         let origins = Arc::make_mut(&mut self.origins);
@@ -209,12 +239,13 @@ impl<'a> Env<'a> {
         Ok(())
     }
 
-    /// Returns the value bound to `key`, or `None` when the name is undefined.
+    /// Returns the value bound to `key`, searching this environment, then its parents.
     pub fn get(&self, key: &str) -> Option<&Value> {
         self.get_binding(key).map(|(value, _)| value)
     }
 
-    /// Resolves the value and its origin together using the same lookup precedence.
+    /// Returns the value bound to `key` together with its origin, with the lookup order of
+    /// [`get`](Self::get).
     pub(crate) fn get_binding(&self, key: &str) -> Option<(&Value, BindingOrigin)> {
         if let Some((name, value)) = &self.local {
             if *name == key {
@@ -235,7 +266,7 @@ impl<'a> Env<'a> {
         }
     }
 
-    /// Lists visible names for an unknown-variable diagnostic.
+    /// Lists the visible names, for an unknown-variable error.
     pub(crate) fn visible_names_for_error(&self) -> String {
         let solidified = self.visible_names_for_error_inner();
         let total = solidified.len();
@@ -252,8 +283,8 @@ impl<'a> Env<'a> {
             names.join(", ")
         }
     }
-    /// Collects every name visible from this scope (its own and its parents'), skipping the
-    /// built-in global table so that "unknown variable" errors list the names the user defined.
+    /// Collects every name visible from this scope, its own and its parents', skipping the
+    /// built-in globals, so that unknown-variable errors list the names the user defined.
     pub(crate) fn visible_names_for_error_inner(&self) -> HashSet<String> {
         let mut set = HashSet::new();
         if let Some((name, _)) = &self.local {
@@ -270,16 +301,16 @@ impl<'a> Env<'a> {
         set
     }
 
-    /// Returns a cloned environment extended with `other`.
-    ///
-    /// Bindings from `other` override names already present in `self`.
+    /// Returns an empty environment whose parents are `other`, then `self`: names in `other`
+    /// take precedence.
     pub fn merged<'b: 'a>(&'a self, other: &'b Env<'a>) -> Env<'a> {
         let mut merged = Env::new();
         merged.parent = Parents::from_slice(&[other, self]);
         merged
     }
 
-    /// Returns a new environment with all parent environments merged together
+    /// Returns an empty environment whose parents are `parents`, searched last to first:
+    /// later environments take precedence.
     pub fn merge(parents: &[&'a Env<'a>]) -> Env<'a> {
         let mut merged = Env::new();
         for parent in parents.iter().rev() {
@@ -288,8 +319,9 @@ impl<'a> Env<'a> {
         merged
     }
 
-    /// Add a parent environment to the chain of lookups. This is useful for temporary overrides without cloning the entire environment.
-    ///
+    /// Adds `other` as the last parent: names missing from this environment and its other
+    /// parents are looked up there. Used to put a fallback, such as
+    /// [`GLOBAL_ENV`](crate::GLOBAL_ENV), under an environment without copying it.
     pub fn with_parent<'b>(mut self, other: &'b Env<'b>) -> Env<'a>
     where
         'b: 'a,
@@ -297,7 +329,8 @@ impl<'a> Env<'a> {
         self.parent.push(other);
         self
     }
-    /// Flattens parent environments while preserving each visible binding's origin.
+    /// Copies every visible binding into one owned environment without parents, keeping each
+    /// binding's origin.
     pub fn solidified(&self) -> Env<'static> {
         let own = Env {
             parent: Parents::default(),
@@ -321,7 +354,8 @@ impl<'a> Env<'a> {
         solidified
     }
 
-    /// Merges another environment into this one, overriding existing bindings with those from the other environment.
+    /// Adds the bindings of `other` to this environment, replacing those of the same names,
+    /// and puts `other`'s parents before this environment's own.
     pub fn expand<'b: 'a>(mut self, other: Env<'b>) -> Env<'a> {
         let mut parents = Parents::default();
         for parent in other.parent.iter().chain(self.parent.iter()) {
@@ -341,6 +375,9 @@ impl<'a> Env<'a> {
         self
     }
 
+    /// Iterates over the bindings of this environment and of its direct parents, in lookup
+    /// order, each name once. Grandparents and a frame binding are left out; for every
+    /// visible binding, iterate over [`solidified`](Self::solidified).
     pub fn iter(&self) -> EnvIterator<'_> {
         // Only used on the engine globals, which have no frame binding: `local` is not listed.
         let mut sources = vec![self.vars.iter()];
@@ -354,6 +391,7 @@ impl<'a> Env<'a> {
     }
 }
 
+/// Iterator over the bindings of an [`Env`], returned by [`Env::iter`].
 pub struct EnvIterator<'a> {
     visited: BTreeSet<&'a str>,
     sources: Vec<indexmap::map::Iter<'a, Arc<str>, Value>>,
@@ -379,10 +417,11 @@ impl<'a> Iterator for EnvIterator<'a> {
     }
 }
 
-/// A binding pattern used by `let`, function parameters, and comprehensions.
-/// The joker `_` is an ignore pattern: it consumes a value without binding a name.
-/// A list may contain one `*name` or joker `*_` rest capture at each nesting level.
-/// Untagged serialization keeps existing name-only saved formulas compatible.
+/// A binding pattern, used by `let`, function parameters and comprehensions.
+///
+/// The joker `_` matches a value and binds nothing. A list pattern may contain one rest
+/// capture, `*name` or `*_`, at each nesting level. Serialization is untagged, so a plain
+/// name serializes as a string.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(from = "BindingPatternRepr", into = "BindingPatternRepr")]
 pub enum BindingPattern {
@@ -398,9 +437,8 @@ pub enum BindingPattern {
     Rest { rest: String },
 }
 
-/// Serialized form of [`BindingPattern`]: a plain string for a name, a list for a list
-/// pattern and `{"rest": name}` for a rest capture. Jokers are stored as the names `_` and
-/// `*_`, which keeps older saves (from before jokers existed) readable.
+/// Serialized form of [`BindingPattern`]: a string for a name, a list for a list pattern
+/// and `{"rest": name}` for a rest capture. Jokers are stored as the names `_` and `*_`.
 #[derive(Serialize, Deserialize)]
 #[serde(untagged)]
 enum BindingPatternRepr {
@@ -491,8 +529,8 @@ pub(crate) fn format_patterns(patterns: &[BindingPattern]) -> String {
         .join(", ")
 }
 impl BindingPattern {
-    /// Adds every name this pattern binds to `names` (jokers bind none). Used to work out which
-    /// variables a closure must not capture because its parameters shadow them.
+    /// Adds every name this pattern binds to `names` (jokers bind none). A closure leaves
+    /// these names uncaptured, since its parameters shadow them.
     pub(crate) fn collect_names(&self, names: &mut IndexSet<Arc<str>>) {
         match self {
             Self::Name(name) | Self::Rest { rest: name } if name != "_" => {
@@ -512,19 +550,13 @@ impl BindingPattern {
         }
     }
 
-    /// Matches `value` against this pattern and inserts the resulting bindings into `env`.
-    ///
-    /// A list pattern requires a list with exactly as many elements as it has sub-patterns, or
-    /// at least as many when it contains a rest capture, which then receives the elements in
-    /// between (possibly none).
+    /// Checks that `value` matches the list pattern `self`, whose elements are `patterns`,
+    /// and returns how many elements its rest capture takes (0 without one).
     ///
     /// # Errors
     ///
-    /// Fails when a list pattern meets a non-list or a list of the wrong length, when a list
-    /// pattern has more than one rest capture, or when a rest capture appears outside a list.
-    /// Bindings made before the failure stay in `env`.
-    /// Checks that `value` matches the list pattern `self` (whose elements are `patterns`)
-    /// and returns how many elements its rest capture takes (0 without one).
+    /// A type error when `value` is not a list. [`Error::InvalidArgument`] when the pattern has
+    /// more than one rest capture, or the list has the wrong length.
     pub(crate) fn list_extra(&self, patterns: &[BindingPattern], value: &Value) -> Result<usize> {
         let Value::List(values) = value else {
             bail!(Type,
@@ -549,6 +581,17 @@ impl BindingPattern {
         Ok(values.len() - required)
     }
 
+    /// Matches `value` against this pattern and inserts the resulting bindings into `env`.
+    ///
+    /// A list pattern takes a list with exactly as many elements as it has sub-patterns, or
+    /// at least as many when it contains a rest capture, which then receives the elements in
+    /// between (possibly none).
+    ///
+    /// # Errors
+    ///
+    /// Fails when a list pattern meets a non-list or a list of the wrong length, when a list
+    /// pattern has more than one rest capture, or when a rest capture stands outside a list.
+    /// Bindings made before the failure stay in `env`.
     pub(crate) fn bind(&self, value: Value, env: &mut Env) -> Result<()> {
         match self {
             Self::Name(name) if name != "_" => {

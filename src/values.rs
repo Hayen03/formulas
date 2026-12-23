@@ -8,7 +8,7 @@ use std::hash::Hash;
 
 use crate::{builtins, engine::{CallName, Engine}, env::Env, err::{Error, Result, ResultContext, bail, error}, expr::Expr, func::{Function, FunctionSerializer}, utils::{checked_floor_div_float, checked_floor_div_mod, expect_arity, normalize_index, text_size_bound}};
 
-/// Interned name of the `int` type, shared to avoid allocating it for every type error.
+/// Interned name of the `int` type, shared so type errors need no allocation for it.
 pub static INT: Lazy<Arc<str>> = Lazy::new(|| Arc::from("int"));
 /// Interned name of the `float` type.
 pub static FLOAT: Lazy<Arc<str>> = Lazy::new(|| Arc::from("float"));
@@ -27,11 +27,11 @@ pub static FUNCTION: Lazy<Arc<str>> = Lazy::new(|| Arc::from("func"));
 /// Interned name of the `type` type (the type of type values such as `int`).
 pub static TYPE: Lazy<Arc<str>> = Lazy::new(|| Arc::from("type"));
 
-/// A first-class formula type. Calling a type converts one value to that type.
+/// A formula type. Types are values: calling one converts its argument to that type.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Type {
-    /// The type of `null`. It has no literal of its own (`null` is the value); it prints as `type(null)`.
+    /// The type of `null`. It prints as `type(null)`, since `null` names the value.
     Null,
     /// `true` and `false`.
     Bool,
@@ -43,7 +43,7 @@ pub enum Type {
     Str,
     /// Ordered sequences of values.
     List,
-    /// Insertion-ordered maps from any hashable value to a value.
+    /// Insertion-ordered maps from any value to a value.
     Dict,
     /// Built-in functions and user closures.
     Func,
@@ -52,9 +52,8 @@ pub enum Type {
 }
 
 impl Type {
-    /// Returns the name of the type as written in formulas (`"int"`, `"func"`, ...).
-    ///
-    /// Unlike [`Display`](std::fmt::Display), the null type is named plainly `"null"`.
+    /// Returns the type's name as written in formulas (`"int"`, `"func"`, ...), and `"null"`
+    /// for the null type.
     pub const fn name(self) -> &'static str {
         match self {
             Self::Null => "null",
@@ -69,7 +68,8 @@ impl Type {
         }
     }
 
-    /// Recognizes reserved type literals. `null` remains the null value literal.
+    /// Returns the type named `name` in formulas, or `None`. `null` names the null value,
+    /// so it gives `None`.
     pub fn from_name(name: &str) -> Option<Self> {
         Some(match name {
             "bool" => Self::Bool,
@@ -84,7 +84,12 @@ impl Type {
         })
     }
 
-    /// Converts a value, returning a type error for unsupported conversions.
+    /// Converts `value` to this type, as calling the type in a formula does.
+    ///
+    /// # Errors
+    ///
+    /// A type error for an unsupported conversion, and the conversion's own errors, such as
+    /// [`Error::InvalidInteger`] for `int('abc')`.
     pub fn convert(self, value: &Value) -> Result<Value> {
         match (self, value) {
             (Self::Type, _) => Ok(Value::Type(value.value_type())),
@@ -119,7 +124,7 @@ impl Type {
         }
     }
 
-    /// Like [`convert`](Self::convert), but refuses the conversions that allocate when the
+    /// Like [`convert`](Self::convert), refusing the conversions that allocate when the
     /// engine forbids allocations.
     pub fn checked_convert(self, value: &Value, engine: &Engine) -> Result<Value> {
         self.check_alloc(value, engine)?;
@@ -152,21 +157,22 @@ impl std::fmt::Display for Type {
     }
 }
 
-/// A wrapper around `EvalValue` used as a key in hash maps, ensuring proper hashing and equality semantics.
-/// It ensure that NaN values are equal to each other and that the hashing and equality semantics are consistent with the intended behavior for use as keys in hash maps.
-/// Also that +0.0 == -0.0 for hashing and equality purposes.
+/// A [`Value`] used as a dictionary key.
+///
+/// Keys compare with [`Value::total_strict_eq`]: `1`, `1.0` and `true` are three keys, NaN
+/// equals NaN, and `0.0` equals `-0.0`. Hashing agrees with that equality.
 #[derive(Debug, Clone)]
 pub struct Key(pub Value);
-/// Hashes the wrapped value consistently with [`EvalKey`]'s equality: all NaNs hash alike,
-/// and so do `0.0` and `-0.0`.
+/// Hashes the value consistently with [`Key`]'s equality: all NaNs hash alike, and so do
+/// `0.0` and `-0.0`.
 impl Hash for Key {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
         self.0.hash(state);
     }
 }
 
-/// Key equality is *strict* ([`EvalValue::total_strict_eq`]): `1`, `1.0` and `true` are
-/// three different keys, while NaN equals NaN.
+/// Strict equality ([`Value::total_strict_eq`]): `1`, `1.0` and `true` are three keys;
+/// NaN equals NaN.
 impl PartialEq for Key {
     fn eq(&self, other: &Self) -> bool {
         self.0.total_strict_eq(&other.0)
@@ -176,11 +182,11 @@ impl Eq for Key {}
 impl Value {
     /// Feeds the value into `state` for use as a dictionary key.
     ///
-    /// Each variant writes a distinct tag byte first, so values of different types never
-    /// collide by construction. NaNs and signed zeros are normalized to match
-    /// [`total_strict_eq`](Self::total_strict_eq). Dictionaries hash their entries in sorted
-    /// key order, so two dictionaries with the same entries hash alike whatever their insertion
-    /// order. Functions hash by identity (the address of their shared allocation).
+    /// Each variant writes a distinct tag byte first, so values of different types hash apart.
+    /// NaNs and signed zeros are normalized to match [`total_strict_eq`](Self::total_strict_eq).
+    /// Dictionaries hash their entries in sorted key order, so two dictionaries with the same
+    /// entries hash alike in any insertion order. Functions hash by identity, the address of
+    /// their shared allocation.
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
         match self {
             Value::Null => {
@@ -235,21 +241,21 @@ impl Value {
         }
     }
 }
-/// Writes the key as formula source ([`EvalValue::repr`]), so string keys appear quoted.
+/// Writes the key as formula source ([`Value::repr`]), so string keys appear quoted.
 impl std::fmt::Display for Key {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{}", self.0.repr())
     }
 }
 
-/// Builds a key from anything that converts into an [`EvalValue`], e.g. `EvalKey::from("name")`.
+/// Builds a key from anything that converts into a [`Value`], e.g. `Key::from("name")`.
 impl<T> From<T> for Key where Value: From<T> {
     fn from(value: T) -> Self {
         Key(Value::from(value))
     }
 }
 
-/// Compares an integer and a float, taking into account the exact bounds of i64 and the precision of f64.
+/// Compares an integer and a float exactly, over the whole range of both types.
 fn cmp_int_float(i: i64, f: f64) -> Ordering {
     // Every i64 becomes a finite float, so rounding cannot
     // affect its position relative to infinities or NaNs.
@@ -276,18 +282,21 @@ fn cmp_int_float(i: i64, f: f64) -> Ordering {
     }
 }
 
-/// Represents a value understood by the formula language at runtime.
+/// A formula value.
+///
+/// Strings, lists, dictionaries and functions are reference-counted, so cloning a value is
+/// cheap. Every value is immutable: operations that "modify" a collection build a new one.
 #[derive(Clone, Debug)]
 pub enum Value {
     /// The absence of a value. Falsy.
     Null,
-    /// A boolean. In arithmetic and comparisons it behaves like `0` or `1`.
+    /// A boolean. In arithmetic and comparisons it counts as `0` or `1`.
     Bool(bool),
-    /// A 64-bit signed integer. Arithmetic is checked and fails with an overflow error.
+    /// A 64-bit signed integer. Arithmetic is checked and fails with [`Error::Overflow`].
     Int(i64),
-    /// A 64-bit float. Compares exactly against integers (see `cmp_int_float`).
+    /// A 64-bit float. Compares exactly against integers.
     Float(f64),
-    /// Immutable text, shared so that cloning a value never copies the characters.
+    /// Immutable text, shared: cloning the value shares the characters.
     String(Arc<str>),
     /// An immutable list. Operations that "modify" a list build a new one.
     List(Arc<[Value]>),
@@ -299,11 +308,10 @@ pub enum Value {
     Type(Type),
 }
 /// Formula equality (`==`): numbers compare by value across `int`, `float` and `bool`
-/// (so `1 == 1.0 == true`), NaN is not equal to itself, lists and dictionaries compare
-/// element by element, and functions compare by definition. Values of otherwise unrelated
-/// types are never equal.
+/// (so `1 == 1.0 == true`), NaN differs from itself, lists and dictionaries compare element
+/// by element, and functions compare by definition. Values of other mixed types differ.
 ///
-/// For the stricter equality used by dictionary keys, see [`EvalValue::total_strict_eq`].
+/// For the stricter equality of dictionary keys, see [`Value::total_strict_eq`].
 impl PartialEq for Value {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
@@ -330,12 +338,11 @@ impl PartialEq for Value {
         }
     }
 }
-/// Formula ordering (`<`, `<=`, ...): numbers (including booleans) compare by value,
-/// strings lexicographically by Unicode scalar value, and lists lexicographically.
-/// `null` equals `null` and types compare in declaration order. Dictionaries, functions
-/// and mixed types are unordered (`None`), which comparison operators report as a type
-/// error. For a total order used by sorting, see
-/// [`EvalValue::total_cmp`].
+/// Formula ordering (`<`, `<=`, ...): numbers, booleans included, compare by value,
+/// strings by Unicode scalar values, lists lexicographically, `null` equals `null`, and
+/// types in declaration order. Dictionaries, functions and mixed types give `None`, which
+/// the comparison operators report as a type error. For a total order, see
+/// [`Value::total_cmp`].
 impl PartialOrd for Value {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
         match (self, other) {
@@ -360,8 +367,8 @@ impl PartialOrd for Value {
         }
     }
 }
-/// Lets host code compare a value directly with an integer, e.g. `value > 3`.
-/// Only numbers and booleans are comparable; anything else gives `None`.
+/// Compares a value with an integer from host code, e.g. `value > 3`. Numbers and
+/// booleans compare; other values give `None`.
 impl PartialOrd<i64> for Value {
     fn partial_cmp(&self, other: &i64) -> Option<Ordering> {
         match self {
@@ -373,21 +380,21 @@ impl PartialOrd<i64> for Value {
         }
     }
 }
-/// Mirror of `PartialOrd<i64> for EvalValue`, so the integer can be on the left.
+/// Mirror of `PartialOrd<i64> for Value`, with the integer on the left.
 impl PartialOrd<Value> for i64 {
     fn partial_cmp(&self, other: &Value) -> Option<Ordering> {
         other.partial_cmp(self).map(|o| o.reverse())
     }
 }
-/// Mirror of `PartialEq<i64> for EvalValue`.
+/// Mirror of `PartialEq<i64> for Value`.
 impl PartialEq<Value> for i64 {
     fn eq(&self, other: &Value) -> bool {
         other == self
     }
 }
-/// `value == 3` from host code. Numbers compare by value, but a boolean equals every
-/// integer with the same truthiness: `EvalValue::Bool(true) == 5` holds here, whereas in a
-/// formula only `1` equals `true`.
+/// `value == 3` from host code. Numbers compare by value; a boolean equals every integer
+/// with the same truthiness, so `Value::Bool(true) == 5` holds here, while in a formula
+/// only `1` equals `true`.
 impl PartialEq<i64> for Value {
     fn eq(&self, other: &i64) -> bool {
         match self {
@@ -399,7 +406,7 @@ impl PartialEq<i64> for Value {
         }
     }
 }
-/// Lets host code compare a value directly with a float, e.g. `value < 0.5`.
+/// Compares a value with a float from host code, e.g. `value < 0.5`.
 impl PartialOrd<f64> for Value {
     fn partial_cmp(&self, other: &f64) -> Option<Ordering> {
         match self {
@@ -411,8 +418,8 @@ impl PartialOrd<f64> for Value {
         }
     }
 }
-/// `value == 0.5` from host code. Numbers compare by value, but a boolean equals every
-/// float with the same truthiness (`true` equals `2.5`), unlike formula `==`.
+/// `value == 0.5` from host code. Numbers compare by value; a boolean equals every float
+/// with the same truthiness, so `true` equals `2.5`, as formula `==` does not.
 impl PartialEq<f64> for Value {
     fn eq(&self, other: &f64) -> bool {
         match self {
@@ -424,20 +431,20 @@ impl PartialEq<f64> for Value {
         }
     }
 }
-/// Mirror of `PartialOrd<f64> for EvalValue`.
+/// Mirror of `PartialOrd<f64> for Value`.
 impl PartialOrd<Value> for f64 {
     fn partial_cmp(&self, other: &Value) -> Option<Ordering> {
         other.partial_cmp(self).map(|o| o.reverse())
     }
 }
-/// Mirror of `PartialEq<f64> for EvalValue`.
+/// Mirror of `PartialEq<f64> for Value`.
 impl PartialEq<Value> for f64 {
     fn eq(&self, other: &Value) -> bool {
         other == self
     }
 }
-/// Lets host code compare a value directly with a boolean. Numbers are compared by their
-/// truthiness (`false < true`), so `5` compares equal to `true`. Other values give `None`.
+/// Compares a value with a boolean from host code. Numbers compare by truthiness
+/// (`false < true`), so `5` equals `true`. Other values give `None`.
 impl PartialOrd<bool> for Value {
     fn partial_cmp(&self, other: &bool) -> Option<Ordering> {
         match self {
@@ -448,8 +455,8 @@ impl PartialOrd<bool> for Value {
         }
     }
 }
-/// `value == true` from host code. Numbers are compared by truthiness, so every nonzero
-/// number equals `true`. This is looser than formula `==`, where only `1` equals `true`.
+/// `value == true` from host code. Numbers compare by truthiness, so every nonzero number
+/// equals `true`; in a formula, only `1` equals `true`.
 impl PartialEq<bool> for Value {
     fn eq(&self, other: &bool) -> bool {
         match self {
@@ -460,19 +467,19 @@ impl PartialEq<bool> for Value {
         }
     }
 }
-/// Mirror of `PartialOrd<bool> for EvalValue`.
+/// Mirror of `PartialOrd<bool> for Value`.
 impl PartialOrd<Value> for bool {
     fn partial_cmp(&self, other: &Value) -> Option<Ordering> {
         other.partial_cmp(self).map(|o| o.reverse())
     }
 }
-/// Mirror of `PartialEq<bool> for EvalValue`.
+/// Mirror of `PartialEq<bool> for Value`.
 impl PartialEq<Value> for bool {
     fn eq(&self, other: &Value) -> bool {
         other == self
     }
 }
-/// Lets host code compare a string value with a `&str`; other values give `None`.
+/// Compares a string value with a `&str` from host code; other values give `None`.
 impl PartialOrd<str> for Value {
     fn partial_cmp(&self, other: &str) -> Option<Ordering> {
         match self {
@@ -481,7 +488,7 @@ impl PartialOrd<str> for Value {
         }
     }
 }
-/// `value == *"text"` from host code; only string values can be equal.
+/// `value == *"text"` from host code; only a string value can be equal.
 impl PartialEq<str> for Value {
     fn eq(&self, other: &str) -> bool {
         match self {
@@ -490,24 +497,24 @@ impl PartialEq<str> for Value {
         }
     }
 }
-/// Mirror of `PartialOrd<str> for EvalValue`.
+/// Mirror of `PartialOrd<str> for Value`.
 impl PartialOrd<Value> for str {
     fn partial_cmp(&self, other: &Value) -> Option<Ordering> {
         other.partial_cmp(self).map(|o| o.reverse())
     }
 }
-/// Mirror of `PartialEq<str> for EvalValue`.
+/// Mirror of `PartialEq<str> for Value`.
 impl PartialEq<Value> for str {
     fn eq(&self, other: &Value) -> bool {
         other == self
     }
 }
-/// A readable rendering close to formula syntax: strings in double quotes (without
-/// escaping), floats always with a decimal point (`2.0`), `inf`/`-inf`/`nan` by name,
-/// lists as `[a, b]` and dictionaries as `{"key": value}`.
+/// A readable rendering close to formula syntax: strings in double quotes, unescaped;
+/// floats with a decimal point (`2.0`); `inf`, `-inf` and `nan` by name; lists as `[a, b]`
+/// and dictionaries as `{"key": value}`.
 ///
-/// This is not guaranteed to parse back. Use [`EvalValue::repr`] for valid, escaped
-/// formula source and [`EvalValue::display`] for user-facing text without quotes.
+/// For escaped strings, use [`Value::repr`]; for user-facing text without quotes, use
+/// [`Value::display`]. For a round trip, use serde.
 impl std::fmt::Display for Value {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -547,7 +554,7 @@ impl std::fmt::Display for Value {
     }
 }
 
-/// Formats positional arguments for a call-site error without losing their values or types.
+/// Formats call arguments for an error message, keeping their values and types.
 pub(crate) fn diagnostic_arguments(arguments: &[Value]) -> String {
     if arguments.is_empty() {
         return "no arguments".to_owned();
@@ -563,7 +570,7 @@ pub(crate) fn diagnostic_arguments(arguments: &[Value]) -> String {
     )
 }
 
-/// Produces a compact source-like representation of an AST node for call-stack context.
+/// Renders an expression compactly, for call-stack context in errors.
 pub(crate) fn diagnostic_expression(expression: &Expr) -> String {
     let rendered = expression.to_string().replace('\n', "\\n");
     let mut characters = rendered.chars();
@@ -574,8 +581,8 @@ pub(crate) fn diagnostic_expression(expression: &Expr) -> String {
         shortened
     }
 }
-/// Deserializes through [`EvalValueSerializer`], then rebuilds the runtime value. Built-in
-/// functions are looked up by name in the current registry, so an unknown name fails.
+/// Deserializes through [`ValueSerializer`], then rebuilds the value. A built-in
+/// becomes a [`Function::Deferred`] holding its name, resolved when it is first called.
 impl<'de> Deserialize<'de> for Value {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
@@ -585,8 +592,9 @@ impl<'de> Deserialize<'de> for Value {
         Self::try_from(deser).map_err(<D as serde::Deserializer<'de>>::Error::custom)
     }
 }
-/// Serializes through [`EvalValueSerializer`], which represents non-finite floats
-/// explicitly and stores built-ins by name, so every value round-trips with any serde format.
+/// Serializes through [`ValueSerializer`], which represents non-finite floats
+/// explicitly and stores built-ins by name, so every value round-trips with any serde
+/// format.
 impl Serialize for Value {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
     where
@@ -596,16 +604,15 @@ impl Serialize for Value {
     }
 }
 
-/// Serde-friendly mirror of [`EvalValue`].
+/// Serde-friendly mirror of [`Value`].
 ///
-/// It exists because the runtime representation is not directly serializable: values share
-/// data through `Arc`, dictionaries can have any value as key (which many formats like JSON
-/// cannot express), built-in functions are Rust pointers, and formats like JSON have no
-/// `NaN` or infinity. Here, keys become [`EvalObjSerializer`] pairs, non-finite floats get
-/// their own variants and built-ins are stored by name.
+/// Runtime values share data through `Arc`, may use any value as a dictionary key (which
+/// formats like JSON reject), hold built-in functions as Rust pointers, and include `NaN`
+/// and infinities (which JSON lacks). Here, dictionaries become lists of [`DictSerializer`]
+/// pairs, non-finite floats have their own variants, and built-ins are stored by name.
 ///
 /// It also implements a total order and hashing, so serialized values can be compared or
-/// deduplicated without rebuilding them.
+/// deduplicated as they are.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum ValueSerializer {
     Null,
@@ -613,7 +620,7 @@ pub enum ValueSerializer {
     Int(i64),
     /// A finite float. Non-finite floats use `Nan`, `PosInf` or `NegInf` instead.
     Float(f64),
-    /// A float NaN (formats like JSON cannot represent it as a number).
+    /// A float NaN, which formats like JSON represent as no number.
     Nan,
     /// Positive float infinity.
     PosInf,
@@ -622,7 +629,7 @@ pub enum ValueSerializer {
     String(String),
     Array(Box<[ValueSerializer]>),
     /// A dictionary as an ordered list of key/value pairs, so non-string keys survive formats
-    /// whose maps only accept string keys.
+    /// whose maps take string keys only.
     Object(Box<[DictSerializer]>),
     /// A function: either a closure with its captures, or a built-in by name.
     Func(Box<FunctionSerializer>),
@@ -667,12 +674,12 @@ impl From<&Value> for ValueSerializer {
         }
     }
 }
-/// Rebuilds a runtime value.
+/// Rebuilds a runtime value. Built-ins become [`Function::Deferred`] values holding their
+/// names.
 ///
 /// # Errors
 ///
-/// Fails when a serialized built-in function is not registered in [`builtins::ALL_BUILTINS`],
-/// or when a serialized closure body is not a valid expression.
+/// Fails when a serialized closure body is not a valid expression.
 impl TryFrom<ValueSerializer> for Value {
     type Error = crate::err::Error;
     fn try_from(value: ValueSerializer) -> Result<Self, crate::err::Error> {
@@ -706,7 +713,7 @@ impl TryFrom<ValueSerializer> for Value {
     }
 }
 
-/// One dictionary entry of an [`EvalValueSerializer::Object`].
+/// One dictionary entry of a [`ValueSerializer::Object`].
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct DictSerializer {
     /// The entry's key, which can be any value.
@@ -862,7 +869,8 @@ impl PartialOrd for ValueSerializer {
 
 impl Value {
 
-    /// Returns whether this value is considered true by formula semantics.
+    /// Returns the value's truthiness: `null`, `false`, `0`, `0.0`, and empty strings, lists
+    /// and dictionaries are falsy; everything else, NaN included, is truthy.
     pub fn truthy(&self) -> bool {
         match self {
             Self::Null => false,
@@ -876,10 +884,8 @@ impl Value {
         }
     }
 
-    /// Describes a runtime value for an error message without flooding the terminal.
-    ///
-    /// The rendered value is escaped and capped at 180 characters, then followed by its
-    /// formula-language type. This makes type errors identify the actual offending value.
+    /// Describes the value for an error message: its rendering, escaped and capped at 180
+    /// characters, followed by its type.
     pub fn diagnostic(&self) -> String {
         // Shared lists can stand for gigabytes of text, and an error message only keeps
         // the first 180 characters: render the whole value only when it is small.
@@ -905,13 +911,12 @@ impl Value {
         };
         format!("{rendered} (type {})", self.type_name())
     }
-    /// Converts integers, floats, booleans, and numeric strings to `i64`.
-    ///
-    /// Floats are truncated using Rust's numeric cast semantics.
+    /// Converts integers, floats, booleans and numeric strings to `i64`. Floats are
+    /// truncated, with Rust's `as` semantics.
     ///
     /// # Errors
     ///
-    /// Returns an error for non-numeric strings and unsupported value types.
+    /// A type error for other values, and [`Error::InvalidInteger`] for a non-numeric string.
     pub fn to_i64(&self) -> Result<i64> {
         match self {
             Self::Int(value) => Ok(*value),
@@ -926,11 +931,11 @@ impl Value {
             ),
         }
     }
-    /// Converts integers, floats, booleans, and numeric strings to `f64`.
+    /// Converts integers, floats, booleans and numeric strings to `f64`.
     ///
     /// # Errors
     ///
-    /// Returns an error for non-numeric strings and unsupported value types.
+    /// A type error for other values, and [`Error::InvalidFloat`] for a non-numeric string.
     pub fn to_f64(&self) -> Result<f64> {
         match self {
             Self::Int(value) => Ok(*value as f64),
@@ -946,10 +951,12 @@ impl Value {
         }
     }
 
-    /// Formats the value using the string conventions of the formula language.
-    /// Gives information on the value and its type in a human-readable format.
-    /// 
-    /// There is no guarantee that the output can be parsed back into the same value.
+    /// Renders the value close to formula source: strings double-quoted and escaped, floats
+    /// with a decimal point, `inf`, `-inf` and `nan` by name, collections with their elements in
+    /// `repr` form.
+    ///
+    /// It is meant for reading: some values, such as functions or floats written with an
+    /// exponent, parse back differently or fail to parse. For a round trip, use serde.
     pub fn repr(&self) -> Arc<str> {
         match self {
             Self::Null => "null".into(),
@@ -1049,7 +1056,7 @@ impl Value {
         out.len() >= limit
     }
 
-    /// Returns the formula-language name of this value type.
+    /// Returns the name of the value's type, as written in formulas.
     pub fn type_name(&self) -> Arc<str> {
         match self {
             Self::Null => NULL.clone(),
@@ -1064,7 +1071,7 @@ impl Value {
         }
     }
 
-    /// Returns the first-class type represented by `type(value)` in formulas.
+    /// Returns the value's type, as `type(value)` does in formulas.
     pub fn value_type(&self) -> Type {
         match self {
             Self::Null => Type::Null,
@@ -1084,11 +1091,10 @@ impl Value {
         matches!(self, Self::Func(_) | Self::Type(_))
     }
 
-    /// Returns a direct data member without consulting the type's method registry.
+    /// Returns a member stored in the value itself, ignoring the type's methods.
     ///
-    /// Dictionary keys use string members. Lists and strings accept
-    /// integer indexes (including negative indexes); the dotted numeric form is accepted for
-    /// lists for compatibility with `liste.0`.
+    /// A dictionary looks the member up as a key. A list or string takes an integer index,
+    /// negative ones counting from the end.
     pub(crate) fn direct_member(
         &self,
         member: &Value,
@@ -1118,7 +1124,7 @@ impl Value {
         }
     }
 
-    /// Returns the registry of methods exposed by this value type.
+    /// Returns the methods of the value's type, or `None` for a type without methods.
     pub fn method_registry(&self) -> Option<&'static IndexMap<Arc<str>, Value>> {
         match self {
             Self::List(_) => Some(&*builtins::ARRAY_METHODS),
@@ -1133,16 +1139,16 @@ impl Value {
         }
     }
 
-    /// Resolves one dictionary key, indexed item, or registered method.
+    /// Resolves `value.member`: a dictionary key, an indexed element, or a method of the
+    /// value's type.
     ///
-    /// Direct data always takes precedence over a method with the same name. Only strings and
-    /// integers may be used as members. Method values are returned as ordinary
-    /// [`EvalValue::Func`] values; the evaluator supplies the receiver when a registered method
-    /// is called with postfix syntax.
+    /// A stored member takes precedence over a method of the same name. A method is returned
+    /// as an ordinary [`Value::Func`]; when a formula calls it with dot syntax, the evaluator
+    /// passes the receiver first.
     ///
     /// # Errors
     ///
-    /// Returns an error for unsupported member types, invalid indexes, or unknown members.
+    /// Fails for an unsupported member type, an invalid index, or an unknown member.
     pub fn get_member(
         &self,
         member: &Value,
@@ -1165,16 +1171,16 @@ impl Value {
         Err(Error::UnknownMember { member: member.diagnostic(), value: self.diagnostic() })
     }
 
-    /// Calls this value as a built-in or user-defined function.
+    /// Calls the value as a function.
     ///
-    /// User-defined functions accept extra positional arguments, expose the complete list as
-    /// `args`, and bind the leading arguments to their declared parameter names. Their lexical
-    /// captures are combined with the dynamic runtime portion of the caller's environment.
+    /// A user-defined function binds its leading arguments to its parameters, accepts extra
+    /// ones, and binds the complete list to `args`. Its captured values come first in lookup,
+    /// then the caller's environment. A type converts its single argument.
     ///
     /// # Errors
     ///
-    /// Returns an error when this value is not callable, when too few arguments are supplied,
-    /// when the shared function-call depth limit is reached, or when the called function fails.
+    /// Fails when the value is not callable, when arguments are missing, when the call-depth
+    /// limit is reached, or when the function itself fails.
     pub fn call(
         self,
         arguments: &[Value],
@@ -1246,17 +1252,17 @@ impl Value {
 
     /// Formula `+`.
     ///
-    /// - Two integers add with overflow checking; mixing an integer and a float gives a float.
-    /// - A bool is converted to an integer (`true` to `1`, `false` to `0`).
-    /// - Two strings, or two lists, are concatenated.
-    /// - Two dictionaries are merged: the right-hand entries win, and keep the position of
-    ///   the left-hand key when they replace one.
+    /// - Two integers add with overflow checking; an integer and a float give a float.
+    /// - A bool counts as an integer (`true` is `1`, `false` is `0`).
+    /// - Two strings, or two lists, concatenate.
+    /// - Two dictionaries merge: right-hand entries win, and keep the position of the
+    ///   left-hand key they replace.
     ///
-    /// Nothing is ever converted to text implicitly, so `"a" + 1` is an error.
+    /// Text conversion is always explicit, so `"a" + 1` is a type error.
     ///
     /// # Errors
     ///
-    /// A type error for any other pair of operands; an overflow error when integers overflow.
+    /// A type error for any other pair of operands; [`Error::Overflow`] when integers overflow.
     pub fn try_add(&self, other: &Self) -> Result<Self> {
         match (self, other) {
             (Self::Int(a), Self::Int(b)) => Ok(Self::Int(a.checked_add(*b).ok_or_else(|| Error::Overflow("Integer addition overflow".into()))?)),
@@ -1292,7 +1298,8 @@ impl Value {
             ),
         }
     }
-    /// Like [`try_add`](Self::try_add), but checks the engine's allocation policy for str, list, and dict (concatenations).
+    /// Like [`try_add`](Self::try_add), refusing concatenations of strings, lists and
+    /// dictionaries when the engine forbids allocations.
     pub fn checked_try_add(&self, other: &Self, engine: &Engine) -> Result<Self> {
         match (self, other) {
             (Self::List(_), Self::List(_)) if !engine.allow_alloc => Err(Error::ForbiddenAllocation(Some("Attempted to concatenate lists when allocations are not allowed"))),
@@ -1301,13 +1308,13 @@ impl Value {
             _ => self.try_add(other),
         }
     }
-    /// Formula `-` on numbers. Two integers subtract with overflow checking; any float makes
+    /// Formula `-` on numbers. Two integers subtract with overflow checking; a float makes
     /// the result a float.
     ///
     /// # Errors
     ///
-    /// A type error unless both operands are integers or floats (booleans are refused); an
-    /// overflow error when integers overflow.
+    /// A type error unless both operands are integers or floats (booleans are refused);
+    /// [`Error::Overflow`] when integers overflow.
     pub fn try_sub(&self, other: &Self) -> Result<Self> {
         match (self, other) {
             (Self::Int(a), Self::Int(b)) => Ok(Self::Int(a.checked_sub(*b).ok_or_else(|| Error::Overflow("Integer subtraction overflow".into()))?)),
@@ -1323,18 +1330,18 @@ impl Value {
     }
     /// Formula `*`.
     ///
-    /// - Numbers multiply as for [`try_add`](Self::try_add): checked for integers, float as
+    /// - Numbers multiply as for [`try_add`](Self::try_add): checked for integers, a float as
     ///   soon as one side is a float.
-    /// - A bool is converted to an integer (`true` to `1`, `false` to `0`).
+    /// - A bool counts as an integer (`true` is `1`, `false` is `0`).
     /// - A string and an integer, in either order, repeat the string (`"ab" * 3 == "ababab"`).
     ///
-    /// When called from a formula, the size of a repeated string is checked against the
-    /// engine's memory limit before this runs. Called directly from Rust, it is not.
+    /// From a formula, the size of a repeated string is checked against the memory limit before
+    /// this runs; a direct call from Rust skips that check.
     ///
     /// # Errors
     ///
-    /// A type error for other operands, an invalid-argument error for a negative repetition
-    /// count, and an overflow error when integers overflow.
+    /// A type error for other operands, [`Error::InvalidArgument`] for a negative repetition
+    /// count, and [`Error::Overflow`] when integers overflow.
     pub fn try_mul(&self, other: &Self) -> Result<Self> {
         match (self, other) {
             (Self::Int(a), Self::Bool(b)) => {
@@ -1401,7 +1408,8 @@ impl Value {
             ),
         }
     }
-    /// Checked multiplication that respects the allocation rules of the engine.
+    /// Like [`try_mul`](Self::try_mul), refusing string repetition when the engine forbids
+    /// allocations.
     pub fn checked_try_mul(&self, other: &Self, engine: &Engine) -> Result<Self> {
         match (self, other) {
             (Self::String(_), Self::Int(count)) if *count != 1 && !engine.allow_alloc => {Err(Error::ForbiddenAllocation(Some("Attempted to repeat a str when allocations are not allowed")))},
@@ -1411,13 +1419,13 @@ impl Value {
             _ => self.try_mul(other),
         }
     }
-    /// Formula `/`: true division. The result is always a float, even for two integers
-    /// (`7 / 2 == 3.5`). Use [`try_floor_div`](Self::try_floor_div) for integer division.
+    /// Formula `/`: true division. The result is a float, even for two integers
+    /// (`7 / 2 == 3.5`). For integer division, use [`try_floor_div`](Self::try_floor_div).
     ///
     /// # Errors
     ///
-    /// A type error unless both operands are integers or floats; a division-by-zero error when
-    /// the divisor is zero (`0` or `0.0`), rather than producing an infinity.
+    /// A type error unless both operands are integers or floats; [`Error::DivisionByZero`] for a
+    /// zero divisor (`0` or `0.0`).
     pub fn try_div(&self, other: &Self) -> Result<Self> {
         match (self, other) {
             (Self::Int(a), Self::Int(b)) => {
@@ -1451,14 +1459,13 @@ impl Value {
             ),
         }
     }
-    /// Formula `%`: the remainder of a division.
-    ///
-    /// The sign convention give a remainder with the sign of the *divisor*, like Python (`-7.0 % 2.0 == 1.0`).
+    /// Formula `%`: the remainder of a division, with the sign of the *divisor*, as in
+    /// Python (`-7.0 % 2.0 == 1.0`).
     ///
     /// # Errors
     ///
-    /// A type error unless both operands are integers or floats; a division-by-zero error for a
-    /// zero divisor; an overflow error for `i64::MIN % -1`.
+    /// A type error unless both operands are integers or floats; [`Error::DivisionByZero`] for a
+    /// zero divisor; [`Error::Overflow`] for `i64::MIN % -1`.
     pub fn try_mod(&self, other: &Self) -> Result<Self> {
         match (self, other) {
             (Self::Int(a), Self::Int(b)) => {
@@ -1500,13 +1507,13 @@ impl Value {
             ),
         }
     }
-    /// Formula `//`: division rounded down, towards negative infinity, as in Python
-    /// (`-7 // 2 == -4`). Two integers give an integer; any float gives a float.
+    /// Formula `//`: division rounded towards negative infinity, as in Python
+    /// (`-7 // 2 == -4`). Two integers give an integer; a float gives a float.
     ///
     /// # Errors
     ///
-    /// A type error unless both operands are integers or floats; a division-by-zero error for a
-    /// zero divisor; an overflow error for `i64::MIN // -1`.
+    /// A type error unless both operands are integers or floats; [`Error::DivisionByZero`] for a
+    /// zero divisor; [`Error::Overflow`] for `i64::MIN // -1`.
     pub fn try_floor_div(&self, other: &Self) -> Result<Self> {
         match (self, other) {
             (Self::Int(a), Self::Int(b)) => {
@@ -1545,12 +1552,13 @@ impl Value {
         }
     }
 
-    /// Define a total ordering comparison between two `EvalValue` instances.
-    /// 
-    /// Values of different types are compared according to a predefined ordering:
-    /// null < int, bool and float < string < array < dict < func
-    /// 
-    /// lists and dictionaries are compared lexicographically based on their elements or key-value pairs.
+    /// A total order over values, used for sorting.
+    ///
+    /// Numbers and booleans compare by value with each other. Other values of different types
+    /// order by type: `null < numbers < str < list < dict < func < type`. Within a type: strings
+    /// lexicographically, lists first by length then element by element, dictionaries by their
+    /// entries in sorted key order, types in declaration order. NaN equals NaN, `0.0` equals
+    /// `-0.0`, and all functions are equal.
     pub fn total_cmp(&self, other: &Self) -> Ordering {
         match (self, other) {
             (Value::Int(a), Value::Int(b)) => a.cmp(b),
@@ -1626,10 +1634,9 @@ impl Value {
             (Value::Type(a), Value::Type(b)) => a.cmp(b),
         }
     }
-    /// similar to `total_cmp` but with stricter rules for numbers and bools
-    /// 
-    /// Values of different types are compared according to a predefined ordering:
-    /// null < bool < float < int < string < array < dict < func
+    /// A total order like [`total_cmp`](Self::total_cmp), keeping types apart: every value
+    /// of one type orders before every value of the next, in the order
+    /// `null < bool < float < int < str < list < dict < func < type`.
     pub fn total_strict_cmp(&self, other: &Self) -> Ordering {
         match (self, other) {
             (Value::Int(a), Value::Int(b)) => a.cmp(b),
@@ -1695,8 +1702,8 @@ impl Value {
             (Value::Type(a), Value::Type(b)) => a.cmp(b),
         }
     }
-    /// Strict equality comparison.
-    /// Returns true if `self` and `other` are of the same type and have the same value.
+    /// Strict equality, `===`: the same type and the same value. NaN equals NaN, `0.0`
+    /// equals `-0.0`, and functions are equal when they are the same function object.
     pub fn strict_eq(&self, other: &Value) -> bool {
         match (self, other) {
             (Value::Null, Value::Null) => true,
@@ -1744,8 +1751,9 @@ impl Value {
             _ => false,
         }
     }
-    /// Total strict equality comparison. Uses total ordering.
-    /// Returns true if `self` and `other` are of the same type and have the same value.
+    /// Strict equality as dictionary keys use it ([`Key`]): like
+    /// [`strict_eq`](Self::strict_eq), with dictionaries compared by their entries in sorted key
+    /// order.
     pub fn total_strict_eq(&self, other: &Value) -> bool {
         match (self, other) {
             (Value::Null, Value::Null) => true,
@@ -1885,7 +1893,8 @@ impl Value {
             Value::Type(value_type) => value_type.to_string(),
         }
     }
-    /// Renders the value as raw text, using `repr` for arrays and objects (keeping quotes around strings in collections).
+    /// Renders the value as text, with collections in [`repr`](Self::repr) form, so strings
+    /// inside a list or dictionary keep their quotes. Backs `list.fmt`.
     pub fn display_raw(&self) -> String {
         match self {
             Value::List(arr) => {
@@ -1941,7 +1950,7 @@ impl From<bool> for Value {
 ///
 /// # Errors
 ///
-/// A type error for any other value; nothing is converted to text implicitly.
+/// A type error for any other value.
 impl TryFrom<Value> for Arc<str> {
     type Error = crate::err::Error;
 
@@ -1959,7 +1968,7 @@ impl TryFrom<Value> for Arc<str> {
 ///
 /// # Errors
 ///
-/// A type error for any other value; nothing is converted to text implicitly.
+/// A type error for any other value.
 impl TryFrom<Value> for String {
     type Error = crate::err::Error;
 
@@ -1974,7 +1983,7 @@ impl TryFrom<Value> for String {
     }
 }
 /// Extracts an integer value. Strict: floats, booleans and numeric strings are refused.
-/// Use [`EvalValue::to_i64`] for the lenient conversion.
+/// For the lenient conversion, use [`Value::to_i64`].
 impl TryFrom<Value> for i64 {
     type Error = crate::err::Error;
 
@@ -1988,8 +1997,8 @@ impl TryFrom<Value> for i64 {
         }
     }
 }
-/// Extracts a float value. Strict: integers are refused. Use [`EvalValue::to_f64`] for the
-/// lenient conversion.
+/// Extracts a float value. Strict: integers are refused. For the lenient conversion, use
+/// [`Value::to_f64`].
 impl TryFrom<Value> for f64 {
     type Error = crate::err::Error;
 
@@ -2003,8 +2012,8 @@ impl TryFrom<Value> for f64 {
         }
     }
 }
-/// Extracts a boolean value. Strict: other values are refused, even though every value has a
-/// truthiness. Use [`EvalValue::truthy`] for that.
+/// Extracts a boolean value. Strict: other values are refused. For truthiness, use
+/// [`Value::truthy`].
 impl TryFrom<Value> for bool {
     type Error = crate::err::Error;
 

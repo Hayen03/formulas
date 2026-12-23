@@ -1,13 +1,14 @@
+use std::borrow::Cow;
 use indexmap::IndexMap;
 use rand::{SeedableRng, RngExt};
 use rand_chacha::ChaCha8Rng;
 use smallvec::SmallVec;
 use std::sync::Arc;
 
-use crate::{builtins::GLOBAL_ENV, env::{BindingOrigin, BindingPattern, Env, format_patterns}, err::{ArgumentCount, Error, Result, ResultContext, bail}, expr::{Comprehension, Expr, Index}, func::{Closure, UserFunction, Function}, parser::{BinaryOperator, Parser, Tokenizer, UnaryOperator}, utils::{comprehension_rows, evaluate_binary, find_formula_end, full_formula, fully_wrapped_formula, is_word, slice_value, strip_formula_dollars, text_size_bound}, values::{Key, Type, Value, diagnostic_expression}};
+use crate::{builtins::GLOBAL_ENV, env::{BindingOrigin, BindingPattern, Env, format_patterns}, err::{ArgumentCount, Error, Result, ResultContext, bail}, expr::{Comprehension, Expr, Index}, func::{Closure, UserFunction, Function}, parser::{BinaryOperator, Parser, Tokenizer, UnaryOperator}, utils::{FmtPiece, comprehension_rows, evaluate_binary, fmt_pieces, full_formula, fully_wrapped_formula, slice_value, strip_formula_dollars, text_size_bound}, values::{Key, Type, Value, diagnostic_expression}};
 
-/// Number of arguments a call holds without allocating, receiver included. Calls with more
-/// arguments are refused when allocations are forbidden.
+/// Number of arguments a call holds on the stack, receiver included. A call with more
+/// arguments allocates, so it fails when allocations are forbidden.
 pub const INLINE_ARGUMENTS: usize = 8;
 
 /// The evaluated arguments of one call. Held on the Rust stack up to [`INLINE_ARGUMENTS`].
@@ -41,39 +42,42 @@ impl std::fmt::Display for CallName {
 }
 
 
-/// Parses, formats, and evaluates formulas with deterministic random support.
+/// Parses, evaluates and formats formulas.
+///
+/// The engine owns the random number generator, the global environment, the call-depth,
+/// memory and step limits, and the call stack. Every method that evaluates takes `&mut self`.
 pub struct Engine {
-    /// Source of every random number (`dice`, `random`, `shuffle`, ...). Seeded from
-    /// [`FormulaEngine::new`], so a fixed seed replays the same rolls.
+    /// Source of every random number (`dice`, `random`, `shuffle`, ...). Seeded by
+    /// [`Engine::new`], so a fixed seed replays the same rolls.
     pub(crate) rng: ChaCha8Rng,
-    /// Engine globals: the built-ins plus anything set with [`FormulaEngine::with_globals`].
+    /// Engine globals: the built-ins, or the environment given to [`Engine::with_globals`].
     /// Every evaluation uses them as the outermost scope.
     globals: Env<'static>,
     /// Names of the functions currently being called, innermost last. Used to enforce
     /// `max_rec` and to show the call chain in recursion errors.
     call_stack: Vec<CallName>,
-    /// Maximum depth of nested function calls. See [`FormulaEngine::with_max_rec`].
+    /// Maximum depth of nested function calls. See [`Engine::with_max_rec`].
     max_rec: usize,
-    /// Names that closures never capture. See [`FormulaEngine::with_capture_ignore`].
+    /// Names that closures leave uncaptured. See [`Engine::with_capture_ignore`].
     capture_ignore: Arc<[Arc<str>]>,
     /// Memory limit of one top-level evaluation, in bytes; `None` disables it.
-    /// See [`FormulaEngine::with_max_alloc`].
+    /// See [`Engine::with_max_alloc`].
     max_alloc: Option<usize>,
-    /// Cumulative accounting only: bytes charged since the outermost evaluation started.
-    /// Unused while a [`TrackingAllocator`](crate::TrackingAllocator) measures live memory.
+    /// Cumulative accounting: bytes charged since the outermost evaluation started.
+    /// Ignored while a [`TrackingAllocator`](crate::TrackingAllocator) measures live memory.
     alloc_used: usize,
-    /// Live accounting only: the thread's live-byte count when the outermost evaluation
-    /// started. `None` when the tracking allocator is not installed.
+    /// Live accounting: the thread's live-byte count when the outermost evaluation
+    /// started, or `None` without the tracking allocator.
     alloc_base: Option<isize>,
     /// Step limit of one top-level evaluation; `None` disables it.
-    /// See [`FormulaEngine::with_max_steps`].
+    /// See [`Engine::with_max_steps`].
     max_steps: Option<u64>,
     /// Steps taken since the outermost evaluation started.
     steps: u64,
     /// Nesting of evaluations and calls. Both budgets reset when it rises from zero, so a
     /// function called from inside an evaluation shares the caller's budgets.
     scope_depth: usize,
-    /// Whether allocations are allowed by the engine.
+    /// Whether evaluation may allocate. See [`Engine::with_allow_alloc`].
     pub(crate) allow_alloc: bool,
 }
 
@@ -81,16 +85,18 @@ impl Engine {
     /// Default memory limit of one top-level evaluation: 128 MiB.
     pub const DEFAULT_MAX_ALLOC: usize = 128 * 1024 * 1024;
 
-    /// Default step limit of one top-level evaluation: ten million steps, well under a
+    /// Default step limit of one top-level evaluation: ten million steps, a fraction of a
     /// second of work on a desktop machine.
     pub const DEFAULT_MAX_STEPS: u64 = 10_000_000;
 
-    /// Default maximum active call depth shared by built-in and user-defined functions.
+    /// Default maximum call depth, shared by built-in and user-defined functions.
     pub const DEFAULT_MAX_REC: usize = 32;
 
-    /// Creates a formula engine with deterministic randomness when `seed` is supplied.
+    /// Creates an engine with the default built-ins ([`GLOBAL_ENV`](crate::GLOBAL_ENV)), a
+    /// call-depth limit of [`DEFAULT_MAX_REC`](Self::DEFAULT_MAX_REC), and the memory and step
+    /// limits disabled.
     ///
-    /// Parsed expressions are cached by normalized source text for reuse.
+    /// `seed` makes random results reproducible; `None` seeds from the operating system.
     pub fn new(seed: Option<u64>) -> Self {
         let rng = match seed {
             Some(seed) => ChaCha8Rng::seed_from_u64(seed),
@@ -112,8 +118,19 @@ impl Engine {
         }
     }
 
-    /// Replaces engine globals with a snapshot of every visible binding in `globals`.
-    /// These bindings remain dynamic in closures unless a local binding shadows them.
+    /// Replaces the engine globals with a snapshot of every binding visible from `globals`,
+    /// parents included.
+    ///
+    /// Closures look globals up when they run, and leave them uncaptured. To keep the built-ins, give `globals` the parent
+    /// [`GLOBAL_ENV`](crate::GLOBAL_ENV):
+    ///
+    /// ```
+    /// # use formulas::{Engine, Env, Value, GLOBAL_ENV};
+    /// let mut env = Env::new();
+    /// env.insert("gravity", Value::Float(9.81))?;
+    /// let engine = Engine::new(None).with_globals(env.with_parent(&GLOBAL_ENV));
+    /// # Ok::<(), formulas::Error>(())
+    /// ```
     pub fn with_globals(
         self,
         globals: Env<'static>,
@@ -123,32 +140,37 @@ impl Engine {
             ..self
         }
     }
-    /// Sets the maximum active call depth shared by built-in and user-defined functions.
-    /// The default is 32.
+    /// Sets the maximum depth of nested function calls, shared by built-in and user-defined
+    /// functions. Past it, a call fails with [`Error::RecursionLimit`]. The default is
+    /// [`DEFAULT_MAX_REC`](Self::DEFAULT_MAX_REC).
     pub fn with_max_rec(mut self, max_rec: usize) -> Self {
         self.max_rec = max_rec;
         self.call_stack.reserve(self.max_rec.saturating_sub(self.call_stack.capacity()));
         self
     }
-    /// Returns the maximum active call depth shared by built-in and user-defined functions.
+    /// Returns the maximum depth of nested function calls.
     pub fn get_max_rec(&self) -> usize {
         self.max_rec
     }
-    /// Sets whether allocations are allowed by the engine.
-    /// The default is `true`.
+    /// Sets whether evaluation may allocate. The default is `true`.
+    ///
+    /// With `false`, [`evaluate`](Self::evaluate) fails, since parsing allocates, and
+    /// [`evalexpr`](Self::evalexpr) fails with [`Error::ForbiddenAllocation`] at the first
+    /// operation that needs the heap. See also [`evalexpr_noalloc`](Self::evalexpr_noalloc).
     pub fn with_allow_alloc(mut self, allow_alloc: bool) -> Self {
         self.allow_alloc = allow_alloc;
         self
     }
 
-    /// Returns a mutable reference to the engine's random number generator.
+    /// Returns the engine's random number generator, for host built-ins that draw from the
+    /// same seeded stream.
     pub fn rand(&mut self) -> &mut ChaCha8Rng {
         &mut self.rng
     }
 
-    /// Sets the memory limit, in bytes, of one top-level evaluation, or disables it
-    /// with `None`. There is no limit by default; [`DEFAULT_MAX_ALLOC`](Self::DEFAULT_MAX_ALLOC)
-    /// (128 MiB) is a reasonable one for formulas written by users.
+    /// Sets the memory limit, in bytes, of one top-level evaluation, or disables it with
+    /// `None`. The limit starts disabled; [`DEFAULT_MAX_ALLOC`](Self::DEFAULT_MAX_ALLOC)
+    /// (128 MiB) suits formulas written by users.
     ///
     /// ```
     /// # use formulas::Engine;
@@ -156,25 +178,22 @@ impl Engine {
     /// let unlimited = Engine::new(None).with_max_alloc(None);
     /// ```
     ///
-    /// Every operation whose result can be larger than its inputs (literals, comprehensions,
-    /// `range`, `genlist`, concatenation, repetition, conversion to text, ...) works out the
-    /// size of what it is about to build and checks it against the limit *before*
-    /// allocating. Past the limit, it fails with [`Error::AllocationLimit`] instead of
-    /// exhausting the host's memory.
+    /// Every operation whose result can outgrow its inputs (literals, comprehensions, `range`,
+    /// `genlist`, concatenation, repetition, conversion to text, ...) computes the size of what
+    /// it is about to build and checks it against the limit *before* allocating. Past the
+    /// limit, it fails with [`Error::AllocationLimit`].
     ///
     /// How memory is counted depends on the host:
     ///
-    /// - With [`TrackingAllocator`](crate::TrackingAllocator) installed as the global
-    ///   allocator, the limit applies to **live** memory: what the evaluation's thread holds
-    ///   now minus what it held when the evaluation started. Freed memory no longer counts.
-    /// - Otherwise the limit is **cumulative**: every size checked is added up and nothing
-    ///   is refunded, which also roughly bounds the total work of an evaluation.
+    /// - With [`TrackingAllocator`](crate::TrackingAllocator) as the global allocator, the
+    ///   limit applies to **live** memory: what the evaluation's thread holds now, minus what
+    ///   it held when the evaluation started. Freed memory is refunded.
+    /// - Otherwise the limit is **cumulative**: every checked size adds up, and frees are
+    ///   ignored. This also roughly bounds the total work of an evaluation.
     ///
-    /// Disabling the limit does not make evaluation infallible: allocations are still
-    /// reserved with `try_reserve`, so a request the system refuses becomes
-    /// [`Error::AllocationFailed`] instead of aborting the process. (Operating systems that
-    /// overcommit memory may accept requests they cannot honour, which is what the limit is
-    /// for.)
+    /// Collections are always reserved with `try_reserve`, so with or without the limit, a
+    /// request the system refuses fails with [`Error::AllocationFailed`]. The limit is still
+    /// needed on systems that overcommit memory and accept requests they cannot honour.
     ///
     /// The budget resets at the start of each outermost [`evaluate`](Self::evaluate),
     /// [`evalexpr`](Self::evalexpr), [`format`](Self::format) or function call.
@@ -182,13 +201,14 @@ impl Engine {
         self.max_alloc = max_alloc.into();
         self
     }
-    /// Returns the memory limit, in bytes, of one top-level evaluation (`None` if disabled).
+    /// Returns the memory limit, in bytes, of one top-level evaluation, or `None` when
+    /// disabled.
     pub fn get_max_alloc(&self) -> Option<usize> {
         self.max_alloc
     }
-    /// Returns the memory, in bytes, that the current (or last) top-level evaluation is
-    /// using, measured the same way as the limit: live bytes with the tracking allocator,
-    /// bytes charged so far without it.
+    /// Returns the memory used by the current or last top-level evaluation, in bytes,
+    /// measured like the limit: live bytes with the tracking allocator, charged bytes
+    /// otherwise.
     pub fn allocated(&self) -> usize {
         match (self.alloc_base, crate::tracking::live_bytes()) {
             // Freeing memory that existed before the evaluation can push the live count
@@ -198,9 +218,9 @@ impl Engine {
         }
     }
 
-    /// Sets the step limit of one top-level evaluation, or disables it with `None`.
-    /// There is no limit by default; [`DEFAULT_MAX_STEPS`](Self::DEFAULT_MAX_STEPS) is a
-    /// reasonable one for formulas written by users.
+    /// Sets the step limit of one top-level evaluation, or disables it with `None`. The
+    /// limit starts disabled; [`DEFAULT_MAX_STEPS`](Self::DEFAULT_MAX_STEPS) suits formulas
+    /// written by users.
     ///
     /// ```
     /// # use formulas::Engine;
@@ -208,34 +228,32 @@ impl Engine {
     /// let unlimited = Engine::new(None).with_max_steps(None);
     /// ```
     ///
-    /// The memory limit cannot stop a formula that runs for a long time in little memory,
-    /// for example deep recursion that branches at every level, or (with the tracking
-    /// allocator) a fold that keeps replacing one value with another. The step limit does:
-    /// evaluating any expression node costs one step, entering any function costs one, and
-    /// a builtin that loops internally (like rolling dice) costs one per iteration. Past
-    /// the limit, evaluation fails with [`Error::StepLimit`].
+    /// The step limit bounds time, as the memory limit bounds space: it stops recursion that
+    /// branches at every level, or a fold that keeps replacing one value with another. Each
+    /// expression node evaluated costs one step, each function entered costs one, and a
+    /// built-in that loops (such as rolling dice) costs one per iteration. Past the limit,
+    /// evaluation fails with [`Error::StepLimit`].
     ///
-    /// Like the memory limit, the count resets at the start of each outermost evaluation.
+    /// The count resets at the start of each outermost evaluation.
     ///
-    /// Known gap: work done inside a single builtin over an existing value is not counted
-    /// element by element. Comparing two deeply nested values that share their contents,
-    /// for example, can take long without taking steps. Such values are bounded by the
-    /// memory limit only when something copies them.
+    /// Known gap: a built-in that walks an existing value, such as comparing two deeply nested
+    /// values that share their contents, costs one step in total. Such values are bounded by
+    /// the memory limit only when something copies them.
     pub fn with_max_steps(mut self, max_steps: impl Into<Option<u64>>) -> Self {
         self.max_steps = max_steps.into();
         self
     }
-    /// Returns the step limit of one top-level evaluation (`None` if disabled).
+    /// Returns the step limit of one top-level evaluation, or `None` when disabled.
     pub fn get_max_steps(&self) -> Option<u64> {
         self.max_steps
     }
-    /// Returns the steps taken by the current (or last) top-level evaluation.
+    /// Returns the steps taken by the current or last top-level evaluation.
     pub fn steps(&self) -> u64 {
         self.steps
     }
 
-    /// Runs `operation` as part of the current evaluation, starting fresh budgets when no
-    /// evaluation is in progress.
+    /// Runs `operation` as part of the current evaluation, or as a new top-level evaluation
+    /// with fresh budgets when none is running.
     fn scoped<T>(&mut self, operation: impl FnOnce(&mut Self) -> T) -> T {
         if self.scope_depth == 0 {
             self.alloc_used = 0;
@@ -257,16 +275,16 @@ impl Engine {
         result
     }
 
-    /// Checks that `bytes` more can be allocated within the evaluation's memory limit.
+    /// Checks that `bytes` more fit within the evaluation's memory limit, and charges them.
     ///
-    /// Host builtins that build large values should call this (or
-    /// [`try_vec`](Self::try_vec)) with the size they are about to allocate, before
-    /// allocating it. With the limit disabled this always succeeds.
+    /// Host built-ins that build large values call this, or [`try_vec`](Self::try_vec), with
+    /// the size they are about to allocate, before allocating it. With the limit disabled it
+    /// always succeeds.
     ///
     /// # Errors
     ///
-    /// Returns [`Error::AllocationLimit`] when the allocation would exceed the limit;
-    /// nothing is charged then.
+    /// [`Error::AllocationLimit`] when the allocation would exceed the limit; nothing is
+    /// charged then.
     pub fn charge_alloc(&mut self, bytes: usize) -> Result<()> {
         let Some(limit) = self.max_alloc else {
             return Ok(());
@@ -284,15 +302,15 @@ impl Engine {
         Ok(())
     }
 
-    /// Counts `count` steps of work against the evaluation's step limit.
+    /// Counts `count` steps against the evaluation's step limit.
     ///
-    /// Host builtins that loop many times without evaluating formula code should call
-    /// this, for example once per element processed. With the limit disabled this always
-    /// succeeds (the count is still kept for [`steps`](Self::steps)).
+    /// Host built-ins that loop many times without evaluating formula code call this, for
+    /// example once per element processed. With the limit disabled it always succeeds, and
+    /// still counts for [`steps`](Self::steps).
     ///
     /// # Errors
     ///
-    /// Returns [`Error::StepLimit`] once the evaluation has taken more steps than allowed.
+    /// [`Error::StepLimit`] once the evaluation has taken more steps than allowed.
     pub fn charge_steps(&mut self, count: u64) -> Result<()> {
         self.steps = self.steps.saturating_add(count);
         match self.max_steps {
@@ -301,21 +319,21 @@ impl Engine {
         }
     }
 
-    /// Checks `count` values of type `T` against the memory limit.
+    /// Charges `count` values of type `T` against the memory limit, like
+    /// [`charge_alloc`](Self::charge_alloc).
     pub fn charge_items<T>(&mut self, count: usize) -> Result<()> {
         // An overflowing size can never fit, so treat it as "everything".
         let bytes = count.saturating_mul(size_of::<T>().max(1));
         self.charge_alloc(bytes)
     }
 
-    /// Returns an empty vector with room for `capacity` values, checked against the
-    /// memory limit.
+    /// Returns an empty vector with room for `capacity` values, charged against the memory
+    /// limit.
     ///
     /// # Errors
     ///
-    /// Returns [`Error::AllocationLimit`] when over the limit, or [`Error::AllocationFailed`]
-    /// when the system allocator refuses the reservation (this can happen even with the
-    /// limit disabled).
+    /// [`Error::AllocationLimit`] past the limit, or [`Error::AllocationFailed`] when the system
+    /// allocator refuses the reservation, which can happen with the limit disabled too.
     pub fn try_vec<T>(&mut self, capacity: usize) -> Result<Vec<T>> {
         if !self.allow_alloc {
             return Err(Error::ForbiddenAllocation(Some("Attempted to allocate a vector when allocations are not allowed")));
@@ -328,7 +346,8 @@ impl Engine {
         Ok(values)
     }
 
-    /// Returns an empty string with room for `capacity` bytes, checked against the limit.
+    /// Returns an empty string with room for `capacity` bytes, charged against the memory
+    /// limit. Fails like [`try_vec`](Self::try_vec).
     pub fn try_string(&mut self, capacity: usize) -> Result<String> {
         if !self.allow_alloc {
             return Err(Error::ForbiddenAllocation(Some("Attempted to allocate a string when allocations are not allowed")));
@@ -340,7 +359,8 @@ impl Engine {
         Ok(text)
     }
 
-    /// Returns an empty dictionary with room for `capacity` entries, checked against the limit.
+    /// Returns an empty dictionary with room for `capacity` entries, charged against the
+    /// memory limit. Fails like [`try_vec`](Self::try_vec).
     pub fn try_map(&mut self, capacity: usize) -> Result<IndexMap<Key, Value>> {
         if !self.allow_alloc {
             return Err(Error::ForbiddenAllocation(Some("Attempted to allocate a map when allocations are not allowed")));
@@ -354,7 +374,8 @@ impl Engine {
         Ok(map)
     }
 
-    /// Checks one more element pushed into a growing vector, then reserves room for it.
+    /// Charges one more element of a growing vector against the memory limit, then reserves
+    /// room for it. Fails like [`try_vec`](Self::try_vec).
     pub fn grow<T>(&mut self, values: &mut Vec<T>) -> Result<()> {
         if !self.allow_alloc {
             return Err(Error::ForbiddenAllocation(Some("Attempted to grow a vector when allocations are not allowed")));
@@ -365,13 +386,13 @@ impl Engine {
         })
     }
 
-    /// Checks the text that converting `value` to a string would produce against the
+    /// Charges the text that converting `value` to a string would produce against the
     /// memory limit, and returns its estimated length.
     ///
-    /// Values share their contents, so a small value can stand for an enormous text.
-    /// The walk stops as soon as the estimate exceeds what is left under the limit, so it
-    /// never does more work than the text it guards against. With the limit disabled
-    /// the walk is still bounded, by the largest string Rust can allocate.
+    /// Values share their contents, so a small value can stand for an enormous text. The walk
+    /// stops as soon as the estimate exceeds what is left under the limit, so its work is
+    /// bounded by the text it guards against. With the limit disabled, the walk is bounded by
+    /// the largest string Rust can allocate.
     pub fn charge_text(&mut self, value: &Value) -> Result<usize> {
         let remaining = match self.max_alloc {
             Some(limit) => limit.saturating_sub(self.allocated()),
@@ -382,7 +403,8 @@ impl Engine {
         Ok(estimate)
     }
 
-    /// Sets the list of variable names to ignore when capturing the environment for closures.
+    /// Sets names that closures leave uncaptured: a closure looks them up when it runs, as it
+    /// does globals.
     pub fn with_capture_ignore(
         self,
         capture_ignore: Arc<[Arc<str>]>,
@@ -393,7 +415,8 @@ impl Engine {
         }
     }
 
-    /// Bounds nested function calls and restores the stack after success or an engine error.
+    /// Runs `operation` as one function call: checks the call-depth limit, and restores the
+    /// call stack whether `operation` succeeds or fails.
     pub(crate) fn with_call_frame(
         &mut self,
         name: CallName,
@@ -437,21 +460,26 @@ impl Engine {
         self.call_stack.pop();
         result
     }
-    /// Returns a pseudorandom floating-point percentage in the half-open range `0.0..100.0`.
+    /// Returns a pseudorandom percentage in `0.0..100.0`.
     pub fn random_percent(&mut self) -> f64 {
         self.rng.random_range(0.0..=100.0)
     }
-    /// Returns a pseudorandom d20 result in the inclusive range `1..=20`.
+    /// Returns a pseudorandom d20 roll in `1..=20`.
     pub fn d20(&mut self) -> i64 {
         self.rng.random_range(1..=20)
     }
-    /// Parses `expression` and evaluates it against `env`.
+    /// Parses `expression` and evaluates it against `env`, with the engine globals as the
+    /// outermost scope.
     ///
-    /// An optional outer `${...}` wrapper is stripped before parsing.
+    /// The source may be wrapped in `${...}`, and variables may be written `$name`. Each call
+    /// parses the source again; to evaluate the same formula many times, parse it once with
+    /// [`compile_expr`](crate::compile_expr) and use [`evalexpr`](Self::evalexpr).
     ///
     /// # Errors
     ///
-    /// Returns contextual tokenizer, parser, lookup, type, arithmetic, or evaluation errors.
+    /// Any lexical, syntax or evaluation error, wrapped in context naming the formula.
+    /// [`Error::ForbiddenAllocation`] when the engine forbids allocations, since parsing
+    /// allocates.
     pub fn evaluate(&mut self, expression: &str, env: &Env) -> Result<Value> {
         if !self.allow_alloc {
             return Err(Error::ForbiddenAllocation(Some("Attempted to compile a formula when allocations are not allowed")));
@@ -479,13 +507,19 @@ impl Engine {
             .evaluate_ast(&ast, &env)
             .with_context(|| format!("Error in formula '{expression}'"))
     }
-    /// Resolves one [`EvalValue`] against `env`.
+    /// Resolves a host value that may hold a formula.
     ///
-    /// A string consisting entirely of `${...}` preserves the evaluated type; other strings are formatted as text. Non-string values are cloned unchanged. Formula-looking strings produced by evaluation are not recursively resolved.
+    /// - A string that is entirely one `${...}` formula evaluates to the formula's value, of
+    ///   any type.
+    /// - Any other string is formatted with [`format`](Self::format), and the result is a
+    ///   string.
+    /// - Other values are returned as they are.
+    ///
+    /// Resolution happens once: text that a formula produces is returned as is.
     ///
     /// # Errors
     ///
-    /// Propagates formatting or formula evaluation errors.
+    /// Propagates formatting and evaluation errors.
     pub fn resolve(&mut self, value: &Value, env: &Env) -> Result<Value> {
         match value {
             Value::String(text) => {
@@ -498,11 +532,12 @@ impl Engine {
             _ => Ok(value.clone()),
         }
     }
-    /// Resolves `value` once and converts the result to an integer.
+    /// Resolves `value` with [`resolve`](Self::resolve) and converts the result with
+    /// [`Value::to_i64`].
     ///
     /// # Errors
     ///
-    /// Returns an error when formula evaluation fails or the resolved value is not integer-compatible.
+    /// Fails when evaluation fails or the result has no integer reading.
     pub fn resolve_int(&mut self, value: &Value, env: &Env) -> Result<i64> {
         let resolved = self
             .resolve(value, env)
@@ -511,11 +546,12 @@ impl Engine {
             .to_i64()
             .with_context(|| format!("Resolution produced {}", resolved.diagnostic()))
     }
-    /// Resolves `value` once and converts the result to a floating-point number.
+    /// Resolves `value` with [`resolve`](Self::resolve) and converts the result with
+    /// [`Value::to_f64`].
     ///
     /// # Errors
     ///
-    /// Returns an error when formula evaluation fails or the resolved value is not numeric.
+    /// Fails when evaluation fails or the result is not numeric.
     pub fn resolve_float(&mut self, value: &Value, env: &Env) -> Result<f64> {
         let resolved = self
             .resolve(value, env)
@@ -524,126 +560,117 @@ impl Engine {
             .to_f64()
             .with_context(|| format!("Resolution produced {}", resolved.diagnostic()))
     }
-    /// Resolves `value` once and returns its formula-language truthiness.
+    /// Resolves `value` with [`resolve`](Self::resolve) and returns the result's truthiness.
     ///
     /// # Errors
     ///
-    /// Propagates formula evaluation errors.
+    /// Propagates evaluation errors.
     pub fn resolve_bool(&mut self, value: &Value, env: &Env) -> Result<bool> {
         let resolved = self.resolve(value, env)?;
         Ok(resolved.truthy())
     }
-    /// Expands `${...}` expressions and `$variable` substitutions embedded in display text.
+    /// Expands the substitutions in `text`:
     ///
-    /// Each discovered expression is evaluated once; formula-looking text produced by an expression is not recursively expanded during the same call.
+    /// - `${expression}` becomes its value as text ([`Value::display_raw`]): a string appears
+    ///   bare, and strings inside lists and dictionaries keep their quotes;
+    /// - `$name` becomes the variable's value, written the same way, or the type name when
+    ///   `name` is a type; an unknown name stays as written;
+    /// - `$$` becomes `$`;
+    /// - an unterminated `${` and a lone `$` stay as written.
+    ///
+    /// Each expression is evaluated once, and text it produces is inserted as is. Text without
+    /// substitutions is returned as the same `Arc`, without allocating.
     ///
     /// # Errors
     ///
-    /// Returns an error for malformed substitutions or formula evaluation failures.
+    /// Fails when an expression is malformed or its evaluation fails.
     pub fn format(&mut self, text: Arc<str>, env: &Env) -> Result<Arc<str>> {
         self.scoped(|engine| engine.format_inner(text, env))
     }
 
     /// The body of [`format`](Self::format), run inside the evaluation scope.
     ///
-    /// Scans `text` once, left to right:
-    /// - `$$` becomes a literal `$`;
-    /// - `${expression}` is evaluated and replaced by the result's [`Display`](std::fmt::Display)
-    ///   form, so strings appear in double quotes (use `fmt` or [`EvalValue::display`] for bare
-    ///   text);
-    /// - `$name` is replaced by the variable's `Display` form, or by the type name when `name` is
-    ///   a type; an unknown name is left as written;
-    /// - an unterminated `${` and a lone `$` are copied unchanged.
-    ///
-    /// Returns the original `Arc` when nothing was substituted, so plain text costs no allocation.
+    /// Walks the pieces of [`fmt_pieces`]. The output string is allocated at the first
+    /// substitution, holding the text before it; text without substitutions is returned as
+    /// is.
     fn format_inner(&mut self, text: Arc<str>, env: &Env) -> Result<Arc<str>> {
-        let chars: Vec<char> = text.chars().collect();
-        let mut output = String::new();
-        let mut index = 0;
-
         let globals = self.globals.clone();
         let env = &env.clone().with_parent(&globals);
+        let mut output: Option<String> = None;
+        let mut position = 0;
 
-        while index < chars.len() {
-            if chars[index] != '$' {
-                output.push(chars[index]);
-                index += 1;
-                continue;
+        for piece in fmt_pieces(&text) {
+            let start = position;
+            let replacement: Option<Cow<'_, str>> = match piece {
+                FmtPiece::Text(literal) => {
+                    position += literal.len();
+                    None
+                }
+                FmtPiece::Unclosed => {
+                    position += 1;
+                    None
+                }
+                FmtPiece::Dollar => {
+                    position += 2;
+                    Some(Cow::Borrowed("$"))
+                }
+                FmtPiece::Formula(expression) => {
+                    position += expression.len() + 3;
+                    let value = self.evaluate(expression, env)?;
+                    self.charge_text(&value)?;
+                    Some(Cow::Owned(value.display_raw()))
+                }
+                FmtPiece::Name(name) => {
+                    position += name.len() + 1;
+                    if name == "_" {
+                        return Err(Error::InvalidJoker);
+                    }
+                    if let Some(value_type) = Type::from_name(name) {
+                        Some(Cow::Owned(value_type.to_string()))
+                    } else {
+                        env.get(name).map(|value| Cow::Owned(value.display_raw()))
+                    }
+                }
+            };
+            match (replacement, output.as_mut()) {
+                // Verbatim text before the first substitution stays in `text`.
+                (None, None) => {}
+                (None, Some(output)) => output.push_str(&text[start..position]),
+                (Some(replacement), output_slot) => {
+                    let output = match output_slot {
+                        Some(output) => output,
+                        None => output.insert(text[..start].to_owned()),
+                    };
+                    output.try_reserve(replacement.len()).map_err(|_| Error::AllocationFailed {
+                        requested: output.len().saturating_add(replacement.len()),
+                    })?;
+                    output.push_str(&replacement);
+                }
             }
-
-            if chars.get(index + 1) == Some(&'$') {
-                output.push('$');
-                index += 2;
-                continue;
-            }
-
-            if chars.get(index + 1) == Some(&'{') {
-                let Some(end) = find_formula_end(&chars, index + 2) else {
-                    output.push('$');
-                    index += 1;
-                    continue;
-                };
-                let expression: String = chars[index + 2..end].iter().collect();
-                let value = self.evaluate(&expression, env)?;
-                self.charge_text(&value)?;
-                let text = value.display_raw();
-                output.try_reserve(text.len()).map_err(|_| Error::AllocationFailed {
-                    requested: output.len().saturating_add(text.len()),
-                })?;
-                output.push_str(&text);
-                index = end + 1;
-                continue;
-            }
-
-            let mut end = index + 1;
-            while end < chars.len() && is_word(chars[end]) {
-                end += 1;
-            }
-            if end == index + 1 {
-                output.push('$');
-                index += 1;
-                continue;
-            }
-
-            let name: String = chars[index + 1..end].iter().collect();
-            if name == "_" {
-                return Err(Error::InvalidJoker);
-            }
-            if let Some(value_type) = Type::from_name(&name) {
-                output.push_str(&value_type.to_string());
-            } else if let Some(value) = env.get(&name) {
-                output.push_str(&value.display_raw());
-            } else {
-                output.push('$');
-                output.push_str(&name);
-            }
-            index = end;
         }
 
-        if output == text.as_ref() {
-            return Ok(text);
-        }
-        Ok(Arc::from(output))
+        Ok(output.map_or(text, Arc::from))
     }
-    /// Turns `value` into user-facing text: a function is first called with no arguments
-    /// (see [`resolve_formula`](Self::resolve_formula)), then the result is rendered with
-    /// [`EvalValue::display`], so strings appear without quotes.
+    /// Turns `value` into text for an end user: a function is first called with no
+    /// arguments (see [`resolve_formula`](Self::resolve_formula)), then the result is rendered
+    /// with [`Value::display`], so strings appear without quotes.
     ///
     /// # Errors
     ///
-    /// Propagates errors from calling the function.
+    /// Propagates errors from the call.
     pub fn fmt_value(&mut self, value: &Value, env: &Env) -> Result<Arc<str>> {
         Ok(self.resolve_formula(value, env)?.display_raw().into())
     }
-    /// Evaluates a stored formula: a function value is called with no arguments and its
-    /// result returned; any other value is returned unchanged.
+    /// Evaluates a stored formula: a function is called with no arguments and its result
+    /// returned; any other value is returned as it is.
     ///
-    /// This is how a host stores a formula as a value (for example `fn -> 2d6 + bonus`) and
-    /// evaluates it later. Unlike [`resolve`](Self::resolve), strings are *not* evaluated.
+    /// A host stores a formula as a value (for example `fn -> 2d6 + bonus`) and evaluates it
+    /// later with this method. Strings are returned as they are; use
+    /// [`resolve`](Self::resolve) to evaluate formula strings.
     ///
     /// # Errors
     ///
-    /// Propagates errors from calling the function.
+    /// Propagates errors from the call.
     pub fn resolve_formula(&mut self, value: &Value, env: &Env) -> Result<Value> {
         match value {
             Value::Func(_) => {
@@ -655,12 +682,12 @@ impl Engine {
         }
     }
     /// Resolves `value` with [`resolve_formula`](Self::resolve_formula) and converts the
-    /// result to an integer with [`EvalValue::to_i64`] (floats are truncated; booleans and
-    /// numeric strings are accepted).
+    /// result with [`Value::to_i64`]: floats are truncated; booleans and numeric strings are
+    /// accepted.
     ///
     /// # Errors
     ///
-    /// Fails when calling the function fails or the result is not integer-compatible.
+    /// Fails when the call fails or the result has no integer reading.
     pub fn resolve_formula_int(&mut self, value: &Value, env: &Env) -> Result<i64> {
         let resolved = self
             .resolve_formula(value, env)
@@ -669,13 +696,12 @@ impl Engine {
             .to_i64()
             .with_context(|| format!("The formula produced {}", resolved.diagnostic()))
     }
-    /// Resolves `value` with [`resolve_formula`](Self::resolve_formula) and converts the result
-    /// to a float with [`EvalValue::to_f64`] (integers, booleans and numeric strings are
-    /// accepted).
+    /// Resolves `value` with [`resolve_formula`](Self::resolve_formula) and converts the
+    /// result with [`Value::to_f64`]: integers, booleans and numeric strings are accepted.
     ///
     /// # Errors
     ///
-    /// Fails when calling the function fails or the result is not numeric.
+    /// Fails when the call fails or the result is not numeric.
     pub fn resolve_formula_float(&mut self, value: &Value, env: &Env) -> Result<f64> {
         let resolved = self
             .resolve_formula(value, env)
@@ -684,20 +710,21 @@ impl Engine {
             .to_f64()
             .with_context(|| format!("The formula produced {}", resolved.diagnostic()))
     }
-    /// Resolves `value` with [`resolve_formula`](Self::resolve_formula) and returns the result's
-    /// truthiness.
+    /// Resolves `value` with [`resolve_formula`](Self::resolve_formula) and returns the
+    /// result's truthiness.
     ///
     /// # Errors
     ///
-    /// Propagates errors from calling the function.
+    /// Propagates errors from the call.
     pub fn resolve_formula_bool(&mut self, value: &Value, env: &Env) -> Result<bool> {
         Ok(self.resolve_formula(value, env)?.truthy())
     }
 
-    /// Creates a lexical closure by copying only the free values used by its body.
+    /// Creates a closure that copies the local values its body references.
     ///
-    /// Engine globals stay dynamic. Local bindings are captured even when their
-    /// values equal a global; capture depends on the binding's origin, never value equality.
+    /// Engine globals and [`capture_ignore`](Self::with_capture_ignore) names stay dynamic.
+    /// Capture depends on where a binding comes from: a local binding is captured even when its
+    /// value equals a global's.
     fn close_function(&self, function: &UserFunction, env: &Env) -> Closure {
         let mut captures = IndexMap::new();
         for name in function.free_variables() {
@@ -1041,12 +1068,21 @@ impl Engine {
         }
     }
 
-    /// Evaluates an expression in the given environment, using the engine's globals as the parent environment.
+    /// Evaluates a parsed expression against `env`, with the engine globals as the
+    /// outermost scope.
+    ///
+    /// Parse once with [`compile_expr`](crate::compile_expr) or [`Parser`](crate::Parser), then
+    /// call this as often as needed.
+    ///
+    /// # Errors
+    ///
+    /// Any evaluation error.
     pub fn evalexpr(&mut self, expression: &Expr, env: &Env) -> Result<Value> {
         let globals = self.globals.clone();
         self.scoped(|engine| engine.evaluate_ast(expression, &env.clone().with_parent(&globals)))
     }
-    /// Evaluates an expression in the given environment without allowing any allocations.
+    /// Like [`evalexpr`](Self::evalexpr), with allocations forbidden for this call: the first
+    /// operation that needs the heap fails with [`Error::ForbiddenAllocation`].
     pub fn evalexpr_noalloc(&mut self, expression: &Expr, env: &Env) -> Result<Value> {
         let old = self.allow_alloc;
         self.allow_alloc = false;
@@ -1055,7 +1091,8 @@ impl Engine {
         result
     }
 
-    /// Calls a stored member or registered method with the correct receiver semantics.
+    /// Calls a dictionary member or a registered method, passing the receiver first to a
+    /// method.
     fn call_member(
         &mut self,
         object: Value,
@@ -1081,9 +1118,8 @@ impl Engine {
     
     /// Evaluates one user-defined function in its captured lexical environment.
     ///
-    /// Parameters and `args` have highest priority, followed by captured lexical values,
-    /// engine globals, and unresolved caller bindings. The caller in [`EvalValue::call`]
-    /// enforces the shared function-call depth limit.
+    /// Lookup order: parameters and `args`, then captured values, then engine globals, then the
+    /// caller's bindings. The caller, [`Value::call`], enforces the call-depth limit.
     pub(crate) fn call_user_function(
         &mut self,
         closure: &Closure,
@@ -1298,8 +1334,11 @@ impl Engine {
             .collect()
     }
 
-    /// Finds a builtin function by name in the global environment.
-    /// Returns an error if the builtin is missing or not defined.
+    /// Finds a built-in function by its registered name among the engine globals.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::MissingBuiltin`] when no global built-in has that name.
     pub(crate) fn find_builtin(&self, name: &str) -> Result<Arc<dyn Fn(&[Value], &mut Engine, &Env) -> Result<Value>>> {
         for (_, builtin) in self.globals.iter() {
             if let Value::Func(f) = builtin {

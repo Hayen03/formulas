@@ -1,27 +1,24 @@
-//! Optional live-memory tracking for formula evaluation.
+//! Live-memory tracking for the engine's memory limit.
 //!
-//! By default the engine's memory limit (see
-//! [`FormulaEngine::with_max_alloc`](crate::FormulaEngine::with_max_alloc)) is *cumulative*:
-//! every byte an evaluation asks for is counted, and memory freed during the evaluation is
-//! never given back. That is safe, but a long formula that builds and discards many
-//! temporary values can hit the limit while using very little memory at any one time.
+//! The memory limit (see [`Engine::with_max_alloc`](crate::Engine::with_max_alloc)) is
+//! *cumulative* by default: every byte an evaluation asks for counts, and frees are ignored.
+//! A long formula that builds and discards many temporary values can then reach the limit
+//! while holding little memory at any one time.
 //!
-//! A host that wants freed memory to be refunded installs [`TrackingAllocator`] as its
-//! global allocator:
+//! To count live memory instead, install [`TrackingAllocator`] as the global allocator:
 //!
 //! ```ignore
 //! #[global_allocator]
 //! static ALLOCATOR: formulas::TrackingAllocator = formulas::TrackingAllocator::system();
 //! ```
 //!
-//! The allocator keeps, for each thread, the number of bytes that thread has allocated and
-//! not yet freed. When it is installed, the engine notes that number when an evaluation
-//! starts and measures the evaluation by how far it has grown since. Memory released
-//! during the evaluation is subtracted automatically, and allocations the engine's own
-//! size estimates do not know about (host builtins, parser caches, ...) are counted too.
+//! The allocator keeps, per thread, the number of bytes allocated and not yet freed. The
+//! engine reads it when an evaluation starts and measures the evaluation by its growth
+//! since. Frees are subtracted, and allocations the engine's own estimates miss (host
+//! built-ins, parser buffers, ...) count too.
 //!
-//! Nothing changes for hosts that do not install it: the engine detects that the tracker is
-//! not running and falls back to cumulative accounting.
+//! The engine detects whether the tracker is installed, and uses cumulative accounting
+//! otherwise.
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
@@ -39,17 +36,18 @@ thread_local! {
     static LIVE_BYTES: Cell<isize> = const { Cell::new(0) };
 }
 
-/// Set by the first allocation that goes through a [`TrackingAllocator`]. Because every
-/// Rust program allocates before `main`, this is reliably `true` by the time a formula is
-/// evaluated if, and only if, the tracker is the global allocator.
+/// Set by the first allocation through a [`TrackingAllocator`]. Every Rust program
+/// allocates before `main`, so by the time a formula runs this is `true` exactly when the
+/// tracker is the global allocator.
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 
-/// A global allocator that counts the bytes each thread currently holds, so the formula
-/// engine can measure an evaluation's live memory instead of its cumulative allocations.
+/// A global allocator that counts the bytes each thread holds, so the engine can measure
+/// an evaluation's live memory.
 ///
 /// It forwards every request to an inner allocator `A` (the system allocator by default)
-/// and only adds a thread-local counter update to each call. See the
-/// [module documentation](self) for how the engine uses it.
+/// and adds one thread-local counter update to each call. The engine reads the count when
+/// an evaluation starts and measures the evaluation by its growth since; see
+/// [`Engine::with_max_alloc`](crate::Engine::with_max_alloc).
 ///
 /// ```ignore
 /// // With the system allocator:
@@ -81,8 +79,8 @@ impl<A> TrackingAllocator<A> {
 
 /// Adds `delta` bytes to the calling thread's live count.
 ///
-/// `try_with` instead of `with`: during thread teardown the slot may already be gone, and
-/// an allocator must never panic. Missing a few bytes at thread exit is harmless.
+/// Uses `try_with`: during thread teardown the slot may be gone, and an allocator must never
+/// panic. Missing a few bytes at thread exit is harmless.
 #[inline]
 fn record(delta: isize) {
     let _ = LIVE_BYTES.try_with(|live| live.set(live.get().wrapping_add(delta)));
@@ -138,14 +136,14 @@ unsafe impl<A: GlobalAlloc> GlobalAlloc for TrackingAllocator<A> {
     }
 }
 
-/// Returns `true` when a [`TrackingAllocator`] is the program's global allocator, i.e.
-/// when the engine can measure live memory rather than cumulative allocations.
+/// Returns `true` when a [`TrackingAllocator`] is the program's global allocator, that is
+/// when the engine measures live memory. Exported as `tracking_active`.
 pub fn is_active() -> bool {
     ACTIVE.load(Ordering::Relaxed)
 }
 
-/// The calling thread's current live-byte count, or `None` when the tracker is not
-/// installed. Only the difference between two readings on the same thread is meaningful.
+/// The calling thread's live-byte count, or `None` without the tracker. Only the
+/// difference between two readings on the same thread is meaningful.
 pub(crate) fn live_bytes() -> Option<isize> {
     if is_active() {
         LIVE_BYTES.try_with(Cell::get).ok()

@@ -42,14 +42,18 @@ impl From<i64> for Index {
     }
 }
 
-/// Abstract syntax tree node for a parsed formula expression.
+/// A node of a parsed formula.
+///
+/// Build one with [`compile_expr`](crate::compile_expr) or [`Parser`](crate::Parser), and
+/// evaluate it with [`Engine::evalexpr`](crate::Engine::evalexpr). `Display` writes it back
+/// as formula source.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Expr {
     /// A constant: number, string, boolean, `null`, or a value folded in by the host.
     Literal(Value),
     /// A name looked up in the environment when evaluated.
     Variable(Arc<str>),
-    /// Anonymous user-defined function created by `fn ... -> ...`.
+    /// An anonymous function, `fn ... -> ...`.
     Function(UserFunction),
     /// `let pattern = value, ... for body`: evaluates each binding in order (later bindings
     /// see earlier ones), then the body in the extended scope.
@@ -88,7 +92,7 @@ pub enum Expr {
     /// A call, `callee(arguments...)`. When the callee is a method looked up with `.`
     /// (`list.map(f)`), the receiver is passed as the first argument.
     Call(Arc<Expr>, Arc<[Expr]>),
-    /// Member access with a dot, `value.member`. See [`EvalValue::get_member`].
+    /// Member access with a dot, `value.member`. See [`Value::get_member`](crate::Value::get_member).
     Get(Arc<Expr>, Index),
     /// Indexing with brackets, `value[expression]`: list and string positions (negative ones
     /// count from the end) or dictionary keys of any type.
@@ -101,21 +105,20 @@ pub enum Expr {
         step: Option<Arc<Expr>>,
     },
     /// `_` in expression position: a placeholder that [`Expr::replace_joker`] substitutes.
-    /// Evaluating it directly is an error ([`Error::InvalidJoker`]).
+    /// Evaluating it directly is an error ([`Error::InvalidJoker`](crate::Error::InvalidJoker)).
     Joker,
 }
 
-/// Serde-friendly representation of member access keys, used in [`ExprSerializer::Get`].
-/// Can be either an integer index or a string member name.
+/// Serde-friendly form of a dot member, used in [`ExprSerializer::Get`]: an integer
+/// index or a member name.
 #[derive(Debug, Clone, Serialize)]
 pub enum AccessSerializer {
     Index(i64),
     Member(String),
 }
 
-/// Also accepts the format saved before `AccessSerializer` existed, where the member was
-/// a plain string. The parser only produces numeric members for `value.0`, so a string of
-/// digits there always meant an index.
+/// Also reads the earlier format, where the member is a plain string. The parser makes
+/// numeric members only for `value.0`, so a string of digits there is an index.
 impl<'de> Deserialize<'de> for AccessSerializer {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         #[derive(Deserialize)]
@@ -141,15 +144,15 @@ impl<'de> Deserialize<'de> for AccessSerializer {
 }
 
 /// Serde-friendly mirror of [`Expr`], used to save parsed formulas (for example closures
-/// stored in a value) and load them back without reparsing.
+/// held in a value) and load them without parsing again.
 ///
-/// Shared `Arc` children become boxes, and literals use [`EvalValueSerializer`]. Each
-/// variant has the same meaning as the [`Expr`] variant of the same name.
+/// Shared `Arc` children become boxes, and literals use [`ValueSerializer`](crate::ValueSerializer).
+/// Each variant means the same as the [`Expr`] variant of the same name.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum ExprSerializer {
     Literal(ValueSerializer),
     Variable(String),
-    /// Anonymous user-defined function created by `fn ... -> ...`.
+    /// An anonymous function, `fn ... -> ...`.
     Function(FormulaFunctionSerializer),
     Let {
         bindings: Box<[(BindingPattern, ExprSerializer)]>,
@@ -259,11 +262,12 @@ impl From<&Expr> for ExprSerializer {
         }
     }
 }
-/// Rebuilds an expression tree. A variable named `_` is restored as [`Expr::Joker`].
+/// Rebuilds an expression tree. A variable named `_` becomes [`Expr::Joker`].
 ///
 /// # Errors
 ///
-/// Fails when a literal contains a built-in function that is no longer registered.
+/// Fails when a literal holds a value that cannot be rebuilt (see
+/// [`ValueSerializer`](crate::ValueSerializer)).
 impl TryFrom<ExprSerializer> for Expr {
     type Error = crate::err::Error;
     fn try_from(value: ExprSerializer) -> Result<Self, Self::Error> {
@@ -348,7 +352,8 @@ impl TryFrom<ExprSerializer> for Expr {
     }
 }
 
-/// Stores the shared loop clause used by list and dictionary comprehensions.
+/// The loop clause shared by list and dictionary comprehensions:
+/// `for targets in iterable if filter`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Comprehension {
     /// The loop variables, `x` or `k, v`, possibly destructuring patterns.
@@ -360,8 +365,7 @@ pub struct Comprehension {
 }
 
 impl Comprehension {
-    /// Returns a new `Comprehension` with all joker expressions replaced by the given `replacement`.
-    /// The replacement is applied recursively to the iterable and filter expressions.
+    /// Returns a copy with every joker in the iterable and filter replaced by `replacement`.
     fn replace_joker(&self, replacement: &Expr) -> ReplaceJokerResult<Self> {
         let new_iterable = self.iterable.replace_joker_inner(replacement);
         let new_filter = self.filter.as_ref().map(|f| f.replace_joker_inner(replacement));
@@ -561,9 +565,9 @@ impl Expr {
         }
     }
 
-    /// Returns a new `Expr` with all joker expressions replaced by the given `replacement`.
-    /// The replacement is applied recursively to all sub-expressions.
-    /// 
+    /// Returns a copy with every joker `_` replaced by `replacement`, in every
+    /// sub-expression, function bodies and comprehension clauses included. Subtrees without a
+    /// joker are shared with `self`.
     pub fn replace_joker(&self, replacement: &Self) -> Self {
         match self.replace_joker_inner(replacement) {
             ReplaceJokerResult::Replaced(expr) => expr,

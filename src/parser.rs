@@ -5,11 +5,11 @@ use std::sync::Arc;
 use crate::env::BindingPattern;
 use crate::err::{Error, LexError, Result, SyntaxError};
 use crate::expr::{Comprehension, Expr, Index};
-use crate::func::{Closure, UserFunction, Function};
-use crate::utils::{fully_wrapped_formula, is_word, quoted_formula_literal_end};
+use crate::func::UserFunction;
+use crate::utils::{fmt_call, fmt_parts, fully_wrapped_formula, is_word, quoted_formula_literal_end, strip_formula_dollars};
 use crate::values::{Type, Value};
 
-/// Lists unary operators supported by the formula language.
+/// The prefix operators of the formula language.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Copy)]
 pub enum UnaryOperator {
     /// `+x`: requires a number and returns it unchanged.
@@ -22,20 +22,20 @@ pub enum UnaryOperator {
     BitwiseNot,
 }
 
-/// Lists binary operators supported by the formula language.
+/// The infix operators of the formula language.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Copy)]
 pub enum BinaryOperator {
-    /// `+`, see [`EvalValue::try_add`].
+    /// `+`, see [`Value::try_add`].
     Add,
-    /// `-`, see [`EvalValue::try_sub`].
+    /// `-`, see [`Value::try_sub`].
     Subtract,
-    /// `*`, see [`EvalValue::try_mul`].
+    /// `*`, see [`Value::try_mul`].
     Multiply,
-    /// `/`, always a float; see [`EvalValue::try_div`].
+    /// `/`, always a float; see [`Value::try_div`].
     Divide,
-    /// `//`, rounded towards negative infinity; see [`EvalValue::try_floor_div`].
+    /// `//`, rounded towards negative infinity; see [`Value::try_floor_div`].
     FloorDivide,
-    /// `%`, see [`EvalValue::try_mod`].
+    /// `%`, see [`Value::try_mod`].
     Modulo,
     /// `**`, right-associative (`2 ** 3 ** 2 == 2 ** 9`).
     Power,
@@ -62,8 +62,8 @@ pub enum BinaryOperator {
     BitXor,
     /// `|` on integers.
     BitOr,
-    /// `and` / `&&`: short-circuits and returns one of its operands (the left one when it is
-    /// falsy, else the right one), not necessarily a boolean.
+    /// `and` / `&&`: short-circuits and returns one of its operands, the left one when it is
+    /// falsy, else the right one.
     And,
     /// `or` / `||`: short-circuits and returns the left operand when it is truthy, else the
     /// right one.
@@ -76,18 +76,18 @@ pub enum BinaryOperator {
     LogicRightShift,
     /// `xor`: logical exclusive or of the operands' truthiness, always a boolean.
     Xor,
-    /// `a ?? b`: `a` unless it is `null`, in which case `b`. Short-circuits, and unlike `or`,
-    /// keeps falsy values such as `0` and `""`.
+    /// `a ?? b`: `a`, or `b` when `a` is `null`. Short-circuits, and keeps falsy values such
+    /// as `0` and `""`, which `or` replaces.
     Coalesce,
-    /// `===`: equal *and* of the same type (`1 === 1.0` is false). See [`EvalValue::strict_eq`].
+    /// `===`: equal *and* of the same type, so `1 === 1.0` is false. See [`Value::strict_eq`].
     StrictEqual,
     /// `!==`, the negation of `===`.
     StrictNotEqual,
 }
 
 impl BinaryOperator {
-    /// Returns the source-language spelling used when an expression is serialized or shown
-    /// in an error context. This must remain total because diagnostics must never panic.
+    /// Returns the operator as written in source, for serialization and error context.
+    /// Total, since diagnostics must never panic.
     pub(crate) fn symbol(self) -> &'static str {
         match self {
             Self::Add => "+",
@@ -121,13 +121,13 @@ impl BinaryOperator {
     }
 }
 
-/// Represents one lexical token emitted by the formula tokenizer.
+/// One lexical token, produced by [`Tokenizer`].
 #[derive(Clone, Debug, PartialEq)]
 pub enum Token {
     /// An integer literal, decimal or with a `0x`, `0o` or `0b` prefix.
     Int(i64),
-    /// A float literal: digits, a dot and more digits (`1.5`). There is no exponent form,
-    /// and both sides of the dot are required.
+    /// A float literal: digits, a dot and more digits, as in `1.5`. Both sides of the dot
+    /// are required, and there is no exponent form.
     Float(f64),
     /// A string literal with its escapes already processed.
     String(String),
@@ -227,14 +227,22 @@ impl std::fmt::Display for Token {
     }
 }
 
-/// Converts a formula source string into a token stream.
+/// Splits formula source into [`Token`]s.
+///
+/// ```
+/// # use formulas::{Parser, Tokenizer};
+/// let tokens = Tokenizer::new("1 + 2").tokenize()?;
+/// let expr = Parser::new(tokens).parse()?;
+/// assert_eq!(expr.to_string(), "(1) + (2)"); // `Display` parenthesizes operands
+/// # Ok::<(), formulas::Error>(())
+/// ```
 pub struct Tokenizer {
     /// The source split into characters, so positions are character offsets.
     chars: Vec<char>,
     /// Offset of the next character to read.
     position: usize,
-    /// Tokens already produced but not yet returned. Dice notation needs it: `2d6` is
-    /// returned as the five tokens of `dice(2, 6)`, one at a time.
+    /// Tokens produced and waiting to be returned. Dice notation needs it: `2d6` is
+    /// returned as the tokens of `dice(2, 6)`, one at a time.
     pending: VecDeque<Token>,
 }
 
@@ -248,7 +256,11 @@ impl Tokenizer {
         }
     }
 
-    /// Tokenizes the complete formula source.
+    /// Tokenizes the whole source. The last token is [`Token::End`].
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Lexical`] at the first character that starts no valid token.
     pub fn tokenize(mut self) -> Result<Vec<Token>> {
         let mut tokens = Vec::new();
         loop {
@@ -427,7 +439,7 @@ impl Tokenizer {
         })
     }
 
-    /// Reads digits after a radix prefix, applying identical validation to `#` and `0x`.
+    /// Reads the digits after a radix prefix, with the same checks for `#` and `0x`.
     fn radix_integer(&mut self, radix: u32, literal_start: usize) -> Result<Token> {
         let digits_start = self.position;
         while self
@@ -534,8 +546,8 @@ impl Tokenizer {
         Ok(Token::Int(Self::parse_integer(&integer_text, start)?))
     }
 
-    /// Parses decimal digits into an `i64`, reporting `position` (the literal's start) on failure,
-    /// which happens when the literal does not fit in 64 bits.
+    /// Parses decimal digits into an `i64`, reporting `position`, the literal's start, when
+    /// the literal exceeds 64 bits.
     fn parse_integer(literal: &str, position: usize) -> Result<i64> {
         literal.parse().map_err(|source| Error::Lexical {
             position, kind: LexError::InvalidInteger { literal: literal.to_owned(), source },
@@ -618,14 +630,14 @@ impl Tokenizer {
     }
 }
 
-/// Builds a formula expression tree from a token stream.
+/// Builds an [`Expr`] from tokens, by recursive descent.
 pub struct Parser {
-    /// Tokens read so far. With an attached tokenizer, more are pulled in on demand.
+    /// Tokens read so far. With an attached tokenizer, more are read on demand.
     pub(crate) tokens: Vec<Token>,
     /// Index of the next token to consume.
     pub(crate) position: usize,
-    /// Source of further tokens when parsing incrementally (see [`parse_next`]); `None` when all
-    /// tokens were supplied up front.
+    /// Source of further tokens when parsing incrementally (see [`parse_next`](crate::parse_next));
+    /// `None` when all tokens were supplied up front.
     pub(crate) tokenizer: Option<Tokenizer>,
     /// For incremental parsing: the source offset just after each token, so the caller learns
     /// where the parsed expression stopped.
@@ -646,7 +658,11 @@ impl Parser {
         }
     }
 
-    /// Parses the complete input into its typed representation.
+    /// Parses the tokens as one complete formula.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Syntax`] when the tokens do not form a formula, or tokens remain after it.
     pub fn parse(mut self) -> Result<Expr> {
         let expression = self.parse_expression()?;
         if !matches!(self.peek(), Token::End) {
@@ -658,15 +674,15 @@ impl Parser {
         Ok(expression)
     }
 
-    /// Parses a complete expression according to formula precedence rules.
+    /// Parses one expression at the lowest precedence level.
     pub(crate) fn parse_expression(&mut self) -> Result<Expr> {
         self.parse_conditional()
     }
 
-    /// Parses `fn x, y -> expression` into an ordinary first-class function value.
+    /// Parses `fn x, y -> body`, or `fn -> body` for a function that reads its arguments
+    /// through `args`.
     ///
-    /// Empty parameter lists are written `fn -> expression`. Named parameters must be
-    /// distinct identifiers and may not reuse formula-language reserved words.
+    /// Parameter names must be distinct, and reserved words are refused.
     fn parse_function(&mut self) -> Result<Expr> {
         let mut parameters = Vec::new();
         let mut names = HashSet::new();
@@ -684,10 +700,7 @@ impl Parser {
         Ok(Expr::Function(UserFunction::new(Some(parameters.into()), Arc::new(body))))
     }
 
-    /// Parses `let x = value, y = value for expression`.
-    ///
-    /// Required fields and variant-specific JSON types are checked immediately. Formula
-    /// strings are preserved for runtime evaluation.
+    /// Parses `let x = value, y = value for body`.
     fn parse_let(&mut self) -> Result<Expr> {
         let mut bindings = Vec::new();
         let mut names = HashSet::new();
@@ -709,7 +722,8 @@ impl Parser {
         })
     }
 
-    /// Parses nested list patterns, allowing rest captures only within a list context.
+    /// Parses a binding pattern: a name, `_`, or a list pattern with nested patterns. Rest
+    /// captures (`*name`, `*_`) are accepted inside a list only.
     fn parse_binding_pattern(
         &mut self,
         names: &mut HashSet<String>,
@@ -775,10 +789,8 @@ impl Parser {
         }
     }
 
-    /// Parses conditional according to formula precedence rules.
-    ///
-    /// Required fields and variant-specific JSON types are checked immediately. Formula
-    /// strings are preserved for runtime evaluation.
+    /// Parses `then if condition else otherwise`, the lowest precedence level. `else` is
+    /// required; the `else` branch may itself be conditional.
     fn parse_conditional(&mut self) -> Result<Expr> {
         let then_expression = self.parse_coalesce()?;
         if self.match_identifier("if") {
@@ -795,7 +807,7 @@ impl Parser {
         }
     }
 
-    /// Null fallback binds below OR and associates to the right.
+    /// Parses `??`, which binds below `or` and associates to the right.
     fn parse_coalesce(&mut self) -> Result<Expr> {
         let left = self.parse_or()?;
         if self.match_token(Token::QuestionQuestion) {
@@ -809,10 +821,7 @@ impl Parser {
         }
     }
 
-    /// Parses or according to formula precedence rules.
-    ///
-    /// Required fields and variant-specific JSON types are checked immediately. Formula
-    /// strings are preserved for runtime evaluation.
+    /// Parses `or` and `||`, left-associative.
     fn parse_or(&mut self) -> Result<Expr> {
         let mut expression = self.parse_xor()?;
         while self.match_identifier("or") || self.match_token(Token::OrOr) {
@@ -825,7 +834,7 @@ impl Parser {
         Ok(expression)
     }
 
-    /// Parses logical XOR between the OR and AND precedence levels.
+    /// Parses `xor`, between `or` and `and`.
     fn parse_xor(&mut self) -> Result<Expr> {
         let mut expression = self.parse_and()?;
         while self.match_identifier("xor") {
@@ -838,10 +847,7 @@ impl Parser {
         Ok(expression)
     }
 
-    /// Parses and according to formula precedence rules.
-    ///
-    /// Required fields and variant-specific JSON types are checked immediately. Formula
-    /// strings are preserved for runtime evaluation.
+    /// Parses `and` and `&&`, left-associative.
     fn parse_and(&mut self) -> Result<Expr> {
         let mut expression = self.parse_not()?;
         while self.match_identifier("and") || self.match_token(Token::AndAnd) {
@@ -854,10 +860,7 @@ impl Parser {
         Ok(expression)
     }
 
-    /// Parses not according to formula precedence rules.
-    ///
-    /// Required fields and variant-specific JSON types are checked immediately. Formula
-    /// strings are preserved for runtime evaluation.
+    /// Parses prefix `not`, which binds below comparisons: `not a == b` is `not (a == b)`.
     fn parse_not(&mut self) -> Result<Expr> {
         if self.match_identifier("not") {
             Ok(Expr::Unary(
@@ -869,10 +872,8 @@ impl Parser {
         }
     }
 
-    /// Parses comparison according to formula precedence rules.
-    ///
-    /// Required fields and variant-specific JSON types are checked immediately. Formula
-    /// strings are preserved for runtime evaluation.
+    /// Parses a comparison or a chain of them (`==`, `!=`, `===`, `!==`, `<`, `<=`, `>`,
+    /// `>=`, `in`, `not in`). `a < b < c` becomes one [`Expr::CompareChain`].
     fn parse_comparison(&mut self) -> Result<Expr> {
         let first = self.parse_bit_or()?;
         let mut comparisons = Vec::new();
@@ -908,10 +909,7 @@ impl Parser {
         }
     }
 
-    /// Parses bitwise OR according to formula precedence rules.
-    ///
-    /// Required fields and variant-specific JSON types are checked immediately. Formula
-    /// strings are preserved for runtime evaluation.
+    /// Parses `|`, left-associative.
     fn parse_bit_or(&mut self) -> Result<Expr> {
         let mut expression = self.parse_bit_xor()?;
         while matches!(self.peek(), Token::Pipe) {
@@ -925,10 +923,7 @@ impl Parser {
         Ok(expression)
     }
 
-    /// Parses bitwise XOR according to formula precedence rules.
-    ///
-    /// Required fields and variant-specific JSON types are checked immediately. Formula
-    /// strings are preserved for runtime evaluation.
+    /// Parses `^`, left-associative.
     fn parse_bit_xor(&mut self) -> Result<Expr> {
         let mut expression = self.parse_bit_and()?;
         while matches!(self.peek(), Token::Caret) {
@@ -942,10 +937,7 @@ impl Parser {
         Ok(expression)
     }
 
-    /// Parses bitwise AND according to formula precedence rules.
-    ///
-    /// Required fields and variant-specific JSON types are checked immediately. Formula
-    /// strings are preserved for runtime evaluation.
+    /// Parses `&`, left-associative.
     fn parse_bit_and(&mut self) -> Result<Expr> {
         let mut expression = self.parse_shift()?;
         while matches!(self.peek(), Token::Ampersand) {
@@ -959,10 +951,7 @@ impl Parser {
         Ok(expression)
     }
 
-    /// Parses bitwise shifts according to formula precedence rules.
-    ///
-    /// Required fields and variant-specific JSON types are checked immediately. Formula
-    /// strings are preserved for runtime evaluation.
+    /// Parses `<<`, `>>` and `>>>`, left-associative.
     fn parse_shift(&mut self) -> Result<Expr> {
         let mut expression = self.parse_sum()?;
         loop {
@@ -985,10 +974,7 @@ impl Parser {
         Ok(expression)
     }
 
-    /// Parses sum according to formula precedence rules.
-    ///
-    /// Required fields and variant-specific JSON types are checked immediately. Formula
-    /// strings are preserved for runtime evaluation.
+    /// Parses `+` and `-`, left-associative.
     fn parse_sum(&mut self) -> Result<Expr> {
         let mut expression = self.parse_term()?;
         loop {
@@ -1010,10 +996,7 @@ impl Parser {
         Ok(expression)
     }
 
-    /// Parses term according to formula precedence rules.
-    ///
-    /// Required fields and variant-specific JSON types are checked immediately. Formula
-    /// strings are preserved for runtime evaluation.
+    /// Parses `*`, `/`, `//` and `%`, left-associative.
     fn parse_term(&mut self) -> Result<Expr> {
         let mut expression = self.parse_unary()?;
         loop {
@@ -1037,10 +1020,7 @@ impl Parser {
         Ok(expression)
     }
 
-    /// Parses unary according to formula precedence rules.
-    ///
-    /// Required fields and variant-specific JSON types are checked immediately. Formula
-    /// strings are preserved for runtime evaluation.
+    /// Parses the prefix operators `-`, `+`, `!` and `~`.
     fn parse_unary(&mut self) -> Result<Expr> {
         match self.peek() {
             Token::Bang => {
@@ -1075,7 +1055,8 @@ impl Parser {
         }
     }
 
-    /// Parses power according to formula precedence rules.
+    /// Parses `**`, which binds tighter than prefix operators on its left (`-2 ** 2` is
+    /// `-(2 ** 2)`) and associates to the right.
     fn parse_power(&mut self) -> Result<Expr> {
         let mut expression = self.parse_postfix()?;
         if matches!(self.peek(), Token::StarStar) {
@@ -1089,8 +1070,8 @@ impl Parser {
         Ok(expression)
     }
 
-    /// Parses postfix according to formula precedence rules.
-    ///
+    /// Parses calls `f(...)`, members `.name` and `.0`, indexing `[i]` and slices
+    /// `[a:b:c]`, applied left to right.
     fn parse_postfix(&mut self) -> Result<Expr> {
         let mut expression = self.parse_primary()?;
         loop {
@@ -1152,10 +1133,8 @@ impl Parser {
         Ok(expression)
     }
 
-    /// Parses primary according to formula precedence rules.
-    ///
-    /// Required fields and variant-specific JSON types are checked immediately. Formula
-    /// strings are preserved for runtime evaluation.
+    /// Parses a literal, a name, a parenthesized expression, a list or dictionary (literal
+    /// or comprehension), `let`, `fn` or `_`.
     fn parse_primary(&mut self) -> Result<Expr> {
         let token_index = self.position;
         match self.advance().clone() {
@@ -1253,10 +1232,8 @@ impl Parser {
         }
     }
 
-    /// Parses the variable binding, iterable, and optional filter of a comprehension.
-    ///
-    /// Required fields and variant-specific JSON types are checked immediately. Formula
-    /// strings are preserved for runtime evaluation.
+    /// Parses the targets, iterable and optional filter of a comprehension:
+    /// `for targets in iterable if filter`.
     fn parse_comprehension_clause(&mut self) -> Result<(Vec<BindingPattern>, Expr, Option<Expr>)> {
         let mut targets = Vec::new();
         let mut names = HashSet::new();
@@ -1297,7 +1274,7 @@ impl Parser {
         self.peek_n(0)
     }
 
-    /// Returns a later token without consuming the stream.
+    /// Returns the token `offset` places ahead without consuming it.
     fn peek_n(&mut self, offset: usize) -> &Token {
         self.fill_tokens(self.position + offset);
         self.tokens
@@ -1305,7 +1282,8 @@ impl Parser {
             .unwrap_or(&Token::End)
     }
 
-    /// Lazily supplies lookahead for source parsing, retaining each token's end.
+    /// Reads tokens up to `position` from the attached tokenizer, recording where each
+    /// ends.
     fn fill_tokens(&mut self, position: usize) {
         while self.tokens.len() <= position {
             let Some(tokenizer) = self.tokenizer.as_mut() else {
@@ -1339,7 +1317,7 @@ impl Parser {
         self.tokens.get(position).unwrap_or(&Token::End)
     }
 
-    /// Consumes an identifier when it matches the requested text.
+    /// Consumes the current token when it is the identifier `expected`.
     fn match_identifier(&mut self, expected: &str) -> bool {
         if matches!(self.peek(), Token::Identifier(value) if value == expected) {
             self.advance();
@@ -1349,7 +1327,7 @@ impl Parser {
         }
     }
 
-    /// Consumes a token when it matches the requested kind.
+    /// Consumes the current token when it equals `expected`.
     fn match_token(&mut self, expected: Token) -> bool {
         if self.peek() == &expected {
             self.advance();
@@ -1359,7 +1337,7 @@ impl Parser {
         }
     }
 
-    /// Consumes an identifier or returns a parser error.
+    /// Consumes the identifier `expected`, or fails with a syntax error.
     fn expect_identifier(&mut self, expected: &str) -> Result<()> {
         if self.match_identifier(expected) {
             Ok(())
@@ -1371,7 +1349,7 @@ impl Parser {
         }
     }
 
-    /// Consumes an expected token or returns a parser error.
+    /// Consumes the token `expected`, or fails with a syntax error.
     fn expect(&mut self, expected: Token) -> Result<()> {
         if self.peek() == &expected {
             self.advance();
@@ -1385,7 +1363,8 @@ impl Parser {
     }
 }
 
-/// Returns whether a formula word cannot be used as a local binding name.
+/// Returns whether `name` is reserved: a keyword, a boolean or null literal, or a type
+/// name. Reserved names cannot be bound.
 pub fn is_reserved_binding(name: &str) -> bool {
     Type::from_name(name).is_some() || matches!(
         name,
@@ -1408,76 +1387,33 @@ pub fn is_reserved_binding(name: &str) -> bool {
     )
 }
 
-/// Compiles a formula format string into an expression delimited with `${...}`. If the string is a full formula, return simply that expression.
-/// If the string is text with spliced expressions, splits it into a list of strings and functions that produce the spliced values, and end with a call to `list.fmt` to format the final output.
+/// Compiles text with substitutions into an expression that produces the formatted
+/// string.
+///
+/// The substitutions are those of [`Engine::format`](crate::Engine::format): `${expression}`
+/// and `$name`, with `$$` for a literal `$`. Text that is entirely one `${...}` formula
+/// compiles to that formula, whose value keeps its type. Other text becomes a call to
+/// `list.fmt` on a list of its literal pieces and of functions, one per substitution.
+///
+/// The result is stricter than `format`: an unknown `$name` fails when evaluated, where
+/// `format` keeps it as written.
+///
+/// # Errors
+///
+/// [`Error::UnclosedFormula`] for a `${` without its `}`, and lexical or syntax errors in
+/// the substitutions.
 pub fn compile_fmt(formula: &str) -> Result<Expr> {
-    if let Some(expr) = fully_wrapped_formula(formula) {
-        let tokens = Tokenizer::new(expr);
-        let parser = Parser::new(tokens.tokenize()?);
-        parser.parse()
-    } else {
-        let mut parts: Vec<Value> = Vec::new();
-        let mut pos = 0;
-        let mut end = 0;
-        let len = formula.chars().count();
-        while pos + end < len {
-            let c = formula.chars().nth(pos+end).unwrap();
-            if c == '$' && formula.chars().nth(pos + end + 1) == Some('{') {
-                if end > 0 {
-                    let slice = formula.chars().skip(pos).take(end).collect::<String>();
-                    parts.push(Value::String(slice.into()));
-                    pos += end;
-                    end = 0;
-                }
-                // Skip the `${`
-                pos += end + 2;
-                // Find the closing `}`
-                let mut brace_count = 1;
-                let start = pos;
-                while pos < len && brace_count > 0 {
-                    let ch = formula.chars().nth(pos).unwrap();
-                    if ch == '{' {
-                        brace_count += 1;
-                    } else if ch == '}' {
-                        brace_count -= 1;
-                    }
-                    pos += 1;
-                }
-                // test if the formula inside `${...}` is incomplete
-                if brace_count > 0 {
-                    return Err(Error::UnclosedFormula)
-                }
-                // build the function from the parsed expression
-                let expr = formula.chars().skip(start).take(pos - start - 1).collect::<String>();
-                let tokens = Tokenizer::new(&expr);
-                let parser = Parser::new(tokens.tokenize()?);
-                let expr = parser.parse()?;
-                let func = UserFunction::new(None, Arc::new(expr));
-                let closure = Closure::without_captures(func);
-                let func = Value::Func(Arc::new(Function::User(closure)));
-                parts.push(func);
-            } else {
-                end += 1;
-            }
-        }
-        if end > 0 {
-            let slice = formula.chars().skip(pos).take(end).collect::<String>();
-            parts.push(Value::String(slice.into()));
-        }
-        // assemble the final expression from the collected parts
-        let list = Value::List(parts.into());
-        Ok(Expr::Call(
-            Arc::new(Expr::Get(
-                Arc::new(Expr::Literal(list)),
-                "fmt".into(),
-            )),
-            Arc::from([]),
-        ))
+    if let Some(expression) = fully_wrapped_formula(formula) {
+        return compile_expr(&strip_formula_dollars(expression));
     }
+    Ok(fmt_call(fmt_parts(formula)?))
 }
 
-/// Compiles a formula string into an abstract syntax tree (`Expr`).
-/// Returns an error if the formula contains syntax errors.
+/// Parses `formula` into an [`Expr`].
+///
+/// # Errors
+///
+/// Lexical and syntax errors.
 pub fn compile_expr(formula: &str) -> Result<Expr> {
     let tokens = Tokenizer::new(formula);
     let parser = Parser::new(tokens.tokenize()?);
