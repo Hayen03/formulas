@@ -3,7 +3,7 @@ use rand::{Rng, RngExt};
 use std::cmp::Ordering;
 use std::sync::Arc;
 
-use crate::{engine::FormulaEngine, err::{ArgumentCount, Error, Result, ResultContext, bail, error}, expr::Expr, func::{FormulaClosure, FormulaFunction, Function}, parser::{BinaryOperator, Parser, Tokenizer, is_reserved_binding}, values::{EvalKey, EvalValue}};
+use crate::{engine::Engine, err::{ArgumentCount, Error, Result, ResultContext, bail, error}, expr::Expr, func::{Closure, UserFunction, Function}, parser::{BinaryOperator, Parser, Tokenizer, is_reserved_binding}, values::{Key, Value}};
 
 /// Checks if the given string is a valid identifier, consisting only of word characters (not starting with a digit) and is non-empty.
 pub fn is_identifier(s: &str) -> bool {
@@ -30,10 +30,10 @@ pub fn is_identifier(s: &str) -> bool {
 /// Lists and dictionaries share their contents, so the text of a small value can be far
 /// larger than its memory. Walking with an explicit stack and an early exit keeps this
 /// check bounded by `limit` and safe for deeply nested values.
-pub(crate) fn text_size_bound(value: &EvalValue, limit: usize) -> usize {
+pub(crate) fn text_size_bound(value: &Value, limit: usize) -> usize {
     // A stack of iterators keeps the walk's own memory proportional to nesting depth.
     let mut total = 0_usize;
-    let mut stack: Vec<Box<dyn Iterator<Item = &EvalValue> + '_>> =
+    let mut stack: Vec<Box<dyn Iterator<Item = &Value> + '_>> =
         vec![Box::new(std::iter::once(value))];
     while let Some(items) = stack.last_mut() {
         let Some(value) = items.next() else {
@@ -41,16 +41,16 @@ pub(crate) fn text_size_bound(value: &EvalValue, limit: usize) -> usize {
             continue;
         };
         let own = match value {
-            EvalValue::String(text) => text.len().saturating_add(2),
-            EvalValue::Array(values) => {
+            Value::String(text) => text.len().saturating_add(2),
+            Value::List(values) => {
                 stack.push(Box::new(values.iter()));
                 values.len().saturating_mul(2).saturating_add(2)
             }
-            EvalValue::Object(entries) => {
+            Value::Dict(entries) => {
                 stack.push(Box::new(entries.iter().flat_map(|(key, value)| [&key.0, value])));
                 entries.len().saturating_mul(4).saturating_add(2)
             }
-            EvalValue::Func(_) | EvalValue::Type(_) => 64,
+            Value::Func(_) | Value::Type(_) => 64,
             _ => 24,
         };
         total = total.saturating_add(own);
@@ -84,7 +84,7 @@ pub(crate) fn owned_name(name: &str) -> String {
     }
 }
 
-pub(crate) fn expect_arity(name: &str, arguments: &[EvalValue], expected: usize) -> Result<()> {
+pub(crate) fn expect_arity(name: &str, arguments: &[Value], expected: usize) -> Result<()> {
     if arguments.len() != expected {
         return Err(Error::Arity {
             function: owned_name(name), expected: ArgumentCount::Exactly(expected),
@@ -142,21 +142,21 @@ pub(crate) fn pow_mod(base: i64, exponent: i64, modulo: i64) -> Result<i64> {
 }
 
 /// Raises one numeric value to another numeric power.
-pub(crate) fn power_values(base: &EvalValue, exponent: &EvalValue, modulo: Option<&EvalValue>) -> Result<EvalValue> {
+pub(crate) fn power_values(base: &Value, exponent: &Value, modulo: Option<&Value>) -> Result<Value> {
     let modulo = modulo.map(|m| match m {
-        EvalValue::Int(value) => Ok(*value),
+        Value::Int(value) => Ok(*value),
         _ => bail!(Type, "modulo must be an integer"),
     }).transpose()?;
-    if let (EvalValue::Int(base), EvalValue::Int(exponent)) = (base, exponent) {
+    if let (Value::Int(base), Value::Int(exponent)) = (base, exponent) {
         if *exponent >= 0 {
             if let Some(modulo) = modulo {
-                return pow_mod(*base, *exponent, modulo).map(EvalValue::Int);
+                return pow_mod(*base, *exponent, modulo).map(Value::Int);
             }
             let exponent = u32::try_from(*exponent)
                 .map_err(|_| error!(Overflow, "The exponent for pow is too large"))?;
             return base
                 .checked_pow(exponent)
-                .map(EvalValue::Int)
+                .map(Value::Int)
                 .ok_or_else(|| error!(Overflow, "Numeric overflow in pow"));
         }
         if modulo.is_some() {
@@ -168,13 +168,13 @@ pub(crate) fn power_values(base: &EvalValue, exponent: &EvalValue, modulo: Optio
     }
 
     let base = match base {
-        EvalValue::Int(value) => try_i64_to_f64(*value)?,
-        EvalValue::Float(value) => *value,
+        Value::Int(value) => try_i64_to_f64(*value)?,
+        Value::Float(value) => *value,
         _ => bail!(Type, "pow base must be numeric"),
     };
     let exponent = match exponent {
-        EvalValue::Int(value) => try_i64_to_f64(*value)?,
-        EvalValue::Float(value) => *value,
+        Value::Int(value) => try_i64_to_f64(*value)?,
+        Value::Float(value) => *value,
         _ => bail!(Type, "pow exponent must be numeric"),
     };
     if base == 0.0 && exponent < 0.0 {
@@ -184,17 +184,17 @@ pub(crate) fn power_values(base: &EvalValue, exponent: &EvalValue, modulo: Optio
         bail!(NumericDomain, "pow does not support complex results")
     }
     let result = base.powf(exponent);
-    Ok(EvalValue::Float(result))
+    Ok(Value::Float(result))
 }
 
 /// Sums numeric list values while preserving an integral result when possible.
-pub(crate) fn sum_values(values: &[EvalValue]) -> Result<EvalValue> {
+pub(crate) fn sum_values(values: &[Value]) -> Result<Value> {
     let mut integer_total = 0_i64;
     let mut float_total = 0.0_f64;
     let mut has_float = false;
     for value in values {
         match value {
-            EvalValue::Int(value) => {
+            Value::Int(value) => {
                 if has_float {
                     float_total += *value as f64;
                 } else {
@@ -203,7 +203,7 @@ pub(crate) fn sum_values(values: &[EvalValue]) -> Result<EvalValue> {
                         .ok_or_else(|| error!(Overflow, "Numeric overflow in sum"))?;
                 }
             }
-            EvalValue::Bool(value) => {
+            Value::Bool(value) => {
                 let value = if *value { 1_i64 } else { 0_i64 };
                 if has_float {
                     float_total += value as f64;
@@ -213,7 +213,7 @@ pub(crate) fn sum_values(values: &[EvalValue]) -> Result<EvalValue> {
                         .ok_or_else(|| error!(Overflow, "Numeric overflow in sum"))?;
                 }
             }
-            EvalValue::Float(value) => {
+            Value::Float(value) => {
                 if !has_float {
                     float_total = integer_total as f64;
                     has_float = true;
@@ -227,20 +227,20 @@ pub(crate) fn sum_values(values: &[EvalValue]) -> Result<EvalValue> {
         }
     }
     if has_float {
-        Ok(EvalValue::Float(float_total))
+        Ok(Value::Float(float_total))
     } else {
-        Ok(EvalValue::Int(integer_total))
+        Ok(Value::Int(integer_total))
     }
 }
 
 /// Multiplies numeric list values while preserving an integral result when possible.
-pub(crate) fn mul_values(values: &[EvalValue]) -> Result<EvalValue> {
+pub(crate) fn mul_values(values: &[Value]) -> Result<Value> {
     let mut integer_total = 1_i64;
     let mut float_total = 1.0_f64;
     let mut has_float = false;
     for value in values {
         match value {
-            EvalValue::Int(value) => {
+            Value::Int(value) => {
                 if has_float {
                     float_total *= *value as f64;
                 } else {
@@ -249,7 +249,7 @@ pub(crate) fn mul_values(values: &[EvalValue]) -> Result<EvalValue> {
                         .ok_or_else(|| error!(Overflow, "Numeric overflow in mul"))?;
                 }
             }
-            EvalValue::Bool(value) => {
+            Value::Bool(value) => {
                 let value = if *value { 1_i64 } else { 0_i64 };
                 if has_float {
                     float_total *= value as f64;
@@ -259,7 +259,7 @@ pub(crate) fn mul_values(values: &[EvalValue]) -> Result<EvalValue> {
                         .ok_or_else(|| error!(Overflow, "Numeric overflow in mul"))?;
                 }
             }
-            EvalValue::Float(value) => {
+            Value::Float(value) => {
                 if !has_float {
                     float_total = integer_total as f64;
                     has_float = true;
@@ -273,36 +273,36 @@ pub(crate) fn mul_values(values: &[EvalValue]) -> Result<EvalValue> {
         }
     }
     if has_float {
-        Ok(EvalValue::Float(float_total))
+        Ok(Value::Float(float_total))
     } else {
-        Ok(EvalValue::Int(integer_total))
+        Ok(Value::Int(integer_total))
     }
 }
 
 /// Returns the position of the first occurrence of `needle` in `haystack`, counted in
 /// characters (not bytes), or `null` when it does not occur.
-pub(crate) fn indexof_str(haystack: &str, needle: &str) -> EvalValue {
+pub(crate) fn indexof_str(haystack: &str, needle: &str) -> Value {
     if let Some(index) = haystack.find(needle) {
         let scalar_index = haystack[..index].chars().count();
-        EvalValue::Int(scalar_index as i64)
+        Value::Int(scalar_index as i64)
     } else {
-        EvalValue::Null
+        Value::Null
     }
 }
 /// Returns the key of the first entry (in insertion order) whose value equals `needle` with
 /// formula `==`, or `null` when there is none.
-pub(crate) fn indexof_object(haystack: &IndexMap<EvalKey, EvalValue>, needle: &EvalValue) -> EvalValue {
+pub(crate) fn indexof_object(haystack: &IndexMap<Key, Value>, needle: &Value) -> Value {
     for (key, value) in haystack.iter() {
         if value == needle {
             return key.0.clone();
         }
     }
-    EvalValue::Null
+    Value::Null
 }
 /// Pairs up the lists element by element: the result's `i`-th row is a list of the `i`-th
 /// element of every input. It stops at the shortest input, and an empty input list of lists
 /// gives an empty result.
-pub(crate) fn zip_arrays(arrays: &[Arc<[EvalValue]>]) -> EvalValue {
+pub(crate) fn zip_arrays(arrays: &[Arc<[Value]>]) -> Value {
     let mut res = Vec::new();
     let mut its = arrays.iter().map(|array| array.iter()).collect::<Vec<_>>();
     loop {
@@ -311,10 +311,10 @@ pub(crate) fn zip_arrays(arrays: &[Arc<[EvalValue]>]) -> EvalValue {
             if let Some(value) = it.next() {
                 row.push(value.clone());
             } else {
-                return EvalValue::Array(res.into());
+                return Value::List(res.into());
             }
         }
-        res.push(EvalValue::Array(row.into()));
+        res.push(Value::List(row.into()));
     }
 }
 
@@ -326,20 +326,20 @@ pub(crate) fn zip_arrays(arrays: &[Arc<[EvalValue]>]) -> EvalValue {
 /// When a segment is missing, returns `default` if one was given, and otherwise
 /// [`Error::IndexOutOfBounds`] or [`Error::UnknownKey`]. A type error when a segment meets a
 /// value it cannot index (including a numeric segment on a dictionary).
-pub(crate) fn get_path(obj: &EvalValue, path: &[&str], default: Option<EvalValue>) -> Result<EvalValue> {
+pub(crate) fn get_path(obj: &Value, path: &[&str], default: Option<Value>) -> Result<Value> {
     if path.is_empty() {
         return Ok(obj.clone());
     }
     match (obj, path[0].parse::<usize>()) {
-        (EvalValue::Array(values), Ok(index)) => {
+        (Value::List(values), Ok(index)) => {
             if let Some(value) = values.get(index) {
                 get_path(value, &path[1..], default)
             } else {
                 default.ok_or_else(|| Error::IndexOutOfBounds { index: index as i128, length: values.len() })
             }
         }
-        (EvalValue::Object(values), Err(_)) => {
-            let key = EvalKey(EvalValue::String(path[0].into())); 
+        (Value::Dict(values), Err(_)) => {
+            let key = Key(Value::String(path[0].into())); 
             if let Some(value) = values.get(&key) {
                 get_path(value, &path[1..], default)
             } else {
@@ -354,23 +354,23 @@ pub(crate) fn get_path(obj: &EvalValue, path: &[&str], default: Option<EvalValue
     }
 }
 /// Returns whether [`get_path`] would find a value at `path`. Never fails.
-pub(crate) fn has_path(obj: &EvalValue, path: &[&str]) -> bool {
+pub(crate) fn has_path(obj: &Value, path: &[&str]) -> bool {
     if path.is_empty() {
         return true;
     }
     match (obj, path[0].parse::<usize>()) {
-        (EvalValue::Array(values), Ok(index)) => values
+        (Value::List(values), Ok(index)) => values
             .get(index)
             .map_or(false, |value| has_path(value, &path[1..])),
-        (EvalValue::Object(values), Err(_)) => values
-            .get(&EvalKey(EvalValue::String(path[0].into())))
+        (Value::Dict(values), Err(_)) => values
+            .get(&Key(Value::String(path[0].into())))
             .map_or(false, |value| has_path(value, &path[1..])),
         _ => false,
     }
 }
 /// Shuffles `values` in place with the Fisher-Yates algorithm, so every order is equally
 /// likely and the result depends only on the engine's RNG state.
-pub(crate) fn shuffle(values: &mut [EvalValue], rng: &mut impl Rng) {
+pub(crate) fn shuffle(values: &mut [Value], rng: &mut impl Rng) {
     for i in (1..values.len()).rev() {
         let j = rng.random_range(0..=i);
         values.swap(i, j);
@@ -383,7 +383,7 @@ pub(crate) fn shuffle(values: &mut [EvalValue], rng: &mut impl Rng) {
 /// # Errors
 ///
 /// Fails when `values` is empty.
-pub(crate) fn minmax(values: &[EvalValue], ord: Ordering) -> Result<EvalValue> {
+pub(crate) fn minmax(values: &[Value], ord: Ordering) -> Result<Value> {
     let mut iter = values.iter();
     let first = iter
         .next()
@@ -553,32 +553,32 @@ pub(crate) fn find_formula_end(chars: &[char], start: usize) -> Option<usize> {
 }
 
 /// Converts an iterable value into rows suitable for comprehension variable binding.
-pub(crate) fn comprehension_rows(iterable: EvalValue, target_count: usize) -> Result<Arc<[Arc<[EvalValue]>]>> {
+pub(crate) fn comprehension_rows(iterable: Value, target_count: usize) -> Result<Arc<[Arc<[Value]>]>> {
     match (iterable, target_count) {
-        (EvalValue::Array(values), 1) => Ok(values.into_iter().map(|value| vec![value.clone()].into()).collect::<Arc<[Arc<[EvalValue]>]>>()),
-        (EvalValue::Array(values), _) => values
+        (Value::List(values), 1) => Ok(values.into_iter().map(|value| vec![value.clone()].into()).collect::<Arc<[Arc<[Value]>]>>()),
+        (Value::List(values), _) => values
             .iter()
             .map(|value| match value {
-                EvalValue::Array(row) => Ok(row.clone()),
+                Value::List(row) => Ok(row.clone()),
                 _ => bail!(Type, "List unpacking requires nested lists"),
             })
             .collect(),
-        (EvalValue::Object(values), 1) => Ok(values
+        (Value::Dict(values), 1) => Ok(values
             .keys()
             .map(|key| vec![key.0.clone()].into())
-            .collect::<Arc<[Arc<[EvalValue]>]>>()),
-        (EvalValue::Object(values), 2) => Ok(values
+            .collect::<Arc<[Arc<[Value]>]>>()),
+        (Value::Dict(values), 2) => Ok(values
             .iter()
             .map(|(key, value)| vec![key.0.clone(), value.clone()].into())
-            .collect::<Arc<[Arc<[EvalValue]>]>>()),
-        (EvalValue::Object(_), expected) => bail!(InvalidArgument,
+            .collect::<Arc<[Arc<[Value]>]>>()),
+        (Value::Dict(_), expected) => bail!(InvalidArgument,
             "A dictionary can be iterated with one variable (key) or two variables (key, value), not {expected}"
         ),
-        (EvalValue::String(value), 1) => Ok(value
+        (Value::String(value), 1) => Ok(value
             .chars()
-            .map(|character| vec![EvalValue::String(Arc::from(character.to_string()))].into())
-            .collect::<Arc<[Arc<[EvalValue]>]>>()),
-        (EvalValue::String(_), _) => {
+            .map(|character| vec![Value::String(Arc::from(character.to_string()))].into())
+            .collect::<Arc<[Arc<[Value]>]>>()),
+        (Value::String(_), _) => {
             bail!(InvalidArgument, "A string can only be iterated with one variable")
         }
         (value, _) => bail!(Type,
@@ -660,21 +660,21 @@ pub(crate) fn is_word(character: char) -> bool {
 
 /// Extracts a list or Unicode-character string slice with clamped, exclusive bounds.
 pub(crate) fn slice_value(
-    value: &EvalValue,
+    value: &Value,
     start: Option<i64>,
     end: Option<i64>,
     step: i64,
-) -> Result<EvalValue> {
+) -> Result<Value> {
     if step == 0 {
         bail!(InvalidArgument, "A slice step cannot be zero");
     }
     let characters;
     let length = match value {
-        EvalValue::Array(values) => {
+        Value::List(values) => {
             characters = Vec::new();
             values.len()
         }
-        EvalValue::String(text) => {
+        Value::String(text) => {
             characters = text.chars().collect::<Vec<_>>();
             characters.len()
         }
@@ -704,15 +704,15 @@ pub(crate) fn slice_value(
     let mut text = String::new();
     while if reverse { index > stop } else { index < stop } {
         match value {
-            EvalValue::Array(source) => values.push(source[index as usize].clone()),
-            EvalValue::String(_) => text.push(characters[index as usize]),
+            Value::List(source) => values.push(source[index as usize].clone()),
+            Value::String(_) => text.push(characters[index as usize]),
             _ => unreachable!(),
         }
         index += step as i128;
     }
     Ok(match value {
-        EvalValue::Array(_) => EvalValue::Array(values.into()),
-        _ => EvalValue::String(text.into()),
+        Value::List(_) => Value::List(values.into()),
+        _ => Value::String(text.into()),
     })
 }
 
@@ -735,10 +735,10 @@ pub(crate) fn normalize_index(index: i64, length: usize) -> Result<usize> {
 /// operator-specific domain failures.
 pub(crate) fn evaluate_binary(
     operator: &BinaryOperator,
-    left: EvalValue,
-    right: EvalValue,
-    engine: &FormulaEngine,
-) -> Result<EvalValue> {
+    left: Value,
+    right: Value,
+    engine: &Engine,
+) -> Result<Value> {
     match operator {
         BinaryOperator::Add => left.checked_try_add(&right, engine),
         BinaryOperator::Subtract => {
@@ -759,35 +759,35 @@ pub(crate) fn evaluate_binary(
             let dividend = left
                 .to_f64()
                 .with_context(|| format!("The dividend is {}", left.diagnostic()))?;
-            Ok(EvalValue::Float(dividend / divisor))
+            Ok(Value::Float(dividend / divisor))
         }
         BinaryOperator::FloorDivide => floor_divide(left, right),
         BinaryOperator::Modulo => modulo_values(left, right),
         BinaryOperator::Power => power_values(&left, &right, None),
-        BinaryOperator::Equal => Ok(EvalValue::Bool(values_equal(&left, &right))),
-        BinaryOperator::NotEqual => Ok(EvalValue::Bool(!values_equal(&left, &right))),
-        BinaryOperator::StrictEqual => Ok(EvalValue::Bool(left.strict_eq(&right))),
-        BinaryOperator::StrictNotEqual => Ok(EvalValue::Bool(!left.strict_eq(&right))),
-        BinaryOperator::Less => Ok(EvalValue::Bool(
+        BinaryOperator::Equal => Ok(Value::Bool(values_equal(&left, &right))),
+        BinaryOperator::NotEqual => Ok(Value::Bool(!values_equal(&left, &right))),
+        BinaryOperator::StrictEqual => Ok(Value::Bool(left.strict_eq(&right))),
+        BinaryOperator::StrictNotEqual => Ok(Value::Bool(!left.strict_eq(&right))),
+        BinaryOperator::Less => Ok(Value::Bool(
             compare_values(&left, &right)? == Ordering::Less,
         )),
-        BinaryOperator::LessEqual => Ok(EvalValue::Bool(matches!(
+        BinaryOperator::LessEqual => Ok(Value::Bool(matches!(
             compare_values(&left, &right)?,
             Ordering::Less | Ordering::Equal
         ))),
-        BinaryOperator::Greater => Ok(EvalValue::Bool(
+        BinaryOperator::Greater => Ok(Value::Bool(
             compare_values(&left, &right)? == Ordering::Greater,
         )),
-        BinaryOperator::GreaterEqual => Ok(EvalValue::Bool(matches!(
+        BinaryOperator::GreaterEqual => Ok(Value::Bool(matches!(
             compare_values(&left, &right)?,
             Ordering::Greater | Ordering::Equal
         ))),
-        BinaryOperator::In => Ok(EvalValue::Bool(contains_value(&right, &left)?)),
-        BinaryOperator::NotIn => Ok(EvalValue::Bool(!contains_value(&right, &left)?)),
+        BinaryOperator::In => Ok(Value::Bool(contains_value(&right, &left)?)),
+        BinaryOperator::NotIn => Ok(Value::Bool(!contains_value(&right, &left)?)),
         BinaryOperator::BitAnd => bitwise_binary(left, right, "&", |a, b| a & b, None),
         BinaryOperator::BitXor => bitwise_binary(left, right, "^", |a, b| a ^ b, None),
         BinaryOperator::BitOr => bitwise_binary(left, right, "|", |a, b| a | b, None),
-        BinaryOperator::Xor => Ok(EvalValue::Bool(left.truthy() != right.truthy())),
+        BinaryOperator::Xor => Ok(Value::Bool(left.truthy() != right.truthy())),
         BinaryOperator::And | BinaryOperator::Or | BinaryOperator::Coalesce => unreachable!("handled by short-circuit evaluation"),
         BinaryOperator::LeftShift => bitwise_binary(
             left, 
@@ -824,7 +824,7 @@ pub(crate) fn evaluate_binary(
 ///
 /// Fails for a zero step, a wrong number of arguments, non-integer arguments, or a range too
 /// large for the memory limit.
-pub(crate) fn range_values(args: &[&EvalValue], formula: &mut FormulaEngine) -> Result<EvalValue> {
+pub(crate) fn range_values(args: &[&Value], formula: &mut Engine) -> Result<Value> {
     let (start, stop, step) = match args.len() {
         1 => (0_i64, args[0].to_i64()?, 1_i64),
         2 => (args[0].to_i64()?, args[1].to_i64()?, 1_i64),
@@ -849,7 +849,7 @@ pub(crate) fn range_values(args: &[&EvalValue], formula: &mut FormulaEngine) -> 
     let mut current = start;
     if step > 0 {
         while current < stop {
-            values.push(EvalValue::Int(current));
+            values.push(Value::Int(current));
             let check = current.checked_add(step);
             if let Some(next) = check {
                 current = next;
@@ -859,7 +859,7 @@ pub(crate) fn range_values(args: &[&EvalValue], formula: &mut FormulaEngine) -> 
         }
     } else {
         while current > stop {
-            values.push(EvalValue::Int(current));
+            values.push(Value::Int(current));
             let check = current.checked_add(step);
             if let Some(next) = check {
                 current = next;
@@ -868,7 +868,7 @@ pub(crate) fn range_values(args: &[&EvalValue], formula: &mut FormulaEngine) -> 
             }
         }
     }
-    Ok(EvalValue::Array(values.into()))
+    Ok(Value::List(values.into()))
 }
 /// Implements `list.pop(index)`: returns `[rest, popped]`, where `popped` is the element at
 /// `i` (the last one by default) and `rest` a new list without it. Lists are immutable, so
@@ -877,7 +877,7 @@ pub(crate) fn range_values(args: &[&EvalValue], formula: &mut FormulaEngine) -> 
 /// # Errors
 ///
 /// Fails on an empty list or an index past the end.
-pub(crate) fn pop_values(array: &[&EvalValue], i: Option<usize>) -> Result<EvalValue> {
+pub(crate) fn pop_values(array: &[&Value], i: Option<usize>) -> Result<Value> {
     if array.is_empty() {
         bail!(InvalidArgument, "pop cannot be called on an empty list")
     }
@@ -887,23 +887,23 @@ pub(crate) fn pop_values(array: &[&EvalValue], i: Option<usize>) -> Result<EvalV
     }
     let mut values = array.iter().map(|v| (*v).clone()).collect::<Vec<_>>();
     let popped = values.remove(index);
-    Ok(EvalValue::Array(
-        vec![EvalValue::Array(values.into()), popped].into(),
+    Ok(Value::List(
+        vec![Value::List(values.into()), popped].into(),
     ))
 }
 
 /// Applies a numeric binary operator after coercing compatible operands.
 pub(crate) fn numeric_binary(
-    left: EvalValue,
-    right: EvalValue,
+    left: Value,
+    right: Value,
     float_operation: impl FnOnce(f64, f64) -> f64,
     int_operation: impl FnOnce(i64, i64) -> Option<i64>,
-) -> Result<EvalValue> {
+) -> Result<Value> {
     match (&left, &right) {
-        (EvalValue::Int(left), EvalValue::Int(right)) => int_operation(*left, *right)
-            .map(EvalValue::Int)
+        (Value::Int(left), Value::Int(right)) => int_operation(*left, *right)
+            .map(Value::Int)
             .ok_or_else(|| error!(Overflow, "Numeric overflow")),
-        _ => Ok(EvalValue::Float(float_operation(
+        _ => Ok(Value::Float(float_operation(
             left.to_f64()?,
             right.to_f64()?,
         ))),
@@ -911,7 +911,7 @@ pub(crate) fn numeric_binary(
 }
 
 /// Performs Python-style floor division and reports division by zero.
-pub(crate) fn floor_divide(left: EvalValue, right: EvalValue) -> Result<EvalValue> {
+pub(crate) fn floor_divide(left: Value, right: Value) -> Result<Value> {
     left.try_floor_div(&right)
 }
 
@@ -945,29 +945,29 @@ pub(crate) fn checked_floor_div_float(lhs: f64, rhs: f64) -> Result<(f64, f64)> 
 }
 
 /// Computes a Python-style remainder and reports invalid operands.
-pub(crate) fn modulo_values(left: EvalValue, right: EvalValue) -> Result<EvalValue> {
+pub(crate) fn modulo_values(left: Value, right: Value) -> Result<Value> {
     left.try_mod(&right)
 }
 
 /// Applies one bitwise operation to two integer operands.
 pub(crate) fn bitwise_binary(
-    left: EvalValue,
-    right: EvalValue,
+    left: Value,
+    right: Value,
     symbol: &str,
     operation: impl FnOnce(i64, i64) -> i64,
     constraint: Option<&dyn Fn(i64, i64) -> bool>,
-) -> Result<EvalValue> {
-    let left = if let EvalValue::Bool(val) = left {
-        EvalValue::Int(if val { 1 } else { 0 })
+) -> Result<Value> {
+    let left = if let Value::Bool(val) = left {
+        Value::Int(if val { 1 } else { 0 })
     } else {
         left
     };
-    let right = if let EvalValue::Bool(val) = right {
-        EvalValue::Int(if val { 1 } else { 0 })
+    let right = if let Value::Bool(val) = right {
+        Value::Int(if val { 1 } else { 0 })
     } else {
         right
     };
-    let (EvalValue::Int(left), EvalValue::Int(right)) = (&left, &right) else {
+    let (Value::Int(left), Value::Int(right)) = (&left, &right) else {
         bail!(Type,
             "Cannot apply bitwise operator {symbol} to {} and {}: two integers are required",
             left.diagnostic(),
@@ -983,16 +983,16 @@ pub(crate) fn bitwise_binary(
             )
         }
     }
-    Ok(EvalValue::Int(operation(*left, *right)))
+    Ok(Value::Int(operation(*left, *right)))
 }
 
 /// Compares evaluated values using formula-language equality semantics.
-pub(crate) fn values_equal(left: &EvalValue, right: &EvalValue) -> bool {
+pub(crate) fn values_equal(left: &Value, right: &Value) -> bool {
     left == right
 }
 
 /// Orders compatible evaluated values for comparison operators.
-pub(crate) fn compare_values(left: &EvalValue, right: &EvalValue) -> Result<Ordering> {
+pub(crate) fn compare_values(left: &Value, right: &Value) -> Result<Ordering> {
     left.partial_cmp(right).ok_or_else(|| {
         error!(Type,
             "Cannot compare {} and {}: these types have no common ordering",
@@ -1003,19 +1003,19 @@ pub(crate) fn compare_values(left: &EvalValue, right: &EvalValue) -> Result<Orde
 }
 
 /// Tests membership using formula-language equality semantics.
-pub(crate) fn contains_value(container: &EvalValue, needle: &EvalValue) -> Result<bool> {
+pub(crate) fn contains_value(container: &Value, needle: &Value) -> Result<bool> {
     match container {
-        EvalValue::Array(values) => Ok(values.iter().any(|value| values_equal(value, needle))),
-        EvalValue::String(value) => match needle {
-            EvalValue::String(needle) => Ok(value.contains(needle.as_ref())),
+        Value::List(values) => Ok(values.iter().any(|value| values_equal(value, needle))),
+        Value::String(value) => match needle {
+            Value::String(needle) => Ok(value.contains(needle.as_ref())),
             _ => bail!(Type,
                 "Cannot search for {} in {}: a string can only contain another string",
                 needle.diagnostic(),
                 container.diagnostic()
             ),
         },
-        EvalValue::Object(values) => {
-            Ok(values.contains_key(&EvalKey(needle.clone())))
+        Value::Dict(values) => {
+            Ok(values.contains_key(&Key(needle.clone())))
         },
         _ => bail!(Type,
             "Cannot search for {} in {}: the `in` operator requires a list, string, or dictionary as its container",
@@ -1056,7 +1056,7 @@ pub(crate) fn value_or_formula(
 /// Split a string into a vector of alternating literal and formula segments, preserving the original text.
 /// and returns a function that will evaluate the formula segments and concatenate the results with the literal segments.
 /// Or returns a str if there are no formula segments.
-pub fn split_fmt_str(text: &str) -> Result<EvalValue>{
+pub fn split_fmt_str(text: &str) -> Result<Value>{
     let mut segments = Vec::new();
     let chars = text.chars().collect::<Vec<_>>();
     let mut current_segment = String::new();
@@ -1085,15 +1085,15 @@ pub fn split_fmt_str(text: &str) -> Result<EvalValue>{
             let expression = strip_formula_dollars(&expression);
             
             if !current_segment.is_empty() {
-                segments.push(EvalValue::String(Arc::from(current_segment)));
+                segments.push(Value::String(Arc::from(current_segment)));
                 current_segment = String::new();
             }
             let tokens = Tokenizer::new(&expression)
                 .tokenize()
                 .with_context(|| format!("Lexical error in formula '{expression}'"))?;
             let ast = Parser::new(tokens).parse().with_context(|| format!("Syntax error in formula '{expression}'"))?;
-            segments.push(EvalValue::Func(Arc::new(Function::User(FormulaClosure {
-                definition: FormulaFunction::new(None, Arc::from(ast)),
+            segments.push(Value::Func(Arc::new(Function::User(Closure {
+                definition: UserFunction::new(None, Arc::from(ast)),
                 captures: IndexMap::new().into(),
             }))));
 
@@ -1117,12 +1117,12 @@ pub fn split_fmt_str(text: &str) -> Result<EvalValue>{
             .tokenize()
             .with_context(|| format!("Lexical error in formula '{formulastr}'"))?;
         let ast = Parser::new(tokens).parse().with_context(|| format!("Syntax error in formula '{formulastr}'"))?;
-        let func = EvalValue::Func(Arc::new(Function::User(FormulaClosure {
-            definition: FormulaFunction::new(None, Arc::from(ast)),
+        let func = Value::Func(Arc::new(Function::User(Closure {
+            definition: UserFunction::new(None, Arc::from(ast)),
             captures: IndexMap::new().into(),
         })));
         if !current_segment.is_empty() {
-            segments.push(EvalValue::String(Arc::from(current_segment)));
+            segments.push(Value::String(Arc::from(current_segment)));
             current_segment = String::new();
         }
         segments.push(func);
@@ -1130,19 +1130,19 @@ pub fn split_fmt_str(text: &str) -> Result<EvalValue>{
     }
 
     if !current_segment.is_empty() {
-        segments.push(EvalValue::String(Arc::from(current_segment)));
+        segments.push(Value::String(Arc::from(current_segment)));
     }
 
-    if segments.iter().all(|s| if let EvalValue::String(_) = s {true} else {false}) {
-        let concatenated = segments.iter().map(|s| if let EvalValue::String(s) = s {s.clone()} else {Arc::from("")}).collect::<Vec<_>>().join("");
+    if segments.iter().all(|s| if let Value::String(_) = s {true} else {false}) {
+        let concatenated = segments.iter().map(|s| if let Value::String(s) = s {s.clone()} else {Arc::from("")}).collect::<Vec<_>>().join("");
         //println!("Resolved string: {}", concatenated);
-        Ok(EvalValue::String(Arc::from(concatenated)))
+        Ok(Value::String(Arc::from(concatenated)))
     } else {
         if segments.len() == 1 { // If there is only one segment, return it directly without creating a function.
             //println!("Resolved single segment: {}", segments[0]);
             return Ok(segments[0].clone());
         }
-        let segments = EvalValue::Array(Arc::from(segments));
+        let segments = Value::List(Arc::from(segments));
         let body = Expr::Call(
             Arc::new(Expr::Get(
                 Arc::new(Expr::Literal(segments)),
@@ -1150,8 +1150,8 @@ pub fn split_fmt_str(text: &str) -> Result<EvalValue>{
             )),
             Arc::from([]),
         );
-        let func = EvalValue::Func(Arc::new(Function::User(FormulaClosure {
-            definition: FormulaFunction::new(None, Arc::from(body)),
+        let func = Value::Func(Arc::new(Function::User(Closure {
+            definition: UserFunction::new(None, Arc::from(body)),
             captures: IndexMap::new().into(),
         })));
         //println!("Resolved function: {}", func);

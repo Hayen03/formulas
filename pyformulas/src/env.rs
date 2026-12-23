@@ -20,7 +20,7 @@ impl Env {
         Self { vars: RwLock::new(vars), parents, read_only }
     }
 
-    fn insert(&self, key: Arc<str>, value: formulas::EvalValue) -> PyResult<()> {
+    fn insert(&self, key: Arc<str>, value: formulas::Value) -> PyResult<()> {
         if self.read_only {
             return Err(PyTypeError::new_err("this environment is read-only"));
         }
@@ -154,6 +154,6 @@ impl Env {
     /// The built-in functions, as a read-only scope to use as a parent.
     #[classattr]
     fn builtins(py: Python<'_>) -> PyResult<Py<Env>> {
-        Py::new(py, Env::from_parts(formulas::builtins::GLOBAL_ENV.clone(), Vec::new(), true))
+        Py::new(py, Env::from_parts(formulas::GLOBAL_ENV.clone(), Vec::new(), true))
     }
 }

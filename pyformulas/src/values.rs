@@ -5,7 +5,7 @@ use indexmap::IndexMap;
 
 #[pyclass]
 pub struct Type {
-    inner: formulas::EvalType,
+    inner: formulas::Type,
 }
 
 #[pymethods]
@@ -24,17 +24,17 @@ impl Type {
         let bind = other.bind(py);
         if let Ok(ty) = bind.cast::<PyType>() {
             if let Ok(name) = ty.name() {
-                use formulas::EvalType;
+                use formulas::Type;
                 return match self.inner {
-                    EvalType::Int => name == "int",
-                    EvalType::Float => name == "float",
-                    EvalType::Str => name == "str",
-                    EvalType::Bool => name == "bool",
-                    EvalType::Null => name == "NoneType",
-                    EvalType::List => name == "list",
-                    EvalType::Dict => name == "dict",
-                    EvalType::Func => name == "Function",
-                    EvalType::Type => name == "Type",
+                    Type::Int => name == "int",
+                    Type::Float => name == "float",
+                    Type::Str => name == "str",
+                    Type::Bool => name == "bool",
+                    Type::Null => name == "NoneType",
+                    Type::List => name == "list",
+                    Type::Dict => name == "dict",
+                    Type::Func => name == "Function",
+                    Type::Type => name == "Type",
                 };
             } else {
                 return false;
@@ -52,23 +52,23 @@ impl Type {
     }
 
     #[classattr]
-    pub const INT: Self = Self { inner: formulas::EvalType::Int };
+    pub const INT: Self = Self { inner: formulas::Type::Int };
     #[classattr]
-    pub const FLOAT: Self = Self { inner: formulas::EvalType::Float };
+    pub const FLOAT: Self = Self { inner: formulas::Type::Float };
     #[classattr]
-    pub const STRING: Self = Self { inner: formulas::EvalType::Str };
+    pub const STRING: Self = Self { inner: formulas::Type::Str };
     #[classattr]
-    pub const BOOL: Self = Self { inner: formulas::EvalType::Bool };
+    pub const BOOL: Self = Self { inner: formulas::Type::Bool };
     #[classattr]
-    pub const NULL: Self = Self { inner: formulas::EvalType::Null };
+    pub const NULL: Self = Self { inner: formulas::Type::Null };
     #[classattr]
-    pub const LIST: Self = Self { inner: formulas::EvalType::List };
+    pub const LIST: Self = Self { inner: formulas::Type::List };
     #[classattr]
-    pub const DICT: Self = Self { inner: formulas::EvalType::Dict };
+    pub const DICT: Self = Self { inner: formulas::Type::Dict };
     #[classattr]
-    pub const FUNC: Self = Self { inner: formulas::EvalType::Func };
+    pub const FUNC: Self = Self { inner: formulas::Type::Func };
     #[classattr]
-    pub const TYPE: Self = Self { inner: formulas::EvalType::Type };
+    pub const TYPE: Self = Self { inner: formulas::Type::Type };
 }
 
 #[pyclass]
@@ -87,7 +87,7 @@ impl Function {
 
     #[staticmethod]
     pub fn wrap(name: &str, f: Py<PyAny>) -> PyResult<Function> {
-        let inner = move |args: &[formulas::EvalValue], _engine: &mut formulas::FormulaEngine, _env: &formulas::Env| -> formulas::Result<formulas::EvalValue> {
+        let inner = move |args: &[formulas::Value], _engine: &mut formulas::Engine, _env: &formulas::Env| -> formulas::Result<formulas::Value> {
             Python::attach(|py| {
                 let py_args = args
                     .iter()
@@ -106,21 +106,21 @@ impl Function {
     }
 }
 
-pub fn ev_to_py(py: Python<'_>, value: formulas::EvalValue) -> PyResult<Py<PyAny>> {
+pub fn ev_to_py(py: Python<'_>, value: formulas::Value) -> PyResult<Py<PyAny>> {
     match value {
-        formulas::EvalValue::Int(i) => i.into_py_any(py),
-        formulas::EvalValue::Float(f) => f.into_py_any(py),
-        formulas::EvalValue::String(s) => s.into_py_any(py),
-        formulas::EvalValue::Bool(b) => b.into_py_any(py),
-        formulas::EvalValue::Null => Ok(py.None()),
-        formulas::EvalValue::Array(l) => {
+        formulas::Value::Int(i) => i.into_py_any(py),
+        formulas::Value::Float(f) => f.into_py_any(py),
+        formulas::Value::String(s) => s.into_py_any(py),
+        formulas::Value::Bool(b) => b.into_py_any(py),
+        formulas::Value::Null => Ok(py.None()),
+        formulas::Value::List(l) => {
             let py_list = PyList::empty(py);
             for item in l.iter() {
                 py_list.append(ev_to_py(py, item.clone())?)?;
             }
             Ok(py_list.into())
         }
-        formulas::EvalValue::Object(d) => {
+        formulas::Value::Dict(d) => {
             let py_dict = PyDict::new(py);
             for (k, v) in d.iter() {
                 let k = ev_to_py(py, k.0.clone())?;
@@ -129,19 +129,19 @@ pub fn ev_to_py(py: Python<'_>, value: formulas::EvalValue) -> PyResult<Py<PyAny
             }
             Ok(py_dict.into())
         }
-        formulas::EvalValue::Func(f) => {
+        formulas::Value::Func(f) => {
             Ok(Py::new(py, Function { inner: f })?.into())
         }
-        formulas::EvalValue::Type(t) => {
+        formulas::Value::Type(t) => {
             Ok(Py::new(py, Type { inner: t })?.into())
         }
     }
 }
 
-pub fn py_to_ev<'py>(py: Python<'py>, value: Py<PyAny>) -> PyResult<formulas::EvalValue> {
+pub fn py_to_ev<'py>(py: Python<'py>, value: Py<PyAny>) -> PyResult<formulas::Value> {
     let value = value.bind(py);
     if let Ok(b) = value.cast::<PyBool>() {
-        Ok(formulas::EvalValue::Bool(b.is_true()))
+        Ok(formulas::Value::Bool(b.is_true()))
     } else if let Ok(i) = value.cast::<PyInt>() {
         if i.compare(i64::MAX)? == std::cmp::Ordering::Greater {
             return Err(PyErr::new::<pyo3::exceptions::PyOverflowError, _>("Integer overflow"));
@@ -149,31 +149,31 @@ pub fn py_to_ev<'py>(py: Python<'py>, value: Py<PyAny>) -> PyResult<formulas::Ev
         if i.compare(i64::MIN)? == std::cmp::Ordering::Less {
             return Err(PyErr::new::<pyo3::exceptions::PyOverflowError, _>("Integer underflow"));
         }
-        Ok(formulas::EvalValue::Int(i.extract()?))
+        Ok(formulas::Value::Int(i.extract()?))
     } else if let Ok(f) = value.extract::<f64>() {
-        Ok(formulas::EvalValue::Float(f))
+        Ok(formulas::Value::Float(f))
     } else if let Ok(s) = value.extract::<String>() {
-        Ok(formulas::EvalValue::String(s.into()))
+        Ok(formulas::Value::String(s.into()))
     } else if value.is_none() {
-        Ok(formulas::EvalValue::Null)
+        Ok(formulas::Value::Null)
     } else if let Ok(list) = value.extract::<Vec<Py<PyAny>>>() {
         let mut vec = Vec::new();
         for item in list.iter() {
             vec.push(py_to_ev(py, item.clone_ref(py))?);
         }
-        Ok(formulas::EvalValue::Array(vec.into()))
+        Ok(formulas::Value::List(vec.into()))
     } else if let Ok(dict) = value.cast::<PyDict>() {
         let mut map = IndexMap::new();
         for (k, v) in dict.iter() {
             let key = py_to_ev(py, k.unbind())?;
             let val = py_to_ev(py, v.unbind())?;
-            map.insert(formulas::EvalKey(key), val);
+            map.insert(formulas::Key(key), val);
         }
-        Ok(formulas::EvalValue::Object(map.into()))
+        Ok(formulas::Value::Dict(map.into()))
     } else if let Ok(f) = value.extract::<PyRef<Function>>() {
-        Ok(formulas::EvalValue::Func(f.inner.clone()))
+        Ok(formulas::Value::Func(f.inner.clone()))
     } else if let Ok(t) = value.extract::<PyRef<Type>>() {
-        Ok(formulas::EvalValue::Type(t.inner))
+        Ok(formulas::Value::Type(t.inner))
     } else {
         Err(PyErr::new::<pyo3::exceptions::PyTypeError, _>("Unsupported type"))
     }

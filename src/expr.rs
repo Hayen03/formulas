@@ -2,7 +2,7 @@ use indexmap::IndexSet;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
-use crate::{env::{BindingPattern, format_patterns}, err::Result, func::{FormulaFunction, FormulaFunctionSerializer}, parser::{BinaryOperator, UnaryOperator}, values::{EvalType, EvalValue, EvalValueSerializer}};
+use crate::{env::{BindingPattern, format_patterns}, err::Result, func::{UserFunction, FormulaFunctionSerializer}, parser::{BinaryOperator, UnaryOperator}, values::{Type, Value, ValueSerializer}};
 
 /// The member named after a dot in `value.member`: an identifier (`stats.hp`) or a
 /// non-negative integer literal (`pair.0`).
@@ -46,11 +46,11 @@ impl From<i64> for Index {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Expr {
     /// A constant: number, string, boolean, `null`, or a value folded in by the host.
-    Literal(EvalValue),
+    Literal(Value),
     /// A name looked up in the environment when evaluated.
     Variable(Arc<str>),
     /// Anonymous user-defined function created by `fn ... -> ...`.
-    Function(FormulaFunction),
+    Function(UserFunction),
     /// `let pattern = value, ... for body`: evaluates each binding in order (later bindings
     /// see earlier ones), then the body in the extended scope.
     Let {
@@ -147,7 +147,7 @@ impl<'de> Deserialize<'de> for AccessSerializer {
 /// variant has the same meaning as the [`Expr`] variant of the same name.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum ExprSerializer {
-    Literal(EvalValueSerializer),
+    Literal(ValueSerializer),
     Variable(String),
     /// Anonymous user-defined function created by `fn ... -> ...`.
     Function(FormulaFunctionSerializer),
@@ -189,7 +189,7 @@ pub enum ExprSerializer {
 impl From<&Expr> for ExprSerializer {
     fn from(value: &Expr) -> Self {
         match value {
-            Expr::Literal(val) => Self::Literal(EvalValueSerializer::from(val)),
+            Expr::Literal(val) => Self::Literal(ValueSerializer::from(val)),
             Expr::Variable(name) => Self::Variable(name.to_string()),
             Expr::Function(func) => Self::Function(FormulaFunctionSerializer::from(func)),
             Expr::Let { bindings, body } => Self::Let {
@@ -268,13 +268,13 @@ impl TryFrom<ExprSerializer> for Expr {
     type Error = crate::err::Error;
     fn try_from(value: ExprSerializer) -> Result<Self, Self::Error> {
         match value {
-            ExprSerializer::Literal(val) => Ok(Self::Literal(EvalValue::try_from(val)?)),
+            ExprSerializer::Literal(val) => Ok(Self::Literal(Value::try_from(val)?)),
             ExprSerializer::Variable(name) if name == "_" => Ok(Self::Joker),
-            ExprSerializer::Variable(name) if EvalType::from_name(&name).is_some() => {
-                Ok(Self::Literal(EvalValue::Type(EvalType::from_name(&name).unwrap())))
+            ExprSerializer::Variable(name) if Type::from_name(&name).is_some() => {
+                Ok(Self::Literal(Value::Type(Type::from_name(&name).unwrap())))
             }
             ExprSerializer::Variable(name) => Ok(Self::Variable(Arc::from(name))),
-            ExprSerializer::Function(func) => Ok(Self::Function(FormulaFunction::try_from(func)?)),
+            ExprSerializer::Function(func) => Ok(Self::Function(UserFunction::try_from(func)?)),
             ExprSerializer::Let { bindings, body } => Ok(Self::Let {
                 bindings: bindings
                     .into_vec()
@@ -451,7 +451,7 @@ impl Expr {
         match self {
             Self::Literal(_) => {}
             Self::Variable(name) => {
-                if name.as_ref() != "_" && EvalType::from_name(name).is_none() && !bound.contains(name) {
+                if name.as_ref() != "_" && Type::from_name(name).is_none() && !bound.contains(name) {
                     free.insert(name.clone());
                 }
             }

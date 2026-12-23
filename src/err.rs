@@ -225,29 +225,29 @@ impl StdError for LexError {
 impl LexError {
     /// The error as a formula dictionary `{kind, data}`, where `kind` is the variant name
     /// (`"UnterminatedString"`) and `data` holds its fields. Part of [`Error::to_dict`].
-    pub fn to_dict(&self) -> EvalValue {
+    pub fn to_dict(&self) -> Value {
         let mut dict = IndexMap::new();
         let mut data = IndexMap::new();
         let kind = match self {
             Self::UnexpectedCharacter(c) => {
-                data.insert(EvalKey("character".into()), EvalValue::String(c.to_string().into()));
+                data.insert(Key("character".into()), Value::String(c.to_string().into()));
                 "UnexpectedCharacter"
             },
             Self::LoneQuestionMark => "LoneQuestionMark",
             Self::MissingDigits { radix } => {
-                data.insert(EvalKey("radix".into()), EvalValue::Int(*radix as i64));
+                data.insert(Key("radix".into()), Value::Int(*radix as i64));
                 "MissingDigits"
             },
             Self::InvalidDigit { radix } => {
-                data.insert(EvalKey("radix".into()), EvalValue::Int(*radix as i64));
+                data.insert(Key("radix".into()), Value::Int(*radix as i64));
                 "InvalidDigit"
             },
             Self::InvalidInteger { literal, .. } => {
-                data.insert(EvalKey("literal".into()), EvalValue::String(literal.clone().into()));
+                data.insert(Key("literal".into()), Value::String(literal.clone().into()));
                 "InvalidInteger"
             },
             Self::InvalidFloat { literal, .. } => {
-                data.insert(EvalKey("literal".into()), EvalValue::String(literal.clone().into()));
+                data.insert(Key("literal".into()), Value::String(literal.clone().into()));
                 "InvalidFloat"
             },
             Self::IncompleteEscape => "IncompleteEscape",
@@ -255,9 +255,9 @@ impl LexError {
             Self::ExpectedIdentifier => "ExpectedIdentifier",
             Self::InvalidUnicodeEscape { .. } => "InvalidUnicodeEscape",
         };
-        dict.insert(EvalKey("kind".into()), EvalValue::String(kind.into()));
-        dict.insert(EvalKey("data".into()), EvalValue::Object(Arc::new(data)));
-        EvalValue::Object(Arc::new(dict))
+        dict.insert(Key("kind".into()), Value::String(kind.into()));
+        dict.insert(Key("data".into()), Value::Dict(Arc::new(data)));
+        Value::Dict(Arc::new(dict))
     }
 }
 
@@ -327,49 +327,49 @@ impl StdError for SyntaxError {}
 impl SyntaxError {
     /// The error as a formula dictionary `{kind, data}`, where `kind` is the variant name and
     /// `data` holds its fields, with tokens rendered as text. Part of [`Error::to_dict`].
-    pub fn to_dict(&self) -> EvalValue {
+    pub fn to_dict(&self) -> Value {
         let mut dict = IndexMap::new();
         let mut data = IndexMap::new();
         let kind = match self {
             Self::TrailingToken { found } => {
-                data.insert(EvalKey("found".into()), EvalValue::String(found.to_string().into()));
+                data.insert(Key("found".into()), Value::String(found.to_string().into()));
                 "TrailingToken"
             },
             Self::ExpectedExpression { found } => {
-                data.insert(EvalKey("found".into()), EvalValue::String(found.to_string().into()));
+                data.insert(Key("found".into()), Value::String(found.to_string().into()));
                 "ExpectedExpression"
             },
             Self::ExpectedToken { expected, found } => {
-                data.insert(EvalKey("expected".into()), EvalValue::String(expected.to_string().into()));
-                data.insert(EvalKey("found".into()), EvalValue::String(found.to_string().into()));
+                data.insert(Key("expected".into()), Value::String(expected.to_string().into()));
+                data.insert(Key("found".into()), Value::String(found.to_string().into()));
                 "ExpectedToken"
             },
             Self::ExpectedKeyword { expected, found } => {
-                data.insert(EvalKey("expected".into()), EvalValue::String(expected.clone().into()));
-                data.insert(EvalKey("found".into()), EvalValue::String(found.to_string().into()));
+                data.insert(Key("expected".into()), Value::String(expected.clone().into()));
+                data.insert(Key("found".into()), Value::String(found.to_string().into()));
                 "ExpectedKeyword"
             },
             Self::ExpectedBinding { found } => {
-                data.insert(EvalKey("found".into()), EvalValue::String(found.to_string().into()));
+                data.insert(Key("found".into()), Value::String(found.to_string().into()));
                 "ExpectedBinding"
             },
             Self::ExpectedProperty { found } => {
-                data.insert(EvalKey("found".into()), EvalValue::String(found.to_string().into()));
+                data.insert(Key("found".into()), Value::String(found.to_string().into()));
                 "ExpectedProperty"
             },
             Self::InvalidBinding { name } => {
-                data.insert(EvalKey("name".into()), EvalValue::String(name.clone().into()));
+                data.insert(Key("name".into()), Value::String(name.clone().into()));
                 "InvalidBinding"
             },
             Self::DuplicateBinding { name } => {
-                data.insert(EvalKey("name".into()), EvalValue::String(name.clone().into()));
+                data.insert(Key("name".into()), Value::String(name.clone().into()));
                 "DuplicateBinding"
             },
             Self::MultipleRestPatterns => "MultipleRestPatterns",
         };
-        dict.insert(EvalKey("kind".into()), EvalValue::String(kind.into()));
-        dict.insert(EvalKey("data".into()), EvalValue::Object(Arc::new(data)));
-        EvalValue::Object(Arc::new(dict))
+        dict.insert(Key("kind".into()), Value::String(kind.into()));
+        dict.insert(Key("data".into()), Value::Dict(Arc::new(data)));
+        Value::Dict(Arc::new(dict))
     }
 }
 
@@ -397,27 +397,27 @@ impl fmt::Display for ArgumentCount {
 impl ArgumentCount {
     /// The count as a formula dictionary `{kind, data}`, for example
     /// `{kind: "Between", data: {min: 1, max: 2}}`. Part of [`Error::to_dict`].
-    pub fn to_dict(&self) -> EvalValue {
+    pub fn to_dict(&self) -> Value {
         let mut dict = IndexMap::new();
         let mut data = IndexMap::new();
         let kind = match self {
             Self::Exactly(count) => {
-                data.insert(EvalKey("count".into()), EvalValue::Int(*count as i64));
+                data.insert(Key("count".into()), Value::Int(*count as i64));
                 "Exactly"
             }
             Self::AtLeast(count) => {
-                data.insert(EvalKey("count".into()), EvalValue::Int(*count as i64));
+                data.insert(Key("count".into()), Value::Int(*count as i64));
                 "AtLeast"
             }
             Self::Between { min, max } => {
-                data.insert(EvalKey("min".into()), EvalValue::Int(*min as i64));
-                data.insert(EvalKey("max".into()), EvalValue::Int(*max as i64));
+                data.insert(Key("min".into()), Value::Int(*min as i64));
+                data.insert(Key("max".into()), Value::Int(*max as i64));
                 "Between"
             }
         };
-        dict.insert(EvalKey("kind".into()), EvalValue::String(kind.into()));
-        dict.insert(EvalKey("data".into()), EvalValue::Object(Arc::new(data)));
-        EvalValue::Object(Arc::new(dict))
+        dict.insert(Key("kind".into()), Value::String(kind.into()));
+        dict.insert(Key("data".into()), Value::Dict(Arc::new(data)));
+        Value::Dict(Arc::new(dict))
     }
 }
 
@@ -616,19 +616,19 @@ impl Error {
     /// `kind` is the name of the innermost variant (context layers are skipped), `msg` is the
     /// full message including context, and `data` holds the variant's fields. Lexical and
     /// syntax errors nest their own `{kind, data}` under `data.source`.
-    pub fn to_dict(&self) -> EvalValue {
+    pub fn to_dict(&self) -> Value {
         let source = self.without_context();
         let mut dict = IndexMap::new();
         let mut data = IndexMap::new();
         let kind = match source {
             Error::Lexical { position, kind } => {
-                data.insert(EvalKey("position".into()), EvalValue::Int(*position as i64));
-                data.insert(EvalKey("source".into()), kind.to_dict());
+                data.insert(Key("position".into()), Value::Int(*position as i64));
+                data.insert(Key("source".into()), kind.to_dict());
                 "Lexical"
             },
             Error::Syntax { token_index, kind } => {
-                data.insert(EvalKey("index".into()), EvalValue::Int(*token_index as i64));
-                data.insert(EvalKey("source".into()), kind.to_dict());
+                data.insert(Key("index".into()), Value::Int(*token_index as i64));
+                data.insert(Key("source".into()), kind.to_dict());
 
                 "Syntax"
             },
@@ -653,62 +653,62 @@ impl Error {
                 "User"
             },
             Error::UnknownVariable { name, available: _ } => {
-                data.insert(EvalKey("name".into()), EvalValue::String(name.clone().into()));
+                data.insert(Key("name".into()), Value::String(name.clone().into()));
                 "UnknownVariable"
             },
             Error::UnknownMember { member, value } => {
-                data.insert(EvalKey("member".into()), EvalValue::String(member.clone().into()));
-                data.insert(EvalKey("value".into()), EvalValue::String(value.clone().into()));
+                data.insert(Key("member".into()), Value::String(member.clone().into()));
+                data.insert(Key("value".into()), Value::String(value.clone().into()));
                 "UnknownMember"
             },
             Error::UnknownKey { key } => {
-                data.insert(EvalKey("key".into()), EvalValue::String(key.clone().into()));
+                data.insert(Key("key".into()), Value::String(key.clone().into()));
                 "UnknownKey"
             },
             Error::IndexOutOfBounds { index, length } => {
-                data.insert(EvalKey("index".into()), EvalValue::Int(*index as i64));
-                data.insert(EvalKey("length".into()), EvalValue::Int(*length as i64));
+                data.insert(Key("index".into()), Value::Int(*index as i64));
+                data.insert(Key("length".into()), Value::Int(*length as i64));
                 "IndexOutOfBounds"
             },
             Error::Arity { function, expected, actual } => {
-                data.insert(EvalKey("function".into()), EvalValue::String(function.clone().into()));
-                data.insert(EvalKey("expected".into()), expected.to_dict());
-                data.insert(EvalKey("actual".into()), EvalValue::Int(*actual as i64));
+                data.insert(Key("function".into()), Value::String(function.clone().into()));
+                data.insert(Key("expected".into()), expected.to_dict());
+                data.insert(Key("actual".into()), Value::Int(*actual as i64));
                 "Arity"
             },
             Error::RecursionLimit { limit, call_chain: _ } => {
-                data.insert(EvalKey("limit".into()), EvalValue::Int(*limit as i64));
+                data.insert(Key("limit".into()), Value::Int(*limit as i64));
                 // data.insert("call_chain".into(), EvalValue::Array(call_chain.iter().map(|s| EvalValue::String(s.clone().into())).collect()));
                 "RecursionLimit"
             },
             Error::AllocationLimit { requested, used, limit } => {
-                data.insert(EvalKey("requested".into()), EvalValue::Int(*requested as i64));
-                data.insert(EvalKey("used".into()), EvalValue::Int(*used as i64));
-                data.insert(EvalKey("limit".into()), EvalValue::Int(*limit as i64));
+                data.insert(Key("requested".into()), Value::Int(*requested as i64));
+                data.insert(Key("used".into()), Value::Int(*used as i64));
+                data.insert(Key("limit".into()), Value::Int(*limit as i64));
                 "AllocationLimit"
             },
             Error::AllocationFailed { requested } => {
-                data.insert(EvalKey("requested".into()), EvalValue::Int(*requested as i64));
+                data.insert(Key("requested".into()), Value::Int(*requested as i64));
                 "AllocationFailed"
             },
             Error::StepLimit { limit } => {
                 // Saturate: a limit above i64::MAX is effectively unlimited anyway.
-                data.insert(EvalKey("limit".into()), EvalValue::Int(i64::try_from(*limit).unwrap_or(i64::MAX)));
+                data.insert(Key("limit".into()), Value::Int(i64::try_from(*limit).unwrap_or(i64::MAX)));
                 "StepLimit"
             },
             Error::InvalidInteger { value, source: _ } => {
-                data.insert(EvalKey("value".into()), EvalValue::String(value.clone().into()));
+                data.insert(Key("value".into()), Value::String(value.clone().into()));
                 "InvalidInteger"
             },
             Error::InvalidFloat { value, source: _ } => {
-                data.insert(EvalKey("value".into()), EvalValue::String(value.clone().into()));
+                data.insert(Key("value".into()), Value::String(value.clone().into()));
                 "InvalidFloat"
             },
             Error::InvalidJoker => {
                 "InvalidJoker"
             },
             Error::InvalidIdentifier { value } => {
-                data.insert(EvalKey("value".into()), EvalValue::String(value.clone().into()));
+                data.insert(Key("value".into()), Value::String(value.clone().into()));
                 "InvalidIdentifier"
             },
             Error::UnclosedFormula => {
@@ -716,32 +716,32 @@ impl Error {
             },
             Error::ForbiddenAllocation(msg) => {
                 if let Some(msg) = msg {
-                    data.insert(EvalKey("message".into()), EvalValue::String((*msg).into()));
+                    data.insert(Key("message".into()), Value::String((*msg).into()));
                 }
                 "ForbiddenAllocation"
             },
             Error::MissingBuiltin { name, message } => {
-                data.insert(EvalKey("name".into()), EvalValue::String(name.clone().into()));
-                data.insert(EvalKey("message".into()), EvalValue::String(message.clone().into()));
+                data.insert(Key("name".into()), Value::String(name.clone().into()));
+                data.insert(Key("message".into()), Value::String(message.clone().into()));
                 "MissingBuiltin"
             },
             Error::Context { message: _, source } => {
-                data.insert(EvalKey("source".into()), source.to_dict());
+                data.insert(Key("source".into()), source.to_dict());
                 "Context"
             },
             Error::Misc { message } => {
-                data.insert(EvalKey("message".into()), EvalValue::String(message.clone().into()));
+                data.insert(Key("message".into()), Value::String(message.clone().into()));
                 "Misc"
             }
             Error::Host(error) => {
-                data.insert(EvalKey("message".into()), EvalValue::String(error.to_string().into()));
+                data.insert(Key("message".into()), Value::String(error.to_string().into()));
                 "Host"
             }
         };
-        dict.insert(EvalKey("kind".into()), EvalValue::String(kind.into()));
-        dict.insert(EvalKey("msg".into()), EvalValue::String(self.to_string().into()));
-        dict.insert(EvalKey("data".into()), EvalValue::Object(Arc::from(data)));
-        EvalValue::Object(Arc::from(dict))
+        dict.insert(Key("kind".into()), Value::String(kind.into()));
+        dict.insert(Key("msg".into()), Value::String(self.to_string().into()));
+        dict.insert(Key("data".into()), Value::Dict(Arc::from(data)));
+        Value::Dict(Arc::from(dict))
     }
 }
 
@@ -919,6 +919,6 @@ macro_rules! bail {
     };
 }
 
-use crate::{parser::Token, values::{EvalKey, EvalValue}};
+use crate::{parser::Token, values::{Key, Value}};
 
 pub(crate) use {bail, error};

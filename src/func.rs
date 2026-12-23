@@ -2,7 +2,7 @@ use indexmap::{IndexMap, IndexSet};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
-use crate::{engine::FormulaEngine, env::{BindingPattern, Env, format_patterns}, expr::{Expr, ExprSerializer, ReplaceJokerResult}, values::EvalValue, err::Result};
+use crate::{engine::Engine, env::{BindingPattern, Env, format_patterns}, expr::{Expr, ExprSerializer, ReplaceJokerResult}, values::Value, err::Result};
 
 /// Declares the parsed definition of one user-defined formula function.
 ///
@@ -11,7 +11,7 @@ use crate::{engine::FormulaEngine, env::{BindingPattern, Env, format_patterns}, 
 /// the complete argument list through `args`. The body uses ordinary formula syntax and is
 /// evaluated once per call in the closure environment extended with those bindings.
 #[derive(Clone, Debug, PartialEq)]
-pub struct FormulaFunction {
+pub struct UserFunction {
     /// Ordered parameter patterns, or `None` when the function accepts any arity through `args`.
     pub(crate) parameters: Option<Arc<[BindingPattern]>>,
     /// Complete `${...}` formula resolved once for each call.
@@ -22,7 +22,7 @@ pub struct FormulaFunction {
 }
 /// Writes the function as formula source: `fn a, b -> body`, or `fn -> body` when it takes
 /// its arguments only through `args`.
-impl std::fmt::Display for FormulaFunction {
+impl std::fmt::Display for UserFunction {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         if let Some(parameters) = &self.parameters {
             write!(f, "fn {} -> {}", format_patterns(parameters), self.body)
@@ -32,7 +32,7 @@ impl std::fmt::Display for FormulaFunction {
     }
 }
 
-impl FormulaFunction {
+impl UserFunction {
     /// Creates a function definition from its parameter patterns and body.
     pub fn new(parameters: Option<Arc<[BindingPattern]>>, body: Arc<Expr>) -> Self {
         let mut bound = IndexSet::new();
@@ -68,8 +68,8 @@ pub struct FormulaFunctionSerializer {
     body: Box<ExprSerializer>,
 }
 /// Copies the function's parameters and converts its body.
-impl From<&FormulaFunction> for FormulaFunctionSerializer {
-    fn from(function: &FormulaFunction) -> Self {
+impl From<&UserFunction> for FormulaFunctionSerializer {
+    fn from(function: &UserFunction) -> Self {
         Self {
             parameters: function
                 .parameters
@@ -84,7 +84,7 @@ impl From<&FormulaFunction> for FormulaFunctionSerializer {
 /// # Errors
 ///
 /// Fails when the stored body is not a valid expression (see [`ExprSerializer`]).
-impl TryFrom<FormulaFunctionSerializer> for FormulaFunction {
+impl TryFrom<FormulaFunctionSerializer> for UserFunction {
     type Error = crate::err::Error;
     fn try_from(serializer: FormulaFunctionSerializer) -> Result<Self, Self::Error> {
         Ok(Self::new(
@@ -99,22 +99,22 @@ impl TryFrom<FormulaFunctionSerializer> for FormulaFunction {
 /// Only referenced local values are captured. Engine globals remain dynamic and are
 /// resolved at call time.
 #[derive(Clone, Debug, PartialEq)]
-pub struct FormulaClosure {
+pub struct Closure {
     /// Parsed function definition shared with the cached formula AST.
-    pub definition: FormulaFunction,
+    pub definition: UserFunction,
     /// Free lexical bindings copied by value when the function expression was evaluated.
-    pub captures: Arc<IndexMap<Arc<str>, EvalValue>>,
+    pub captures: Arc<IndexMap<Arc<str>, Value>>,
 }
 
 /// Serde-friendly mirror of [`FormulaClosure`]: the definition and its captured values by name.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FormulaClosureSerializer {
     definition: FormulaFunctionSerializer,
-    captures: IndexMap<String, EvalValue>,
+    captures: IndexMap<String, Value>,
 }
 /// Copies the definition and every captured value.
-impl From<&FormulaClosure> for FormulaClosureSerializer {
-    fn from(closure: &FormulaClosure) -> Self {
+impl From<&Closure> for FormulaClosureSerializer {
+    fn from(closure: &Closure) -> Self {
         Self {
             definition: FormulaFunctionSerializer::from(&closure.definition),
             captures: closure
@@ -130,7 +130,7 @@ impl From<&FormulaClosure> for FormulaClosureSerializer {
 /// # Errors
 ///
 /// Fails when the stored definition is invalid.
-impl TryFrom<FormulaClosureSerializer> for FormulaClosure {
+impl TryFrom<FormulaClosureSerializer> for Closure {
     type Error = crate::err::Error;
     fn try_from(serializer: FormulaClosureSerializer) -> Result<Self, Self::Error> {
         Ok(Self {
@@ -146,9 +146,9 @@ impl TryFrom<FormulaClosureSerializer> for FormulaClosure {
     }
 }
 
-impl FormulaClosure {
+impl Closure {
     /// Wraps a function definition that has no lexical creation environment.
-    pub fn without_captures(definition: FormulaFunction) -> Self {
+    pub fn without_captures(definition: UserFunction) -> Self {
         Self {
             definition,
             captures: Arc::new(IndexMap::new()),
@@ -156,7 +156,7 @@ impl FormulaClosure {
     }
 }
 /// Writes the definition, preceded by its captures as `|name: value, ...|` when it has any.
-impl std::fmt::Display for FormulaClosure {
+impl std::fmt::Display for Closure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         if self.captures.is_empty() {
             write!(f, "{}", self.definition)
@@ -178,13 +178,13 @@ impl std::fmt::Display for FormulaClosure {
 /// It receives the already-evaluated arguments (for a method, the receiver comes first), the
 /// engine (for randomness, limits and calling back into formulas) and the caller's
 /// environment. It must be `Send + Sync` so that registries can be shared between threads.
-pub type BuiltinFn = dyn Fn(&[EvalValue], &mut FormulaEngine, &Env) -> Result<EvalValue> + Send + Sync + 'static;
+pub type BuiltinFn = dyn Fn(&[Value], &mut Engine, &Env) -> Result<Value> + Send + Sync + 'static;
 
 /// Callable formula value backed by either a lexical closure or a registered built-in.
 #[derive(Clone)]
 pub enum Function {
     /// A function written in the formula language, with its captured variables.
-    User(FormulaClosure),
+    User(Closure),
     /// A function implemented in Rust, with the name it is registered under. The name is what
     /// gets serialized and shown in errors.
     Builtin(Arc<str>, Arc<BuiltinFn>),
@@ -263,7 +263,7 @@ impl TryFrom<FunctionSerializer> for Function {
     }
 }
 
-impl FormulaFunction {
+impl UserFunction {
     /// Returns the distinct free names referenced by this function, in source traversal order.
     pub(crate) fn free_variables(&self) -> IndexSet<Arc<str>> {
         let mut bound = IndexSet::new();

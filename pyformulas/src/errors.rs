@@ -63,7 +63,7 @@ pub fn to_py_err(py: Python<'_>, error: formulas::Error) -> PyErr {
 
 /// Wraps a Python exception so it can cross a formula evaluation unchanged.
 pub fn from_py_err(error: PyErr) -> formulas::Error {
-    formulas::Error::Host(formulas::err::HostError::new(error))
+    formulas::Error::Host(formulas::HostError::new(error))
 }
 
 /// Selects the exception class from the innermost error.
@@ -87,13 +87,13 @@ fn build(py: Python<'_>, error: &formulas::Error) -> PyResult<PyErr> {
     let value = exception.value(py);
 
     // `to_dict` already describes the error the way formulas see it in `try`.
-    let formulas::EvalValue::Object(dict) = error.to_dict() else {
+    let formulas::Value::Dict(dict) = error.to_dict() else {
         unreachable!("Error::to_dict returns a dictionary");
     };
     let field = |name: &str| {
-        dict.get(&formulas::EvalKey(formulas::EvalValue::String(name.into())))
+        dict.get(&formulas::Key(formulas::Value::String(name.into())))
             .cloned()
-            .unwrap_or(formulas::EvalValue::Null)
+            .unwrap_or(formulas::Value::Null)
     };
     value.setattr("kind", ev_to_py(py, field("kind"))?)?;
     value.setattr("data", ev_to_py(py, field("data"))?)?;

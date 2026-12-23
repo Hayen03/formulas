@@ -5,7 +5,7 @@ use crate::{env::Env, errors::to_py_err, expr::Expr, values::ev_to_py};
 
 #[pyclass]
 pub struct Engine {
-    inner: formulas::FormulaEngine,
+    inner: formulas::Engine,
 }
 
 #[pymethods]
@@ -24,13 +24,13 @@ impl Engine {
         max_rec: Option<usize>,
         allow_alloc: Option<bool>,
     ) -> PyResult<Self> {
-        let mut inner = formulas::FormulaEngine::new(seed);
+        let mut inner = formulas::Engine::new(seed);
         if globals.is_some() || !builtins {
             let user = Env::coerce(py, globals)?;
             let globals = if builtins {
                 let arena = Arena::new();
                 let user = user.get().materialize(py, &arena);
-                user.clone().with_parent(&formulas::builtins::GLOBAL_ENV).solidified()
+                user.clone().with_parent(&formulas::GLOBAL_ENV).solidified()
             } else {
                 user.get().to_owned_env(py)
             };

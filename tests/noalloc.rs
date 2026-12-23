@@ -22,7 +22,7 @@
 //! NOALLOC_TRACE=1 cargo test --test noalloc let_simple -- --nocapture
 //! ```
 
-use formulas::{Env, Error, EvalValue, FormulaEngine, Parser, Tokenizer};
+use formulas::{Env, Error, Value, Engine, Parser, Tokenizer};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 
@@ -104,15 +104,15 @@ fn parse(source: &str) -> formulas::Expr {
 /// The variables every case can use. Everything here is built before measuring, the way
 /// a host would prepare its environment outside the real-time thread.
 fn fixture() -> Env<'static> {
-    let mut engine = FormulaEngine::new(Some(1));
+    let mut engine = Engine::new(Some(1));
     let empty = Env::new();
     let mut env = Env::new();
-    let mut set = |name: &str, value: EvalValue| env.insert(name, value).unwrap();
-    set("x", EvalValue::Float(0.5));
-    set("n", EvalValue::Int(7));
-    set("flag", EvalValue::Bool(true));
-    set("nothing", EvalValue::Null);
-    set("s", EvalValue::String("hello".into()));
+    let mut set = |name: &str, value: Value| env.insert(name, value).unwrap();
+    set("x", Value::Float(0.5));
+    set("n", Value::Int(7));
+    set("flag", Value::Bool(true));
+    set("nothing", Value::Null);
+    set("s", Value::String("hello".into()));
     set("xs", engine.evaluate("[1, 2, 3]", &empty).unwrap());
     set("pair", engine.evaluate("[10, 20]", &empty).unwrap());
     set("nested", engine.evaluate("[[1, 2], [3, 4]]", &empty).unwrap());
@@ -128,13 +128,13 @@ fn fixture() -> Env<'static> {
     env
 }
 
-fn noalloc_engine() -> FormulaEngine {
-    FormulaEngine::new(Some(1)).with_max_rec(16)
+fn noalloc_engine() -> Engine {
+    Engine::new(Some(1)).with_max_rec(16)
 }
 
 /// Evaluates `source` without allocations, after one warm-up run, and returns the result
 /// of the measured run with its allocation count.
-fn measure(engine: &mut FormulaEngine, source: &str, env: &Env) -> (formulas::Result<EvalValue>, usize) {
+fn measure(engine: &mut Engine, source: &str, env: &Env) -> (formulas::Result<Value>, usize) {
     let ast = parse(source);
     let _ = engine.evalexpr_noalloc(&ast, env);
     count_allocations(|| engine.evalexpr_noalloc(&ast, env))
@@ -143,7 +143,7 @@ fn measure(engine: &mut FormulaEngine, source: &str, env: &Env) -> (formulas::Re
 /// Must succeed, agree with normal mode, and not allocate.
 fn check_ok(source: &str) {
     let env = fixture();
-    let expected = FormulaEngine::new(Some(1))
+    let expected = Engine::new(Some(1))
         .evalexpr(&parse(source), &env)
         .unwrap_or_else(|e| panic!("`{source}` fails even in normal mode: {e:#}"));
     let mut engine = noalloc_engine();
@@ -396,7 +396,7 @@ mod errors {
 #[test]
 fn mode_is_restored_after_noalloc_call() {
     let env = fixture();
-    let mut engine = FormulaEngine::new(Some(1));
+    let mut engine = Engine::new(Some(1));
     assert!(engine.evalexpr_noalloc(&parse("[1]"), &env).is_err());
     assert!(engine.evalexpr(&parse("[1]"), &env).is_ok(), "allocations stayed forbidden");
 }
@@ -405,7 +405,7 @@ fn mode_is_restored_after_noalloc_call() {
 #[test]
 fn engine_level_flag_applies_to_evalexpr() {
     let env = fixture();
-    let mut engine = FormulaEngine::new(Some(1)).with_allow_alloc(false);
+    let mut engine = Engine::new(Some(1)).with_allow_alloc(false);
     let error = engine.evalexpr(&parse("[1]"), &env).unwrap_err();
     assert!(matches!(error.without_context(), Error::ForbiddenAllocation(_)), "{error:#}");
     let (result, allocations) = {
@@ -422,7 +422,7 @@ fn engine_level_flag_applies_to_evalexpr() {
 #[test]
 fn evaluate_refuses_when_allocations_are_forbidden() {
     let env = fixture();
-    let mut engine = FormulaEngine::new(Some(1)).with_allow_alloc(false);
+    let mut engine = Engine::new(Some(1)).with_allow_alloc(false);
     match engine.evaluate("1 + 1", &env) {
         Ok(value) => panic!("evaluate succeeded with {value}; it parses, so it allocates"),
         Err(error) => assert!(matches!(error.without_context(), Error::ForbiddenAllocation(_)), "{error:#}"),

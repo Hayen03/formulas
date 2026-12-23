@@ -1,31 +1,31 @@
 use std::{cmp::Ordering, sync::Arc};
 
-use crate::engine::FormulaEngine;
+use crate::engine::Engine;
 use crate::env::Env;
 use crate::err::{ArgumentCount, Error, Message, Result, ResultContext, bail, error};
 use crate::func::Function;
 use crate::utils::{compare_values, expect_arity, expect_arity_between, full_formula, get_path, has_path, indexof_object, indexof_str, minmax, mul_values, normalize_index, pop_values, power_values, python_round, range_values, shuffle, sum_values, try_i64_to_f64, zip_arrays};
-use crate::values::{EvalKey, EvalType, EvalValue};
+use crate::values::{Key, Type, Value};
 use indexmap::IndexMap;
 use rand::RngExt;
 use std::sync::LazyLock as Lazy;
 
 /// Registers `func` as a global built-in called `name`.
-fn build_env(env: &mut Env, name: &str, func: fn(&[EvalValue], &mut FormulaEngine, &Env) -> Result<EvalValue>) {
-    let (key, f) = EvalValue::func(name, func);
+fn build_env(env: &mut Env, name: &str, func: fn(&[Value], &mut Engine, &Env) -> Result<Value>) {
+    let (key, f) = Value::func(name, func);
     env.insert(key, f).unwrap();
 }
 /// Registers `func` as the method `name` of the type `typ`. The built-in's own name is
 /// `{typ}_{name}` (for example `list_sum`), which keeps it unique in [`ALL_BUILTINS`] and is
 /// the name used when the function is serialized.
-fn build_dict(dict: &mut IndexMap<Arc<str>, EvalValue>, typ: &str, name: &str, func: fn(&[EvalValue], &mut FormulaEngine, &Env) -> Result<EvalValue>) {
+fn build_dict(dict: &mut IndexMap<Arc<str>, Value>, typ: &str, name: &str, func: fn(&[Value], &mut Engine, &Env) -> Result<Value>) {
     let key: Arc<str> = Arc::from(format!("{typ}_{name}"));
-    dict.insert(name.into(), EvalValue::Func(Function::Builtin(key, Arc::new(func)).into()));
+    dict.insert(name.into(), Value::Func(Function::Builtin(key, Arc::new(func)).into()));
 }
 /// Copies every built-in of a registry into `dict`, keyed by its unique built-in name.
-fn insert_registry(dict: &mut IndexMap<Arc<str>, EvalValue>, reg: &IndexMap<Arc<str>, EvalValue>) {
+fn insert_registry(dict: &mut IndexMap<Arc<str>, Value>, reg: &IndexMap<Arc<str>, Value>) {
     for value in reg.values() {
-        if let EvalValue::Func(function) = value {
+        if let Value::Func(function) = value {
             if let Function::Builtin(key, _) = function.as_ref() {
                 dict.insert(key.clone(), value.clone());
             }
@@ -49,9 +49,9 @@ pub static GLOBAL_ENV: Lazy<Env<'static>> = Lazy::new(|| {
     build_env(&mut env, "abs", number_abs);
     build_env(&mut env, "pow", number_pow);
     build_env(&mut env, "round", number_round);
-    for value_type in [EvalType::Bool, EvalType::Int, EvalType::Float, EvalType::Str,
-        EvalType::List, EvalType::Dict, EvalType::Func, EvalType::Type] {
-        env.insert(value_type.name(), EvalValue::Type(value_type)).unwrap();
+    for value_type in [Type::Bool, Type::Int, Type::Float, Type::Str,
+        Type::List, Type::Dict, Type::Func, Type::Type] {
+        env.insert(value_type.name(), Value::Type(value_type)).unwrap();
     }
     build_env(&mut env, "zip", zip);
     build_env(&mut env, "len", len);
@@ -118,10 +118,10 @@ pub static GLOBAL_ENV: Lazy<Env<'static>> = Lazy::new(|| {
 ///
 /// Fails for a negative count, fewer than one side, or a sum too large for an integer.
 pub fn dice(
-    arguments: &[EvalValue],
-    formula: &mut FormulaEngine,
+    arguments: &[Value],
+    formula: &mut Engine,
     _env: &Env,
-) -> Result<EvalValue> {
+) -> Result<Value> {
     expect_arity("dice", &arguments, 2)?;
     let number = arguments[0].to_i64()?;
     let sides = arguments[1].to_i64()?;
@@ -131,7 +131,7 @@ pub fn dice(
     if number > DICE_EXACT_LIMIT {
         // Constant time, so a single step whatever the number of dice.
         formula.charge_steps(1)?;
-        return Ok(EvalValue::Int(approximate_dice_sum(number, sides, formula)?));
+        return Ok(Value::Int(approximate_dice_sum(number, sides, formula)?));
     }
     // One step per die actually rolled.
     formula.charge_steps(number as u64)?;
@@ -141,7 +141,7 @@ pub fn dice(
             .checked_add(formula.rng.random_range(1..=sides))
             .ok_or_else(|| error!(Overflow, "Numeric overflow while rolling dice"))?;
     }
-    Ok(EvalValue::Int(total))
+    Ok(Value::Int(total))
 }
 
 /// Above this many dice, [`dice`] samples the sum from a normal approximation
@@ -155,7 +155,7 @@ pub const DICE_EXACT_LIMIT: i64 = 100;
 /// drawn with the Box-Muller transform is scaled to that curve, rounded to the nearest
 /// integer and clamped to the possible range `[n, n*s]`. Beyond about 30 dice the
 /// difference from the exact distribution is negligible for game use.
-fn approximate_dice_sum(number: i64, sides: i64, formula: &mut FormulaEngine) -> Result<i64> {
+fn approximate_dice_sum(number: i64, sides: i64, formula: &mut Engine) -> Result<i64> {
     let (n, s) = (number as f64, sides as f64);
     let mean = n * (s + 1.0) / 2.0;
     let deviation = (n * (s * s - 1.0) / 12.0).sqrt();
@@ -178,10 +178,10 @@ fn approximate_dice_sum(number: i64, sides: i64, formula: &mut FormulaEngine) ->
 ///
 /// Fails with no arguments.
 pub fn min(
-    arguments: &[EvalValue],
-    _formula: &mut FormulaEngine,
+    arguments: &[Value],
+    _formula: &mut Engine,
     _env: &Env,
-) -> Result<EvalValue> {
+) -> Result<Value> {
     minmax(&arguments, Ordering::Less)
 }
 /// `max(a, b, ...)`, or the method `x.max(y, ...)` on numbers: the largest argument by
@@ -192,10 +192,10 @@ pub fn min(
 ///
 /// Fails with no arguments.
 pub fn max(
-    arguments: &[EvalValue],
-    _formula: &mut FormulaEngine,
+    arguments: &[Value],
+    _formula: &mut Engine,
     _env: &Env,
-) -> Result<EvalValue> {
+) -> Result<Value> {
     minmax(&arguments, Ordering::Greater)
 }
 
@@ -206,14 +206,14 @@ pub fn max(
 ///
 /// Fails with no arguments or when an argument is not a list.
 pub fn zip(
-    arguments: &[EvalValue],
-    formula: &mut FormulaEngine,
+    arguments: &[Value],
+    formula: &mut Engine,
     _env: &Env,
-) -> Result<EvalValue> {
+) -> Result<Value> {
     let mut args = Vec::new();
     for argument in arguments.iter() {
         match argument {
-            EvalValue::Array(values) => args.push(values.clone()),
+            Value::List(values) => args.push(values.clone()),
             _ => bail!(Type, "zip requires lists as arguments"),
         }
     }
@@ -232,28 +232,28 @@ pub fn zip(
 ///
 /// A type error for any other value.
 pub fn len(
-    arguments: &[EvalValue],
-    _formula: &mut FormulaEngine,
+    arguments: &[Value],
+    _formula: &mut Engine,
     _env: &Env,
-) -> Result<EvalValue> {
+) -> Result<Value> {
     expect_arity("len", &arguments, 1)?;
     match &arguments[0] {
-        EvalValue::Array(values) => Ok(EvalValue::Int(values.len() as i64)),
-        EvalValue::Object(entries) => Ok(EvalValue::Int(entries.len() as i64)),
-        EvalValue::String(value) => Ok(EvalValue::Int(value.chars().count() as i64)),
+        Value::List(values) => Ok(Value::Int(values.len() as i64)),
+        Value::Dict(entries) => Ok(Value::Int(entries.len() as i64)),
+        Value::String(value) => Ok(Value::Int(value.chars().count() as i64)),
         _ => bail!(Type, "len requires a list, dictionary, or string"),
     }
 }
 
 /// Tests if there is a variable with the name given as the argument within the environment.
 pub fn exists(
-    arguments: &[EvalValue],
-    _formula: &mut FormulaEngine,
+    arguments: &[Value],
+    _formula: &mut Engine,
     env: &Env,
-) -> Result<EvalValue> {
+) -> Result<Value> {
     expect_arity("exists", &arguments, 1)?;
     match &arguments[0] {
-        EvalValue::String(name) => Ok(EvalValue::Bool(env.get(name).is_some())),
+        Value::String(name) => Ok(Value::Bool(env.get(name).is_some())),
         _ => bail!(Type, "exists requires a string"),
     }
 }
@@ -264,27 +264,27 @@ pub fn exists(
 ///
 /// Fails unless the argument is a list of two-element lists.
 pub fn fromentries(
-    arguments: &[EvalValue],
-    formula: &mut FormulaEngine,
+    arguments: &[Value],
+    formula: &mut Engine,
     _env: &Env,
-) -> Result<EvalValue> {
+) -> Result<Value> {
     expect_arity("fromentries", &arguments, 1)?;
     match &arguments[0] {
-        EvalValue::Array(entries) => {
+        Value::List(entries) => {
             if !formula.allow_alloc {
                 return Err(Error::ForbiddenAllocation(Some("Attempted to use `fromentries` when allocations are not allowed")));
             }
             let mut obj = IndexMap::new();
             for entry in entries.iter() {
                 match entry {
-                    EvalValue::Array(pair) if pair.len() == 2 => {
-                        let key = EvalKey(pair[0].clone());
+                    Value::List(pair) if pair.len() == 2 => {
+                        let key = Key(pair[0].clone());
                         obj.insert(key, pair[1].clone());
                     }
                     _ => bail!(Type, "fromentries requires a list of pairs"),
                 }
             }
-            Ok(EvalValue::Object(Arc::from(obj)))
+            Ok(Value::Dict(Arc::from(obj)))
         }
         _ => bail!(Type, "fromentries requires a list"),
     }
@@ -292,21 +292,21 @@ pub fn fromentries(
 /// `random()`: a uniformly distributed float between [0.0, 1.0), drawn
 /// from the engine's RNG.
 pub fn random(
-    arguments: &[EvalValue],
-    formula: &mut FormulaEngine,
+    arguments: &[Value],
+    formula: &mut Engine,
     _env: &Env,
-) -> Result<EvalValue> {
+) -> Result<Value> {
     expect_arity("random", &arguments, 0)?;
-    Ok(EvalValue::Float(formula.rng.random_range(0.0..1.0)))
+    Ok(Value::Float(formula.rng.random_range(0.0..1.0)))
 }
 /// `range(stop)`, `range(start, stop)`, `range(start, stop, step)`: the list of integers from
 /// `start` (default 0) up to but excluding `stop`, every `step` (default 1, may be negative).
 /// See `range_values` for the details and errors.
 pub fn range(
-    arguments: &[EvalValue],
-    formula: &mut FormulaEngine,
+    arguments: &[Value],
+    formula: &mut Engine,
     _env: &Env,
-) -> Result<EvalValue> {
+) -> Result<Value> {
     if !formula.allow_alloc {
         return Err(Error::ForbiddenAllocation(Some("Attempted to use `range` when allocations are not allowed")));
     }
@@ -324,27 +324,27 @@ pub fn range(
 /// Fails when the text does not parse or evaluate, or when `variables` is not a dictionary
 /// with string keys.
 pub fn eval(
-    arguments: &[EvalValue],
-    formula: &mut FormulaEngine,
+    arguments: &[Value],
+    formula: &mut Engine,
     env: &Env,
-) -> Result<EvalValue> {
+) -> Result<Value> {
     expect_arity_between("eval", arguments.len(), 1, 2)?;
     if !formula.allow_alloc {
         return Err(Error::ForbiddenAllocation(Some("Attempted to use `eval` when allocations are not allowed")));
     }
     let expr = &arguments[0];
     let expression = match expr {
-        EvalValue::String(s) => s.clone(),
+        Value::String(s) => s.clone(),
         _ => return Ok(expr.clone()),
     };
     let local_env = if arguments.len() == 2 {
         let mut map = IndexMap::new();
-        let EvalValue::Object(obj) = &arguments[1] else {
+        let Value::Dict(obj) = &arguments[1] else {
             bail!(Type, "eval requires a dictionary as its second argument")
         };
         for (key, value) in obj.iter() {
             match &key.0 {
-                EvalValue::String(s) => {
+                Value::String(s) => {
                     map.insert(s.clone(), value.clone());
                 }
                 _ => bail!(Type, "eval requires a dictionary with string keys"),
@@ -358,22 +358,22 @@ pub fn eval(
     if let Some(full) = full_formula(&expression) {
         formula.evaluate(full, &local_env)
     } else {
-        Ok(EvalValue::String(formula.format(expression, &local_env)?))
+        Ok(Value::String(formula.format(expression, &local_env)?))
     }
 }
 /// `error(message)`: fails on purpose with [`Error::User`] carrying the message (rendered
 /// as formula source). Without a message, the text is `Error!`. Catch it with `try`.
 pub fn error(
-    arguments: &[EvalValue],
-    formula: &mut FormulaEngine,
+    arguments: &[Value],
+    formula: &mut Engine,
     _env: &Env,
-) -> Result<EvalValue> {
+) -> Result<Value> {
     if let Some(msg) = arguments.get(0) {
         if !formula.allow_alloc {
             // Formatting the value allocates. A string the formula already holds is
             // shared instead.
             return Err(match msg {
-                EvalValue::String(text) => Error::User(Message::Shared(text.clone())),
+                Value::String(text) => Error::User(Message::Shared(text.clone())),
                 _ => Error::User(Message::Static("error() was called with a value that cannot be shown without allocating")),
             });
         }
@@ -385,20 +385,20 @@ pub fn error(
 }
 /// Finds a value in a list, substring in a string, or value in a dictionary.
 pub fn indexof(
-    arguments: &[EvalValue],
-    formula: &mut FormulaEngine,
+    arguments: &[Value],
+    formula: &mut Engine,
     env: &Env,
-) -> Result<EvalValue> {
+) -> Result<Value> {
     expect_arity("indexof", arguments, 2)?;
     match &arguments[0] {
-        EvalValue::Array(_) => array_indexof(arguments, formula, env),
-        EvalValue::String(haystack) => {
-            let EvalValue::String(needle) = &arguments[1] else {
+        Value::List(_) => array_indexof(arguments, formula, env),
+        Value::String(haystack) => {
+            let Value::String(needle) = &arguments[1] else {
                 bail!(Type, "indexof requires a string to search for in a string")
             };
             Ok(indexof_str(haystack, needle))
         }
-        EvalValue::Object(values) => Ok(indexof_object(values, &arguments[1])),
+        Value::Dict(values) => Ok(indexof_object(values, &arguments[1])),
         value => bail!(Type,
             "indexof cannot search in {}: a list, string, or dictionary is required",
             value.diagnostic()
@@ -408,12 +408,12 @@ pub fn indexof(
 
 /// Calls a function with every item from a list as one positional argument.
 pub fn apply(
-    arguments: &[EvalValue],
-    formula: &mut FormulaEngine,
+    arguments: &[Value],
+    formula: &mut Engine,
     env: &Env,
-) -> Result<EvalValue> {
+) -> Result<Value> {
     expect_arity("apply", arguments, 2)?;
-    let EvalValue::Array(values) = &arguments[1] else {
+    let Value::List(values) = &arguments[1] else {
         bail!(Type, "apply requires a list as its second argument")
     };
     arguments[0].clone().call(values, formula, env)
@@ -421,21 +421,21 @@ pub fn apply(
 
 /// Returns a NaN (Not a Number) float value.
 pub fn nan(
-    arguments: &[EvalValue],
-    _formula: &mut FormulaEngine,
+    arguments: &[Value],
+    _formula: &mut Engine,
     _env: &Env,
-) -> Result<EvalValue> {
+) -> Result<Value> {
     expect_arity("nan", arguments, 0)?;
-    Ok(EvalValue::Float(f64::NAN))
+    Ok(Value::Float(f64::NAN))
 }
 /// Returns an infinite float value.
 pub fn inf(
-    arguments: &[EvalValue],
-    _formula: &mut FormulaEngine,
+    arguments: &[Value],
+    _formula: &mut Engine,
     _env: &Env,
-) -> Result<EvalValue> {
+) -> Result<Value> {
     expect_arity("inf", arguments, 0)?;
-    Ok(EvalValue::Float(f64::INFINITY))
+    Ok(Value::Float(f64::INFINITY))
 }
 /// Compares two numeric values and returns an integer indicating their order.
 /// Returns a negative integer if the first is less than the second,
@@ -443,24 +443,24 @@ pub fn inf(
 /// Both arguments must be numeric (either integers or floats).
 /// Uses total ordering for floating-point comparisons.
 pub fn order(
-    arguments: &[EvalValue],
-    _formula: &mut FormulaEngine,
+    arguments: &[Value],
+    _formula: &mut Engine,
     _env: &Env,
-) -> Result<EvalValue> {
+) -> Result<Value> {
     expect_arity("order", arguments, 2)?;
     let a = &arguments[0];
     let b = &arguments[1];
-    Ok(EvalValue::Int(a.total_cmp(b) as i64))
+    Ok(Value::Int(a.total_cmp(b) as i64))
 }
 /// Tries to call a function and optionally handles errors.
 /// The first argument must be a function.
 /// The second argument, if provided, must be a function that takes an error dictionary.
 /// Returns the result of the first function if it succeeds, otherwise calls the error handler or returns `null`.
 pub fn fn_try(
-    arguments: &[EvalValue],
-    formula: &mut FormulaEngine,
+    arguments: &[Value],
+    formula: &mut Engine,
     env: &Env,
-) -> Result<EvalValue> {
+) -> Result<Value> {
     if arguments.len() < 1 || arguments.len() > 2 {
         return Err(Error::Arity { 
             function: "try".into(), 
@@ -488,7 +488,7 @@ pub fn fn_try(
                 }
                 return e.clone().call(&[err.to_dict()], formula, env);
             }
-            Ok(EvalValue::Null)
+            Ok(Value::Null)
         }
     }
     
@@ -496,36 +496,36 @@ pub fn fn_try(
 /// Look up a method on a value and returns it if found (null otherwise).
 /// Usefull in case a field in a dictionary shadows a registered method.
 pub fn method(
-    arguments: &[EvalValue],
-    _formula: &mut FormulaEngine,
+    arguments: &[Value],
+    _formula: &mut Engine,
     _env: &Env,
-) -> Result<EvalValue> {
+) -> Result<Value> {
     expect_arity("method", arguments, 2)?;
     let obj = &arguments[0];
     let met = match &arguments[1] {
-        EvalValue::String(s) => s.clone(),
+        Value::String(s) => s.clone(),
         _ => bail!(Type, "method requires a string as its second argument"),
     };
     let reg = match obj.method_registry() {
         Some(reg) => reg,
-        None => return Ok(EvalValue::Null),
+        None => return Ok(Value::Null),
     };
     match reg.get(&met) {
         Some(m) => Ok(m.clone()),
-        None => Ok(EvalValue::Null),
+        None => Ok(Value::Null),
     }
 }
 
 /// Generates a list by calling a function for each index from 0 to n-1.
 /// equiv to range(n).map(f), but avoid generating the whole range list in memory.
 pub fn genlist(
-    arguments: &[EvalValue],
-    formula: &mut FormulaEngine,
+    arguments: &[Value],
+    formula: &mut Engine,
     env: &Env,
-) -> Result<EvalValue> {
+) -> Result<Value> {
     expect_arity("genlist", arguments, 2)?;
     let n = match &arguments[0] {
-        EvalValue::Int(n) => *n,
+        Value::Int(n) => *n,
         _ => bail!(Type, "genlist requires an integer as its first argument"),
     };
     if n < 0 {
@@ -536,34 +536,34 @@ pub fn genlist(
 
     let mut list = formula.try_vec(n)?;
     for i in 0..n {
-        list.push(f.clone().call(&[EvalValue::Int(i as i64)], formula, env)?);
+        list.push(f.clone().call(&[Value::Int(i as i64)], formula, env)?);
     }
-    Ok(EvalValue::Array(list.into()))
+    Ok(Value::List(list.into()))
 }
 
 /// `sin(x)`, or `x.sin()`: the sine of `x` radians, as a float.
 pub fn sin(
-    arguments: &[EvalValue],
-    _formula: &mut FormulaEngine,
+    arguments: &[Value],
+    _formula: &mut Engine,
     _env: &Env,
-) -> Result<EvalValue> {
+) -> Result<Value> {
     expect_arity("sin", arguments, 1)?;
     match &arguments[0] {
-        EvalValue::Int(n) => Ok(EvalValue::Float((*n as f64).sin())),
-        EvalValue::Float(n) => Ok(EvalValue::Float(n.sin())),
+        Value::Int(n) => Ok(Value::Float((*n as f64).sin())),
+        Value::Float(n) => Ok(Value::Float(n.sin())),
         _ => bail!(Type, "sin requires a number as its argument"),
     }
 }
 /// `cos(x)`, or `x.cos()`: the cosine of `x` radians, as a float.
 pub fn cos(
-    arguments: &[EvalValue],
-    _formula: &mut FormulaEngine,
+    arguments: &[Value],
+    _formula: &mut Engine,
     _env: &Env,
-) -> Result<EvalValue> {
+) -> Result<Value> {
     expect_arity("cos", arguments, 1)?;
     match &arguments[0] {
-        EvalValue::Int(n) => Ok(EvalValue::Float((*n as f64).cos())),
-        EvalValue::Float(n) => Ok(EvalValue::Float(n.cos())),
+        Value::Int(n) => Ok(Value::Float((*n as f64).cos())),
+        Value::Float(n) => Ok(Value::Float(n.cos())),
         _ => bail!(Type, "cos requires a number as its argument"),
     }
 }
@@ -573,20 +573,20 @@ pub fn cos(
 ///
 /// Fails when the result is not finite (an infinite or NaN argument).
 pub fn tan(
-    arguments: &[EvalValue],
-    _formula: &mut FormulaEngine,
+    arguments: &[Value],
+    _formula: &mut Engine,
     _env: &Env,
-) -> Result<EvalValue> {
+) -> Result<Value> {
     expect_arity("tan", arguments, 1)?;
     let res = match &arguments[0] {
-        EvalValue::Int(n) =>(*n as f64).tan(),
-        EvalValue::Float(n) => n.tan(),
+        Value::Int(n) =>(*n as f64).tan(),
+        Value::Float(n) => n.tan(),
         _ => bail!(Type, "tan requires a number as its argument"),
     };
     if !res.is_finite() {
         return Err(Error::InvalidArgument("tan argument resulted in non-finite value".into()));
     }
-    Ok(EvalValue::Float(res))
+    Ok(Value::Float(res))
 }
 /// `cot(x)`, or `x.cot()`: the cotangent of `x` radians, `cos(x) / sin(x)`.
 ///
@@ -594,23 +594,23 @@ pub fn tan(
 ///
 /// Fails when the result is not finite, for example at `x = 0`.
 pub fn cot(
-    arguments: &[EvalValue],
-    _formula: &mut FormulaEngine,
+    arguments: &[Value],
+    _formula: &mut Engine,
     _env: &Env,
-) -> Result<EvalValue> {
+) -> Result<Value> {
     expect_arity("cot", arguments, 1)?;
     let res = match &arguments[0] {
-        EvalValue::Int(n) => {
+        Value::Int(n) => {
             let n = *n as f64;
             n.cos() / n.sin()
         },
-        EvalValue::Float(n) => n.cos() / n.sin(),
+        Value::Float(n) => n.cos() / n.sin(),
         _ => bail!(Type, "cot requires a number as its argument"),
     };
     if !res.is_finite() {
         return Err(Error::InvalidArgument("cot argument resulted in non-finite value".into()));
     }
-    Ok(EvalValue::Float(res))
+    Ok(Value::Float(res))
 }
 /// `asin(x)`, or `x.asin()`: the arcsine of `x`, in radians between `-pi/2` and `pi/2`.
 ///
@@ -618,20 +618,20 @@ pub fn cot(
 ///
 /// Fails when `x` is outside `[-1, 1]`.
 pub fn asin(
-    arguments: &[EvalValue],
-    _formula: &mut FormulaEngine,
+    arguments: &[Value],
+    _formula: &mut Engine,
     _env: &Env,
-) -> Result<EvalValue> {
+) -> Result<Value> {
     expect_arity("asin", arguments, 1)?;
     let x = match &arguments[0] {
-        EvalValue::Int(n) => *n as f64,
-        EvalValue::Float(n) => *n,
+        Value::Int(n) => *n as f64,
+        Value::Float(n) => *n,
         _ => bail!(Type, "asin requires a number as its argument"),
     };
     if x < -1.0 || x > 1.0 {
         return Err(Error::InvalidArgument("asin argument out of range".into()));
     }
-    Ok(EvalValue::Float(x.asin()))
+    Ok(Value::Float(x.asin()))
 }
 /// `acos(x)`, or `x.acos()`: the arccosine of `x`, in radians between `0` and `pi`.
 ///
@@ -639,53 +639,53 @@ pub fn asin(
 ///
 /// Fails when `x` is outside `[-1, 1]`.
 pub fn acos(
-    arguments: &[EvalValue],
-    _formula: &mut FormulaEngine,
+    arguments: &[Value],
+    _formula: &mut Engine,
     _env: &Env,
-) -> Result<EvalValue> {
+) -> Result<Value> {
     expect_arity("acos", arguments, 1)?;
     let x = match &arguments[0] {
-        EvalValue::Int(n) => *n as f64,
-        EvalValue::Float(n) => *n,
+        Value::Int(n) => *n as f64,
+        Value::Float(n) => *n,
         _ => bail!(Type, "acos requires a number as its argument"),
     };
     if x < -1.0 || x > 1.0 {
         return Err(Error::InvalidArgument("acos argument out of range".into()));
     }
-    Ok(EvalValue::Float(x.acos()))
+    Ok(Value::Float(x.acos()))
 }
 /// `atan(x)`, or `x.atan()`: the arctangent of `x`, in radians between `-pi/2` and `pi/2`.
 pub fn atan(
-    arguments: &[EvalValue],
-    _formula: &mut FormulaEngine,
+    arguments: &[Value],
+    _formula: &mut Engine,
     _env: &Env,
-) -> Result<EvalValue> {
+) -> Result<Value> {
     expect_arity("atan", arguments, 1)?;
     match &arguments[0] {
-        EvalValue::Int(n) => Ok(EvalValue::Float((*n as f64).atan())),
-        EvalValue::Float(n) => Ok(EvalValue::Float(n.atan())),
+        Value::Int(n) => Ok(Value::Float((*n as f64).atan())),
+        Value::Float(n) => Ok(Value::Float(n.atan())),
         _ => bail!(Type, "atan requires a number as its argument"),
     }
 }
 /// `atan2(y, x)`, or `y.atan2(x)`: the angle in radians of the point `(x, y)`, between
 /// `-pi` and `pi`. Note the argument order: `y` comes first.
 pub fn atan2(
-    arguments: &[EvalValue],
-    _formula: &mut FormulaEngine,
+    arguments: &[Value],
+    _formula: &mut Engine,
     _env: &Env,
-) -> Result<EvalValue> {
+) -> Result<Value> {
     expect_arity("atan2", arguments, 2)?;
     let x = match &arguments[1] {
-        EvalValue::Int(n) => *n as f64,
-        EvalValue::Float(n) => *n,
+        Value::Int(n) => *n as f64,
+        Value::Float(n) => *n,
         _ => bail!(Type, "atan2 requires numbers as its arguments"),
     };
     let y = match &arguments[0] {
-        EvalValue::Int(n) => *n as f64,
-        EvalValue::Float(n) => *n,
+        Value::Int(n) => *n as f64,
+        Value::Float(n) => *n,
         _ => bail!(Type, "atan2 requires numbers as its arguments"),
     };
-    Ok(EvalValue::Float(y.atan2(x)))
+    Ok(Value::Float(y.atan2(x)))
 }
 /// `sec(x)`, or `x.sec()`: the secant of `x` radians, `1 / cos(x)`.
 ///
@@ -693,21 +693,21 @@ pub fn atan2(
 ///
 /// Fails for a non-finite argument.
 pub fn sec(
-    arguments: &[EvalValue],
-    _formula: &mut FormulaEngine,
+    arguments: &[Value],
+    _formula: &mut Engine,
     _env: &Env,
-) -> Result<EvalValue> {
+) -> Result<Value> {
     expect_arity("sec", arguments, 1)?;
     let x = match &arguments[0] {
-        EvalValue::Int(n) => *n as f64,
-        EvalValue::Float(n) => *n,
+        Value::Int(n) => *n as f64,
+        Value::Float(n) => *n,
         _ => bail!(Type, "sec requires a number as its argument"),
     };
     if !x.is_finite() {
         return Err(Error::InvalidArgument("sec argument must be a finite number".into()));
     }
     // error or nan when cos(x) is zero?
-    Ok(EvalValue::Float(1.0 / x.cos()))
+    Ok(Value::Float(1.0 / x.cos()))
 }
 /// `csc(x)`, or `x.csc()`: the cosecant of `x` radians, `1 / sin(x)`. At `x = 0` the result
 /// is infinite rather than an error.
@@ -716,49 +716,49 @@ pub fn sec(
 ///
 /// Fails for a non-finite argument.
 pub fn csc(
-    arguments: &[EvalValue],
-    _formula: &mut FormulaEngine,
+    arguments: &[Value],
+    _formula: &mut Engine,
     _env: &Env,
-) -> Result<EvalValue> {
+) -> Result<Value> {
     expect_arity("csc", arguments, 1)?;
     let x = match &arguments[0] {
-        EvalValue::Int(n) => *n as f64,
-        EvalValue::Float(n) => *n,
+        Value::Int(n) => *n as f64,
+        Value::Float(n) => *n,
         _ => bail!(Type, "csc requires a number as its argument"),
     };
     if !x.is_finite() {
         return Err(Error::InvalidArgument("csc argument must be a finite number".into()));
     }
     // error or nan when sin(x) is zero?
-    Ok(EvalValue::Float(1.0 / x.sin()))
+    Ok(Value::Float(1.0 / x.sin()))
 }
 /// `pi()`: the constant π. Also available as `float.pi()`.
 pub fn pi(
-    arguments: &[EvalValue],
-    _formula: &mut FormulaEngine,
+    arguments: &[Value],
+    _formula: &mut Engine,
     _env: &Env,
-) -> Result<EvalValue> {
+) -> Result<Value> {
     expect_arity("pi", arguments, 0)?;
-    Ok(EvalValue::Float(std::f64::consts::PI))
+    Ok(Value::Float(std::f64::consts::PI))
 }
 /// `e()`: Euler's number. Also available as `float.e()`.
 pub fn e(
-    arguments: &[EvalValue],
-    _formula: &mut FormulaEngine,
+    arguments: &[Value],
+    _formula: &mut Engine,
     _env: &Env,
-) -> Result<EvalValue> {
+) -> Result<Value> {
     expect_arity("e", arguments, 0)?;
-    Ok(EvalValue::Float(std::f64::consts::E))
+    Ok(Value::Float(std::f64::consts::E))
 }
 /// `eps()`: the machine epsilon of floats, the gap between `1.0` and the next float. Also
 /// available as `float.eps()`.
 pub fn eps(
-    arguments: &[EvalValue],
-    _formula: &mut FormulaEngine,
+    arguments: &[Value],
+    _formula: &mut Engine,
     _env: &Env,
-) -> Result<EvalValue> {
+) -> Result<Value> {
     expect_arity("eps", arguments, 0)?;
-    Ok(EvalValue::Float(f64::EPSILON))
+    Ok(Value::Float(f64::EPSILON))
 }
 /// `radians(degrees)`, or `x.radians()`: converts an angle from degrees to radians.
 ///
@@ -766,20 +766,20 @@ pub fn eps(
 ///
 /// Fails for a non-finite argument.
 pub fn radians(
-    arguments: &[EvalValue],
-    _formula: &mut FormulaEngine,
+    arguments: &[Value],
+    _formula: &mut Engine,
     _env: &Env,
-) -> Result<EvalValue> {
+) -> Result<Value> {
     expect_arity("radians", arguments, 1)?;
     let x = match &arguments[0] {
-        EvalValue::Int(n) => *n as f64,
-        EvalValue::Float(n) => *n,
+        Value::Int(n) => *n as f64,
+        Value::Float(n) => *n,
         _ => bail!(Type, "radians requires a number as its argument"),
     };
     if !x.is_finite() {
         return Err(Error::InvalidArgument("radians argument must be a finite number".into()));
     }
-    Ok(EvalValue::Float(x.to_radians()))
+    Ok(Value::Float(x.to_radians()))
 }
 /// `degrees(radians)`, or `x.degrees()`: converts an angle from radians to degrees.
 ///
@@ -787,39 +787,39 @@ pub fn radians(
 ///
 /// Fails for a non-finite argument.
 pub fn degrees(
-    arguments: &[EvalValue],
-    _formula: &mut FormulaEngine,
+    arguments: &[Value],
+    _formula: &mut Engine,
     _env: &Env,
-) -> Result<EvalValue> {
+) -> Result<Value> {
     expect_arity("degrees", arguments, 1)?;
     let x = match &arguments[0] {
-        EvalValue::Int(n) => *n as f64,
-        EvalValue::Float(n) => *n,
+        Value::Int(n) => *n as f64,
+        Value::Float(n) => *n,
         _ => bail!(Type, "degrees requires a number as its argument"),
     };
     if !x.is_finite() {
         return Err(Error::InvalidArgument("degrees argument must be a finite number".into()));
     }
-    Ok(EvalValue::Float(x.to_degrees()))
+    Ok(Value::Float(x.to_degrees()))
 }
 /// `hypot(x, y)`, or `x.hypot(y)`: `sqrt(x² + y²)`, computed without intermediate overflow.
 pub fn hypot(
-    arguments: &[EvalValue],
-    _formula: &mut FormulaEngine,
+    arguments: &[Value],
+    _formula: &mut Engine,
     _env: &Env,
-) -> Result<EvalValue> {
+) -> Result<Value> {
     expect_arity("hypot", arguments, 2)?;
     let x = match &arguments[0] {
-        EvalValue::Float(f) => *f,
-        EvalValue::Int(i) => *i as f64,
+        Value::Float(f) => *f,
+        Value::Int(i) => *i as f64,
         _ => bail!(Type, "hypot requires numbers as its arguments"),
     };
     let y = match &arguments[1] {
-        EvalValue::Float(f) => *f,
-        EvalValue::Int(i) => *i as f64,
+        Value::Float(f) => *f,
+        Value::Int(i) => *i as f64,
         _ => bail!(Type, "hypot requires numbers as its arguments"),
     };
-    Ok(EvalValue::Float(x.hypot(y)))
+    Ok(Value::Float(x.hypot(y)))
 }
 /// `log(x, base)`, or `x.log(base)`: the logarithm of `x` in the given base.
 ///
@@ -827,19 +827,19 @@ pub fn hypot(
 ///
 /// Fails unless both arguments are finite and positive and the base is not 1.
 pub fn log(
-    arguments: &[EvalValue],
-    _formula: &mut FormulaEngine,
+    arguments: &[Value],
+    _formula: &mut Engine,
     _env: &Env,
-) -> Result<EvalValue> {
+) -> Result<Value> {
     expect_arity("log", arguments, 2)?;
     let x = match &arguments[0] {
-        EvalValue::Int(n) => *n as f64,
-        EvalValue::Float(n) => *n,
+        Value::Int(n) => *n as f64,
+        Value::Float(n) => *n,
         _ => bail!(Type, "log requires numbers as its arguments"),
     };
     let base = match &arguments[1] {
-        EvalValue::Int(n) => *n as f64,
-        EvalValue::Float(n) => *n,
+        Value::Int(n) => *n as f64,
+        Value::Float(n) => *n,
         _ => bail!(Type, "log requires numbers as its arguments"),
     };
     if !x.is_finite() || !base.is_finite() {
@@ -851,7 +851,7 @@ pub fn log(
     if base == 1.0 {
         return Err(Error::InvalidArgument("log base must not be 1".into()));
     }
-    Ok(EvalValue::Float(x.log(base)))
+    Ok(Value::Float(x.log(base)))
 }
 /// `ln(x)`, or `x.ln()`: the natural logarithm of `x`.
 ///
@@ -859,14 +859,14 @@ pub fn log(
 ///
 /// Fails unless `x` is finite and positive.
 pub fn ln(
-    arguments: &[EvalValue],
-    _formula: &mut FormulaEngine,
+    arguments: &[Value],
+    _formula: &mut Engine,
     _env: &Env,
-) -> Result<EvalValue> {
+) -> Result<Value> {
     expect_arity("ln", arguments, 1)?;
     let x = match &arguments[0] {
-        EvalValue::Int(n) => *n as f64,
-        EvalValue::Float(n) => *n,
+        Value::Int(n) => *n as f64,
+        Value::Float(n) => *n,
         _ => bail!(Type, "ln requires a number as its argument"),
     };
     if !x.is_finite() {
@@ -875,7 +875,7 @@ pub fn ln(
     if x <= 0.0 {
         return Err(Error::InvalidArgument("ln argument must be positive".into()));
     }
-    Ok(EvalValue::Float(x.ln()))
+    Ok(Value::Float(x.ln()))
 }
 /// `log2(x)`, or `x.log2()`: the base-2 logarithm of `x`.
 ///
@@ -883,14 +883,14 @@ pub fn ln(
 ///
 /// Fails unless `x` is finite and positive.
 pub fn log2(
-    arguments: &[EvalValue],
-    _formula: &mut FormulaEngine,
+    arguments: &[Value],
+    _formula: &mut Engine,
     _env: &Env,
-) -> Result<EvalValue> {
+) -> Result<Value> {
     expect_arity("log2", arguments, 1)?;
     let x = match &arguments[0] {
-        EvalValue::Int(n) => *n as f64,
-        EvalValue::Float(n) => *n,
+        Value::Int(n) => *n as f64,
+        Value::Float(n) => *n,
         _ => bail!(Type, "log2 requires a number as its argument"),
     };
     if !x.is_finite() {
@@ -899,7 +899,7 @@ pub fn log2(
     if x <= 0.0 {
         return Err(Error::InvalidArgument("log2 argument must be positive".into()));
     }
-    Ok(EvalValue::Float(x.log2()))
+    Ok(Value::Float(x.log2()))
 }
 /// `log10(x)`, or `x.log10()`: the base-10 logarithm of `x`.
 ///
@@ -907,14 +907,14 @@ pub fn log2(
 ///
 /// Fails unless `x` is finite and positive.
 pub fn log10(
-    arguments: &[EvalValue],
-    _formula: &mut FormulaEngine,
+    arguments: &[Value],
+    _formula: &mut Engine,
     _env: &Env,
-) -> Result<EvalValue> {
+) -> Result<Value> {
     expect_arity("log10", arguments, 1)?;
     let x = match &arguments[0] {
-        EvalValue::Int(n) => *n as f64,
-        EvalValue::Float(n) => *n,
+        Value::Int(n) => *n as f64,
+        Value::Float(n) => *n,
         _ => bail!(Type, "log10 requires a number as its argument"),
     };
     if !x.is_finite() {
@@ -923,7 +923,7 @@ pub fn log10(
     if x <= 0.0 {
         return Err(Error::InvalidArgument("log10 argument must be positive".into()));
     }
-    Ok(EvalValue::Float(x.log10()))
+    Ok(Value::Float(x.log10()))
 }
 /// `exp(x)`, or `x.exp()`: e raised to the power `x`. Large arguments give `inf`.
 ///
@@ -931,20 +931,20 @@ pub fn log10(
 ///
 /// Fails for a non-finite argument.
 pub fn exp(
-    arguments: &[EvalValue],
-    _formula: &mut FormulaEngine,
+    arguments: &[Value],
+    _formula: &mut Engine,
     _env: &Env,
-) -> Result<EvalValue> {
+) -> Result<Value> {
     expect_arity("exp", arguments, 1)?;
     let x = match &arguments[0] {
-        EvalValue::Int(n) => *n as f64,
-        EvalValue::Float(n) => *n,
+        Value::Int(n) => *n as f64,
+        Value::Float(n) => *n,
         _ => bail!(Type, "exp requires a number as its argument"),
     };
     if !x.is_finite() {
         return Err(Error::InvalidArgument("exp argument must be a finite number".into()));
     }
-    Ok(EvalValue::Float(x.exp()))
+    Ok(Value::Float(x.exp()))
 }
 /// `expm1(x)`, or `x.expm1()`: `exp(x) - 1`, accurate even when `x` is close to zero.
 ///
@@ -952,20 +952,20 @@ pub fn exp(
 ///
 /// Fails for a non-finite argument.
 pub fn expm1(
-    arguments: &[EvalValue],
-    _formula: &mut FormulaEngine,
+    arguments: &[Value],
+    _formula: &mut Engine,
     _env: &Env,
-) -> Result<EvalValue> {
+) -> Result<Value> {
     expect_arity("expm1", arguments, 1)?;
     let x = match &arguments[0] {
-        EvalValue::Int(n) => *n as f64,
-        EvalValue::Float(n) => *n,
+        Value::Int(n) => *n as f64,
+        Value::Float(n) => *n,
         _ => bail!(Type, "expm1 requires a number as its argument"),
     };
     if !x.is_finite() {
         return Err(Error::InvalidArgument("expm1 argument must be a finite number".into()));
     }
-    Ok(EvalValue::Float(x.exp_m1()))
+    Ok(Value::Float(x.exp_m1()))
 }
 /// `ln1p(x)`, or `x.ln1p()`: `ln(1 + x)`, accurate even when `x` is close to zero.
 ///
@@ -973,14 +973,14 @@ pub fn expm1(
 ///
 /// Fails unless `x` is finite and greater than `-1`.
 pub fn ln1p(
-    arguments: &[EvalValue],
-    _formula: &mut FormulaEngine,
+    arguments: &[Value],
+    _formula: &mut Engine,
     _env: &Env,
-) -> Result<EvalValue> {
+) -> Result<Value> {
     expect_arity("ln1p", arguments, 1)?;
     let x = match &arguments[0] {
-        EvalValue::Int(n) => *n as f64,
-        EvalValue::Float(n) => *n,
+        Value::Int(n) => *n as f64,
+        Value::Float(n) => *n,
         _ => bail!(Type, "ln1p requires a number as its argument"),
     };
     if !x.is_finite() {
@@ -989,7 +989,7 @@ pub fn ln1p(
     if x <= -1.0 {
         return Err(Error::InvalidArgument("ln1p argument must be greater than -1".into()));
     }
-    Ok(EvalValue::Float(x.ln_1p()))
+    Ok(Value::Float(x.ln_1p()))
 }
 /// `sqrt(x)`, or `x.sqrt()`: the square root of `x`, as a float.
 ///
@@ -997,14 +997,14 @@ pub fn ln1p(
 ///
 /// Fails unless `x` is finite and non-negative.
 pub fn sqrt(
-    arguments: &[EvalValue],
-    _formula: &mut FormulaEngine,
+    arguments: &[Value],
+    _formula: &mut Engine,
     _env: &Env,
-) -> Result<EvalValue> {
+) -> Result<Value> {
     expect_arity("sqrt", arguments, 1)?;
     let x = match &arguments[0] {
-        EvalValue::Int(n) => *n as f64,
-        EvalValue::Float(n) => *n,
+        Value::Int(n) => *n as f64,
+        Value::Float(n) => *n,
         _ => bail!(Type, "sqrt requires a number as its argument"),
     };
     if !x.is_finite() {
@@ -1013,7 +1013,7 @@ pub fn sqrt(
     if x < 0.0 {
         return Err(Error::InvalidArgument("sqrt argument must be non-negative".into()));
     }
-    Ok(EvalValue::Float(x.sqrt()))
+    Ok(Value::Float(x.sqrt()))
 }
 /// `cbrt(x)`, or `x.cbrt()`: the cube root of `x`, defined for negative numbers too.
 ///
@@ -1021,20 +1021,20 @@ pub fn sqrt(
 ///
 /// Fails for a non-finite argument.
 pub fn cbrt(
-    arguments: &[EvalValue],
-    _formula: &mut FormulaEngine,
+    arguments: &[Value],
+    _formula: &mut Engine,
     _env: &Env,
-) -> Result<EvalValue> {
+) -> Result<Value> {
     expect_arity("cbrt", arguments, 1)?;
     let x = match &arguments[0] {
-        EvalValue::Int(n) => *n as f64,
-        EvalValue::Float(n) => *n,
+        Value::Int(n) => *n as f64,
+        Value::Float(n) => *n,
         _ => bail!(Type, "cbrt requires a number as its argument"),
     };
     if !x.is_finite() {
         return Err(Error::InvalidArgument("cbrt argument must be a finite number".into()));
     }
-    Ok(EvalValue::Float(x.cbrt()))
+    Ok(Value::Float(x.cbrt()))
 }
 /// `isclose(a, b, rel_tol = 1e-9, abs_tol = 0)`, or `a.isclose(b, ...)`: whether two numbers
 /// are equal up to rounding errors, with the same rule as Python's `math.isclose`:
@@ -1045,28 +1045,28 @@ pub fn cbrt(
 ///
 /// Fails for non-numeric arguments or a NaN tolerance.
 pub fn isclose(
-    arguments: &[EvalValue],
-    _formula: &mut FormulaEngine,
+    arguments: &[Value],
+    _formula: &mut Engine,
     _env: &Env,
-) -> Result<EvalValue> {
+) -> Result<Value> {
     if arguments.len() < 2 || arguments.len() > 4 {
         return Err(Error::Arity { function: "isclose".into(), expected: crate::err::ArgumentCount::Between { min: 2, max: 4 }, actual: arguments.len() });
     }
     let a = match &arguments[0] {
-        EvalValue::Int(n) => *n as f64,
-        EvalValue::Float(n) => *n,
+        Value::Int(n) => *n as f64,
+        Value::Float(n) => *n,
         _ => bail!(Type, "isclose requires numbers as its arguments"),
     };
     let b = match &arguments[1] {
-        EvalValue::Int(n) => *n as f64,
-        EvalValue::Float(n) => *n,
+        Value::Int(n) => *n as f64,
+        Value::Float(n) => *n,
         _ => bail!(Type, "isclose requires numbers as its arguments"),
     };
     let rel_tol = if arguments.len() > 2 {
         match &arguments[2] {
-            EvalValue::Int(n) => *n as f64,
-            EvalValue::Float(n) => *n,
-            EvalValue::Null => 1e-9,
+            Value::Int(n) => *n as f64,
+            Value::Float(n) => *n,
+            Value::Null => 1e-9,
             _ => bail!(Type, "isclose requires numbers as its arguments"),
         }
     } else {
@@ -1074,9 +1074,9 @@ pub fn isclose(
     };
     let abs_tol = if arguments.len() > 3 {
         match &arguments[3] {
-            EvalValue::Int(n) => *n as f64,
-            EvalValue::Float(n) => *n,
-            EvalValue::Null => 0.0,
+            Value::Int(n) => *n as f64,
+            Value::Float(n) => *n,
+            Value::Null => 0.0,
             _ => bail!(Type, "isclose requires numbers as its arguments"),
         }
     } else {
@@ -1085,16 +1085,16 @@ pub fn isclose(
     
     // Includes matching infinities and positive/negative zero.
     if a == b {
-        return Ok(EvalValue::Bool(true));
+        return Ok(Value::Bool(true));
     }
 
     // Unequal infinities cannot be close.
     if a.is_infinite() || b.is_infinite() {
-        return Ok(EvalValue::Bool(false));
+        return Ok(Value::Bool(false));
     }
 
     if a.is_nan() || b.is_nan() {
-        return Ok(EvalValue::Bool(false));
+        return Ok(Value::Bool(false));
     }
 
     if rel_tol.is_nan() {
@@ -1105,7 +1105,7 @@ pub fn isclose(
     }
 
     let diff = (a - b).abs();
-    Ok(EvalValue::Bool(
+    Ok(Value::Bool(
         diff <= (rel_tol * a).abs()
             || diff <= (rel_tol * b).abs()
             || diff <= abs_tol
@@ -1115,7 +1115,7 @@ pub fn isclose(
 // ---- Array Methods ----
 /// Methods of lists, called as `list.name(...)`: `sum`, `sort`, `map`, `filter`, `join`, ...
 /// Each built-in receives the list as its first argument.
-pub static ARRAY_METHODS: Lazy<IndexMap<Arc<str>, EvalValue>> = Lazy::new(|| {
+pub static ARRAY_METHODS: Lazy<IndexMap<Arc<str>, Value>> = Lazy::new(|| {
     let mut map = IndexMap::new();
     build_dict(&mut map, "list", "sum", array_sum);
     build_dict(&mut map, "list", "mul", array_mul);
@@ -1163,46 +1163,46 @@ pub static ARRAY_METHODS: Lazy<IndexMap<Arc<str>, EvalValue>> = Lazy::new(|| {
 /// `sum(list)`, or `list.sum()`: the sum of the elements. Integers stay integers (with
 /// overflow checking) until a float appears; the sum of an empty list is `0`.
 pub fn array_sum(
-    arguments: &[EvalValue],
-    _formula: &mut FormulaEngine,
+    arguments: &[Value],
+    _formula: &mut Engine,
     _env: &Env,
-) -> Result<EvalValue> {
+) -> Result<Value> {
     expect_arity("sum", &arguments, 1)?;
     match &arguments[0] {
-        EvalValue::Array(values) => sum_values(values),
+        Value::List(values) => sum_values(values),
         _ => bail!(Type, "sum requires a list"),
     }
 }
 /// `mul(list)`, or `list.mul()`: the product of the elements. The product of an empty list
 /// is `1`.
 pub fn array_mul(
-    arguments: &[EvalValue],
-    _formula: &mut FormulaEngine,
+    arguments: &[Value],
+    _formula: &mut Engine,
     _env: &Env,
-) -> Result<EvalValue> {
+) -> Result<Value> {
     expect_arity("mul", &arguments, 1)?;
     match &arguments[0] {
-        EvalValue::Array(values) => mul_values(values),
+        Value::List(values) => mul_values(values),
         _ => bail!(Type, "mul requires a list"),
     }
 }
 /// `list.indexof(value)`: the position of the first element equal to `value` (by formula
 /// `==`), or `null` when there is none.
 pub fn array_indexof(
-    arguments: &[EvalValue],
-    _formula: &mut FormulaEngine,
+    arguments: &[Value],
+    _formula: &mut Engine,
     _env: &Env,
-) -> Result<EvalValue> {
+) -> Result<Value> {
     expect_arity("indexof", &arguments, 2)?;
     match &arguments[0] {
-        EvalValue::Array(values) => {
+        Value::List(values) => {
             let target = &arguments[1];
             for (i, value) in values.iter().enumerate() {
                 if value == target {
-                    return Ok(EvalValue::Int(i as i64));
+                    return Ok(Value::Int(i as i64));
                 }
             }
-            Ok(EvalValue::Null)
+            Ok(Value::Null)
         }
         _ => bail!(Type, "indexof requires a list as its first argument"),
     }
@@ -1210,24 +1210,24 @@ pub fn array_indexof(
 /// `enum(list)`, or `list.enum()`: the list of `[index, element]` pairs, for
 /// `for i, x in list.enum()`.
 pub fn array_enum(
-    arguments: &[EvalValue],
-    formula: &mut FormulaEngine,
+    arguments: &[Value],
+    formula: &mut Engine,
     _env: &Env,
-) -> Result<EvalValue> {
+) -> Result<Value> {
     expect_arity("enum", &arguments, 1)?;
     match &arguments[0] {
-        EvalValue::Array(values) => {
+        Value::List(values) => {
             if !formula.allow_alloc {
                 return Err(Error::ForbiddenAllocation(Some("Attempted to use `enum` when allocations are not allowed")));
             }
             let mut enumerated = Vec::new();
             for (i, value) in values.iter().enumerate() {
-                enumerated.push(EvalValue::Array(Arc::from(vec![
-                    EvalValue::Int(i as i64),
+                enumerated.push(Value::List(Arc::from(vec![
+                    Value::Int(i as i64),
                     value.clone(),
                 ])));
             }
-            Ok(EvalValue::Array(Arc::from(enumerated)))
+            Ok(Value::List(Arc::from(enumerated)))
         }
         _ => bail!(Type, "enum requires a list"),
     }
@@ -1236,42 +1236,42 @@ pub fn array_enum(
 /// lists are spliced in; other elements are kept as they are.
 /// `flatten([1, [2, [3]]]) == [1, 2, [3]]`.
 pub fn array_flatten(
-    arguments: &[EvalValue],
-    formula: &mut FormulaEngine,
+    arguments: &[Value],
+    formula: &mut Engine,
     _env: &Env,
-) -> Result<EvalValue> {
+) -> Result<Value> {
     expect_arity("flatten", &arguments, 1)?;
     match &arguments[0] {
-        EvalValue::Array(values) => {
+        Value::List(values) => {
             if !formula.allow_alloc {
                 return Err(Error::ForbiddenAllocation(Some("Attempted to use `flatten` when allocations are not allowed")));
             }
             let size = values.iter().fold(0_usize, |size, value| match value {
-                EvalValue::Array(inner) => size.saturating_add(inner.len()),
+                Value::List(inner) => size.saturating_add(inner.len()),
                 _ => size.saturating_add(1),
             });
             let mut flattened = formula.try_vec(size)?;
             for value in values.iter() {
                 match value {
-                    EvalValue::Array(inner) => {
+                    Value::List(inner) => {
                         flattened.extend(inner.iter().cloned());
                     }
                     _ => flattened.push(value.clone()),
                 }
             }
-            Ok(EvalValue::Array(Arc::from(flattened)))
+            Ok(Value::List(Arc::from(flattened)))
         }
         _ => bail!(Type, "flatten requires a list"),
     }
 }
 /// Flattens all nested lists in source order without recursive Rust calls.
 pub fn array_flat(
-    arguments: &[EvalValue],
-    formula: &mut FormulaEngine,
+    arguments: &[Value],
+    formula: &mut Engine,
     _env: &Env,
-) -> Result<EvalValue> {
+) -> Result<Value> {
     expect_arity("flat", arguments, 1)?;
-    let EvalValue::Array(values) = &arguments[0] else {
+    let Value::List(values) = &arguments[0] else {
         bail!(Type, "flat requires a list");
     };
     if !formula.allow_alloc {
@@ -1283,8 +1283,8 @@ pub fn array_flat(
     // every visited element, so the walk stops once the budget runs out.
     while let Some(items) = stack.last_mut() {
         match items.next() {
-            Some(EvalValue::Array(inner)) => {
-                formula.charge_items::<EvalValue>(1)?;
+            Some(Value::List(inner)) => {
+                formula.charge_items::<Value>(1)?;
                 stack.push(inner.iter());
             }
             Some(value) => {
@@ -1296,18 +1296,18 @@ pub fn array_flat(
             }
         }
     }
-    Ok(EvalValue::Array(flattened.into()))
+    Ok(Value::List(flattened.into()))
 }
 
 /// `list.len()`: the number of elements.
 pub fn array_len(
-    arguments: &[EvalValue],
-    _formula: &mut FormulaEngine,
+    arguments: &[Value],
+    _formula: &mut Engine,
     _env: &Env,
-) -> Result<EvalValue> {
+) -> Result<Value> {
     expect_arity("len", &arguments, 1)?;
     match &arguments[0] {
-        EvalValue::Array(values) => Ok(EvalValue::Int(values.len() as i64)),
+        Value::List(values) => Ok(Value::Int(values.len() as i64)),
         _ => bail!(Type, "len requires a list"),
     }
 }
@@ -1315,13 +1315,13 @@ pub fn array_len(
 /// Duplicates are found with formula `==`, so `1`, `1.0` and `true` count as the same value.
 /// Takes time proportional to the square of the length.
 pub fn array_unique(
-    arguments: &[EvalValue],
-    formula: &mut FormulaEngine,
+    arguments: &[Value],
+    formula: &mut Engine,
     _env: &Env,
-) -> Result<EvalValue> {
+) -> Result<Value> {
     expect_arity("unique", &arguments, 1)?;
     match &arguments[0] {
-        EvalValue::Array(values) => {
+        Value::List(values) => {
             if !formula.allow_alloc {
                 return Err(Error::ForbiddenAllocation(Some("Attempted to use `unique` when allocations are not allowed")));
             }
@@ -1331,7 +1331,7 @@ pub fn array_unique(
                     seen.push(value.clone());
                 }
             }
-            Ok(EvalValue::Array(Arc::from(seen)))
+            Ok(Value::List(Arc::from(seen)))
         }
         _ => bail!(Type, "unique requires a list"),
     }
@@ -1339,19 +1339,19 @@ pub fn array_unique(
 /// `list.sort()`: a sorted copy of the list, using the total order of
 /// [`EvalValue::total_cmp`], so lists mixing types can still be sorted. The sort is stable.
 pub fn array_sort(
-    arguments: &[EvalValue],
-    formula: &mut FormulaEngine,
+    arguments: &[Value],
+    formula: &mut Engine,
     _env: &Env,
-) -> Result<EvalValue> {
+) -> Result<Value> {
     expect_arity("sort", &arguments, 1)?;
     match &arguments[0] {
-        EvalValue::Array(values) => {
+        Value::List(values) => {
             if !formula.allow_alloc {
                 return Err(Error::ForbiddenAllocation(Some("Attempted to use `sort` when allocations are not allowed")));
             }
             let mut sorted = values.to_vec();
-            sorted.sort_by(EvalValue::total_cmp);
-            Ok(EvalValue::Array(Arc::from(sorted)))
+            sorted.sort_by(Value::total_cmp);
+            Ok(Value::List(Arc::from(sorted)))
         }
         _ => bail!(Type, "sort requires a list"),
     }
@@ -1359,12 +1359,12 @@ pub fn array_sort(
 /// Evaluates each key exactly once, in input order, with the usual value/index callback.
 fn keyed_values(
     name: &str,
-    arguments: &[EvalValue],
-    formula: &mut FormulaEngine,
+    arguments: &[Value],
+    formula: &mut Engine,
     env: &Env,
-) -> Result<Vec<(EvalValue, EvalValue)>> {
+) -> Result<Vec<(Value, Value)>> {
     expect_arity(name, arguments, 2)?;
-    let EvalValue::Array(values) = &arguments[0] else {
+    let Value::List(values) = &arguments[0] else {
         bail!(Type, "{name} requires a list");
     };
     if !arguments[1].is_callable() {
@@ -1379,7 +1379,7 @@ fn keyed_values(
         .map(|(index, value)| {
             let key = arguments[1]
                 .clone()
-                .call(&[value.clone(), EvalValue::Int(index as i64)], formula, env)
+                .call(&[value.clone(), Value::Int(index as i64)], formula, env)
                 .with_context(|| format!("Key for {name} at element {index}"))?;
             Ok((key, value.clone()))
         })
@@ -1387,7 +1387,7 @@ fn keyed_values(
 }
 
 /// A fallible stable merge sort propagates incomparable-key errors without panicking.
-fn sort_keyed(mut values: Vec<(EvalValue, EvalValue)>) -> Result<Vec<(EvalValue, EvalValue)>> {
+fn sort_keyed(mut values: Vec<(Value, Value)>) -> Result<Vec<(Value, Value)>> {
     if values.len() < 2 {
         return Ok(values);
     }
@@ -1414,10 +1414,10 @@ fn sort_keyed(mut values: Vec<(EvalValue, EvalValue)>) -> Result<Vec<(EvalValue,
 ///
 /// Fails when `key` fails or the keys cannot be compared with each other.
 pub fn array_sort_by(
-    arguments: &[EvalValue],
-    formula: &mut FormulaEngine,
+    arguments: &[Value],
+    formula: &mut Engine,
     env: &Env,
-) -> Result<EvalValue> {
+) -> Result<Value> {
     if !formula.allow_alloc {
         return Err(Error::ForbiddenAllocation(Some("Attempted to use `sort_by` when allocations are not allowed")));
     }
@@ -1426,7 +1426,7 @@ pub fn array_sort_by(
         compare_values(key, key)?;
     }
     let sorted = sort_keyed(values).context("Comparing sortby keys")?;
-    Ok(EvalValue::Array(
+    Ok(Value::List(
         sorted.into_iter().map(|(_, value)| value).collect(),
     ))
 }
@@ -1436,10 +1436,10 @@ pub fn array_sort_by(
 fn array_extreme_by_inner(
     name: &str,
     direction: Ordering,
-    arguments: &[EvalValue],
-    formula: &mut FormulaEngine,
+    arguments: &[Value],
+    formula: &mut Engine,
     env: &Env,
-) -> Result<EvalValue> {
+) -> Result<Value> {
     let values = keyed_values(name, arguments, formula, env)?;
     let mut values = values.into_iter();
     let Some(mut best) = values.next() else {
@@ -1461,10 +1461,10 @@ fn array_extreme_by_inner(
 ///
 /// Fails on an empty list or when `key` fails.
 pub fn array_extreme_by(
-    arguments: &[EvalValue],
-    formula: &mut FormulaEngine,
+    arguments: &[Value],
+    formula: &mut Engine,
     env: &Env,
-) -> Result<EvalValue> {
+) -> Result<Value> {
     let values = keyed_values("extremeby", arguments, formula, env)?;
     let mut values = values.into_iter();
     let Some(mut mn) = values.next() else {
@@ -1479,66 +1479,66 @@ pub fn array_extreme_by(
             mx = candidate;
         }
     }
-    Ok(EvalValue::Array(Arc::from(vec![mn.1, mx.1])))
+    Ok(Value::List(Arc::from(vec![mn.1, mx.1])))
 }
 
 /// `list.minby(key)`: the element with the smallest `key(element)`.
 pub fn array_min_by(
-    arguments: &[EvalValue],
-    formula: &mut FormulaEngine,
+    arguments: &[Value],
+    formula: &mut Engine,
     env: &Env,
-) -> Result<EvalValue> {
+) -> Result<Value> {
     array_extreme_by_inner("minby", Ordering::Less, arguments, formula, env)
 }
 
 /// `list.maxby(key)`: the element with the largest `key(element)`.
 pub fn array_max_by(
-    arguments: &[EvalValue],
-    formula: &mut FormulaEngine,
+    arguments: &[Value],
+    formula: &mut Engine,
     env: &Env,
-) -> Result<EvalValue> {
+) -> Result<Value> {
     array_extreme_by_inner  ("maxby", Ordering::Greater, arguments, formula, env)
 }
 
 /// `list.groupby(key)`: a dictionary from each distinct `key(element)` to the list of
 /// elements with that key, in order of first appearance.
 pub fn array_group_by(
-    arguments: &[EvalValue],
-    formula: &mut FormulaEngine,
+    arguments: &[Value],
+    formula: &mut Engine,
     env: &Env,
-) -> Result<EvalValue> {
+) -> Result<Value> {
     if !formula.allow_alloc {
         return Err(Error::ForbiddenAllocation(Some("Attempted to use `groupby` when allocations are not allowed")));
     }
     let values = keyed_values("groupby", arguments, formula, env)?;
-    let mut groups: IndexMap<EvalKey, Vec<EvalValue>> = IndexMap::new();
+    let mut groups: IndexMap<Key, Vec<Value>> = IndexMap::new();
     for (key, value) in values {
-        let key = EvalKey(key);
+        let key = Key(key);
         groups.entry(key).or_default().push(value);
     }
-    Ok(EvalValue::Object(Arc::new(
+    Ok(Value::Dict(Arc::new(
         groups
             .into_iter()
-            .map(|(key, values)| (key, EvalValue::Array(values.into())))
+            .map(|(key, values)| (key, Value::List(values.into())))
             .collect(),
     )))
 }
 
 /// `list.reverse()`: a copy of the list in reverse order.
 pub fn array_reverse(
-    arguments: &[EvalValue],
-    formula: &mut FormulaEngine,
+    arguments: &[Value],
+    formula: &mut Engine,
     _env: &Env,
-) -> Result<EvalValue> {
+) -> Result<Value> {
     expect_arity("reverse", &arguments, 1)?;
     match &arguments[0] {
-        EvalValue::Array(values) => {
+        Value::List(values) => {
             if !formula.allow_alloc {
                 return Err(Error::ForbiddenAllocation(Some("Attempted to use `reverse` when allocations are not allowed")));
             }
             let mut reversed = values.to_vec();
             reversed.reverse();
-            Ok(EvalValue::Array(Arc::from(reversed)))
+            Ok(Value::List(Arc::from(reversed)))
         }
         _ => bail!(Type, "reverse requires a list"),
     }
@@ -1549,17 +1549,17 @@ pub fn array_reverse(
 ///
 /// Fails when `n` is negative or not an integer.
 pub fn array_take(
-    arguments: &[EvalValue],
-    formula: &mut FormulaEngine,
+    arguments: &[Value],
+    formula: &mut Engine,
     _env: &Env,
-) -> Result<EvalValue> {
+) -> Result<Value> {
     expect_arity("take", &arguments, 2)?;
     let values = match &arguments[0] {
-        EvalValue::Array(values) => values,
+        Value::List(values) => values,
         _ => bail!(Type, "take requires a list as its first argument"),
     };
     let count = match &arguments[1] {
-        EvalValue::Int(i) => *i,
+        Value::Int(i) => *i,
         _ => bail!(Type, "take requires an integer as its second argument"),
     };
     if count < 0 {
@@ -1568,7 +1568,7 @@ pub fn array_take(
     if !formula.allow_alloc {
         return Err(Error::ForbiddenAllocation(Some("Attempted to use `take` when allocations are not allowed")));
     }
-    Ok(EvalValue::Array(
+    Ok(Value::List(
         values.iter().take(count as usize).cloned().collect(),
     ))
 }
@@ -1578,17 +1578,17 @@ pub fn array_take(
 ///
 /// Fails when `n` is negative or not an integer.
 pub fn array_skip(
-    arguments: &[EvalValue],
-    formula: &mut FormulaEngine,
+    arguments: &[Value],
+    formula: &mut Engine,
     _env: &Env,
-) -> Result<EvalValue> {
+) -> Result<Value> {
     expect_arity("skip", &arguments, 2)?;
     let values = match &arguments[0] {
-        EvalValue::Array(values) => values,
+        Value::List(values) => values,
         _ => bail!(Type, "skip requires a list as its first argument"),
     };
     let count = match &arguments[1] {
-        EvalValue::Int(i) => *i,
+        Value::Int(i) => *i,
         _ => bail!(Type, "skip requires an integer as its second argument"),
     };
     if count < 0 {
@@ -1597,7 +1597,7 @@ pub fn array_skip(
     if !formula.allow_alloc {
         return Err(Error::ForbiddenAllocation(Some("Attempted to use `skip` when allocations are not allowed")));
     }
-    Ok(EvalValue::Array(
+    Ok(Value::List(
         values.iter().skip(count as usize).cloned().collect(),
     ))
 }
@@ -1609,13 +1609,13 @@ pub fn array_skip(
 ///
 /// Fails when `start` is negative or `end` comes before `start`.
 pub fn array_slice(
-    arguments: &[EvalValue],
-    formula: &mut FormulaEngine,
+    arguments: &[Value],
+    formula: &mut Engine,
     _env: &Env,
-) -> Result<EvalValue> {
+) -> Result<Value> {
     expect_arity("slice", &arguments, 3)?;
     let values = match &arguments[0] {
-        EvalValue::Array(values) => values,
+        Value::List(values) => values,
         _ => bail!(Type, "slice requires a list as its first argument"),
     };
     let start = arguments[1].to_i64()?;
@@ -1634,7 +1634,7 @@ pub fn array_slice(
     if !formula.allow_alloc {
         return Err(Error::ForbiddenAllocation(Some("Attempted to use `slice` when allocations are not allowed")));
     }
-    Ok(EvalValue::Array(
+    Ok(Value::List(
         values
             .iter()
             .skip(start as usize)
@@ -1650,17 +1650,17 @@ pub fn array_slice(
 ///
 /// Fails unless `size` is a positive integer.
 pub fn array_chunks(
-    arguments: &[EvalValue],
-    formula: &mut FormulaEngine,
+    arguments: &[Value],
+    formula: &mut Engine,
     _env: &Env,
-) -> Result<EvalValue> {
+) -> Result<Value> {
     expect_arity("chunks", &arguments, 2)?;
     let values = match &arguments[0] {
-        EvalValue::Array(values) => values,
+        Value::List(values) => values,
         _ => bail!(Type, "chunks requires a list as its first argument"),
     };
     let size = match &arguments[1] {
-        EvalValue::Int(i) => *i,
+        Value::Int(i) => *i,
         _ => bail!(Type, "chunks requires an integer as its second argument"),
     };
     if size <= 0 {
@@ -1669,10 +1669,10 @@ pub fn array_chunks(
     if !formula.allow_alloc {
         return Err(Error::ForbiddenAllocation(Some("Attempted to use `chunks` when allocations are not allowed")));
     }
-    Ok(EvalValue::Array(
+    Ok(Value::List(
         values
             .chunks(size as usize)
-            .map(|chunk| EvalValue::Array(Arc::from(chunk.to_vec())))
+            .map(|chunk| Value::List(Arc::from(chunk.to_vec())))
             .collect(),
     ))
 }
@@ -1684,17 +1684,17 @@ pub fn array_chunks(
 ///
 /// Fails unless `size` is a positive integer.
 pub fn array_windows(
-    arguments: &[EvalValue],
-    formula: &mut FormulaEngine,
+    arguments: &[Value],
+    formula: &mut Engine,
     _env: &Env,
-) -> Result<EvalValue> {
+) -> Result<Value> {
     expect_arity("windows", &arguments, 2)?;
     let values = match &arguments[0] {
-        EvalValue::Array(values) => values,
+        Value::List(values) => values,
         _ => bail!(Type, "windows requires a list as its first argument"),
     };
     let size = match &arguments[1] {
-        EvalValue::Int(i) => *i,
+        Value::Int(i) => *i,
         _ => bail!(Type, "windows requires an integer as its second argument"),
     };
     if size <= 0 {
@@ -1706,30 +1706,30 @@ pub fn array_windows(
     }
     // Every window copies `size` values: the result grows with len × size.
     let count = (values.len() + 1).saturating_sub(size);
-    formula.charge_items::<EvalValue>(count.saturating_mul(size.saturating_add(1)))?;
-    Ok(EvalValue::Array(
+    formula.charge_items::<Value>(count.saturating_mul(size.saturating_add(1)))?;
+    Ok(Value::List(
         values
             .windows(size)
-            .map(|window| EvalValue::Array(Arc::from(window.to_vec())))
+            .map(|window| Value::List(Arc::from(window.to_vec())))
             .collect(),
     ))
 }
 /// `list.all()` or `list.all(predicate)`: whether every element is truthy, or satisfies
 /// `predicate(element, index)`. Stops at the first failure; `true` for an empty list.
 pub fn array_all(
-    arguments: &[EvalValue],
-    formula: &mut FormulaEngine,
+    arguments: &[Value],
+    formula: &mut Engine,
     env: &Env,
-) -> Result<EvalValue> {
+) -> Result<Value> {
     array_quantify("all", true, arguments, formula, env)
 }
 /// `list.any()` or `list.any(predicate)`: whether some element is truthy, or satisfies
 /// `predicate(element, index)`. Stops at the first success; `false` for an empty list.
 pub fn array_any(
-    arguments: &[EvalValue],
-    formula: &mut FormulaEngine,
+    arguments: &[Value],
+    formula: &mut Engine,
     env: &Env,
-) -> Result<EvalValue> {
+) -> Result<Value> {
     array_quantify("any", false, arguments, formula, env)
 }
 
@@ -1738,12 +1738,12 @@ pub fn array_any(
 fn array_quantify(
     name: &str,
     all: bool,
-    arguments: &[EvalValue],
-    formula: &mut FormulaEngine,
+    arguments: &[Value],
+    formula: &mut Engine,
     env: &Env,
-) -> Result<EvalValue> {
+) -> Result<Value> {
     expect_arity_between(name, arguments.len(), 1, 2)?;
-    let EvalValue::Array(values) = &arguments[0] else {
+    let Value::List(values) = &arguments[0] else {
         bail!(Type, "{name} requires a list");
     };
     let predicate = arguments.get(1);
@@ -1754,17 +1754,17 @@ fn array_quantify(
         let truth = if let Some(predicate) = predicate {
             predicate
                 .clone()
-                .call(&[value.clone(), EvalValue::Int(index as i64)], formula, env)
+                .call(&[value.clone(), Value::Int(index as i64)], formula, env)
                 .with_context(|| format!("Predicate for {name} at element {index}"))?
                 .truthy()
         } else {
             value.truthy()
         };
         if truth != all {
-            return Ok(EvalValue::Bool(!all));
+            return Ok(Value::Bool(!all));
         }
     }
-    Ok(EvalValue::Bool(all))
+    Ok(Value::Bool(all))
 }
 /// `list.join(separator)`: one string made of the elements separated by `separator`.
 ///
@@ -1772,17 +1772,17 @@ fn array_quantify(
 /// their quotes: `['a', 'b'].join(', ')` gives the text `"a", "b"`. The size of the result is checked
 /// against the memory limit before it is built.
 pub fn array_join(
-    arguments: &[EvalValue],
-    formula: &mut FormulaEngine,
+    arguments: &[Value],
+    formula: &mut Engine,
     _env: &Env,
-) -> Result<EvalValue> {
+) -> Result<Value> {
     expect_arity("join", &arguments, 2)?;
     let values = match &arguments[0] {
-        EvalValue::Array(values) => values,
+        Value::List(values) => values,
         _ => bail!(Type, "join requires a list as its first argument"),
     };
     let separator = match &arguments[1] {
-        EvalValue::String(s) => s,
+        Value::String(s) => s,
         _ => bail!(Type, "join requires a string as its second argument"),
     };
     let mut size = separator.len().saturating_mul(values.len().saturating_sub(1));
@@ -1801,7 +1801,7 @@ pub fn array_join(
         }
         joined.push_str(&value.display_raw());
     }
-    Ok(EvalValue::String(joined.into()))
+    Ok(Value::String(joined.into()))
 }
 /// `list.choice()`: one element picked uniformly at random.
 ///
@@ -1809,13 +1809,13 @@ pub fn array_join(
 ///
 /// Fails on an empty list.
 pub fn array_choice(
-    arguments: &[EvalValue],
-    formula: &mut FormulaEngine,
+    arguments: &[Value],
+    formula: &mut Engine,
     _env: &Env,
-) -> Result<EvalValue> {
+) -> Result<Value> {
     expect_arity("choice", &arguments, 1)?;
     match &arguments[0] {
-        EvalValue::Array(values) => {
+        Value::List(values) => {
             if values.is_empty() {
                 bail!(InvalidArgument, "choice requires a nonempty list")
             }
@@ -1833,13 +1833,13 @@ pub fn array_choice(
 /// Fails unless the list is a non-empty list of pairs with finite, non-negative weights and a
 /// positive total.
 pub fn array_weighted(
-    arguments: &[EvalValue],
-    formula: &mut FormulaEngine,
+    arguments: &[Value],
+    formula: &mut Engine,
     _env: &Env,
-) -> Result<EvalValue> {
+) -> Result<Value> {
     expect_arity("weighted", &arguments, 1)?;
     match &arguments[0] {
-        EvalValue::Array(values) => {
+        Value::List(values) => {
             if values.is_empty() {
                 bail!(InvalidArgument, "weighted requires a nonempty list")
             }
@@ -1847,7 +1847,7 @@ pub fn array_weighted(
             let mut weighted_values = Vec::new();
             for value in values.iter() {
                 match value {
-                    EvalValue::Array(pair) if pair.len() == 2 => {
+                    Value::List(pair) if pair.len() == 2 => {
                         let weight = pair[1].to_f64()?;
                         if weight.is_nan() || weight.is_infinite() {
                             bail!(InvalidArgument, "weighted requires finite weights")
@@ -1881,13 +1881,13 @@ pub fn array_weighted(
 }
 /// `list.shuffle()`: a copy of the list in random order, every order equally likely.
 pub fn array_shuffle(
-    arguments: &[EvalValue],
-    formula: &mut FormulaEngine,
+    arguments: &[Value],
+    formula: &mut Engine,
     _env: &Env,
-) -> Result<EvalValue> {
+) -> Result<Value> {
     expect_arity("shuffle", &arguments, 1)?;
     let values = match &arguments[0] {
-        EvalValue::Array(values) => values,
+        Value::List(values) => values,
         _ => bail!(Type, "shuffle requires a list as its first argument"),
     };
     if !formula.allow_alloc {
@@ -1895,49 +1895,49 @@ pub fn array_shuffle(
     }
     let mut shuffled = values.clone();
     shuffle(Arc::make_mut(&mut shuffled), &mut formula.rng);
-    Ok(EvalValue::Array(shuffled))
+    Ok(Value::List(shuffled))
 }
 /// `list.coalesce()`: the first element that is not `null`, or `null` if there is none.
 pub fn array_coalesce(
-    arguments: &[EvalValue],
-    _formula: &mut FormulaEngine,
+    arguments: &[Value],
+    _formula: &mut Engine,
     _env: &Env,
-) -> Result<EvalValue> {
+) -> Result<Value> {
     expect_arity("coalesce", &arguments, 1)?;
     let values = match &arguments[0] {
-        EvalValue::Array(values) => values,
+        Value::List(values) => values,
         _ => bail!(Type, "coalesce requires a list as its first argument"),
     };
     for value in values.iter() {
-        if value != &EvalValue::Null {
+        if value != &Value::Null {
             return Ok(value.clone());
         }
     }
-    Ok(EvalValue::Null)
+    Ok(Value::Null)
 }
 /// `list.tryget(index)` or `list.tryget(index, default)`: the element at `index` (negative
 /// counts from the end), or `default` (`null` if omitted) when the index is out of range,
 /// instead of failing like `list[index]`.
 pub fn array_tryget(
-    arguments: &[EvalValue],
-    _formula: &mut FormulaEngine,
+    arguments: &[Value],
+    _formula: &mut Engine,
     _env: &Env,
-) -> Result<EvalValue> {
+) -> Result<Value> {
     expect_arity_between("tryget", arguments.len(), 2, 3)?;
     let values = match &arguments[0] {
-        EvalValue::Array(values) => values,
+        Value::List(values) => values,
         _ => bail!(Type, "tryget requires a list as its first argument"),
     };
     let arguments = &arguments[1..];
     let mut index = match &arguments[0] {
-        EvalValue::Int(i) => *i,
+        Value::Int(i) => *i,
         _ => bail!(Type, "tryget requires an integer as its second argument"),
     };
     if index < 0 {
         index = values.len() as i64 + index;
     }
     if index < 0 || index >= values.len() as i64 {
-        let default = arguments.get(1).cloned().unwrap_or(EvalValue::Null);
+        let default = arguments.get(1).cloned().unwrap_or(Value::Null);
         Ok(default)
     } else {
         Ok(values[index as usize].clone())
@@ -1950,20 +1950,20 @@ pub fn array_tryget(
 ///
 /// Fails on an empty list or an index out of range.
 pub fn array_pop(
-    arguments: &[EvalValue],
-    formula: &mut FormulaEngine,
+    arguments: &[Value],
+    formula: &mut Engine,
     _env: &Env,
-) -> Result<EvalValue> {
+) -> Result<Value> {
     expect_arity_between("pop", arguments.len(), 1, 2)?;
     let values = match &arguments[0] {
-        EvalValue::Array(values) => values,
+        Value::List(values) => values,
         _ => bail!(Type, "pop requires a list as its first argument"),
     };
     let arguments = &arguments[1..];
     let index = arguments
         .get(0)
         .map(|v| match v {
-            EvalValue::Int(i) => Ok(*i),
+            Value::Int(i) => Ok(*i),
             _ => bail!(Type, "pop requires an integer as its second argument"),
         })
         .transpose()?
@@ -1977,13 +1977,13 @@ pub fn array_pop(
 
 /// Removes the first instance of a value from the list and return the [remainder, removed] (or [remainder] if not found).
 pub fn array_remove(
-    arguments: &[EvalValue],
-    formula: &mut FormulaEngine,
+    arguments: &[Value],
+    formula: &mut Engine,
     _env: &Env,
-) -> Result<EvalValue> {
+) -> Result<Value> {
     expect_arity("remove", arguments, 2)?;
     let values = match &arguments[0] {
-        EvalValue::Array(values) => values,
+        Value::List(values) => values,
         _ => bail!(Type, "remove requires a list as its first argument"),
     };
     let target = &arguments[1];
@@ -2000,20 +2000,20 @@ pub fn array_remove(
         }
     }).cloned().collect();
     if found {
-        Ok(EvalValue::Array(vec![EvalValue::Array(result.into()), target.clone()].into()))
+        Ok(Value::List(vec![Value::List(result.into()), target.clone()].into()))
     } else {
-        Ok(EvalValue::Array(vec![EvalValue::Array(result.into())].into()))
+        Ok(Value::List(vec![Value::List(result.into())].into()))
     }
 }
 
 /// Applies a callback to every list item. The callback receives value and index.
 pub fn array_map(
-    arguments: &[EvalValue],
-    formula: &mut FormulaEngine,
+    arguments: &[Value],
+    formula: &mut Engine,
     env: &Env,
-) -> Result<EvalValue> {
+) -> Result<Value> {
     expect_arity("map", arguments, 2)?;
-    let EvalValue::Array(values) = &arguments[0] else {
+    let Value::List(values) = &arguments[0] else {
         bail!(Type, "map requires a list as its first argument")
     };
     let function = arguments[1].clone();
@@ -2023,22 +2023,22 @@ pub fn array_map(
     let mut mapped = Vec::with_capacity(values.len());
     for (index, value) in values.iter().enumerate() {
         mapped.push(function.clone().call(
-            &[value.clone(), EvalValue::Int(index as i64)],
+            &[value.clone(), Value::Int(index as i64)],
             formula,
             env,
         )?);
     }
-    Ok(EvalValue::Array(mapped.into()))
+    Ok(Value::List(mapped.into()))
 }
 
 /// Keeps list items for which the callback returns a true value.
 pub fn array_filter(
-    arguments: &[EvalValue],
-    formula: &mut FormulaEngine,
+    arguments: &[Value],
+    formula: &mut Engine,
     env: &Env,
-) -> Result<EvalValue> {
+) -> Result<Value> {
     expect_arity("filter", arguments, 2)?;
-    let EvalValue::Array(values) = &arguments[0] else {
+    let Value::List(values) = &arguments[0] else {
         bail!(Type, "filter requires a list as its first argument")
     };
     let function = arguments[1].clone();
@@ -2049,28 +2049,28 @@ pub fn array_filter(
     for (index, value) in values.iter().enumerate() {
         if function
             .clone()
-            .call(&[value.clone(), EvalValue::Int(index as i64)], formula, env)?
+            .call(&[value.clone(), Value::Int(index as i64)], formula, env)?
             .truthy()
         {
             filtered.push(value.clone());
         }
     }
-    Ok(EvalValue::Array(filtered.into()))
+    Ok(Value::List(filtered.into()))
 }
 
 /// Removes the last `count` values from a list.
 pub fn array_drop(
-    arguments: &[EvalValue],
-    formula: &mut FormulaEngine,
+    arguments: &[Value],
+    formula: &mut Engine,
     _env: &Env,
-) -> Result<EvalValue> {
+) -> Result<Value> {
     expect_arity("drop", &arguments, 2)?;
     let values = match &arguments[0] {
-        EvalValue::Array(values) => values,
+        Value::List(values) => values,
         _ => bail!(Type, "drop requires a list as its first argument"),
     };
     let count = match &arguments[1] {
-        EvalValue::Int(i) => *i,
+        Value::Int(i) => *i,
         _ => bail!(Type, "drop requires an integer as its second argument"),
     };
     if count < 0 {
@@ -2081,9 +2081,9 @@ pub fn array_drop(
         return Err(Error::ForbiddenAllocation(Some("Attempted to use `drop` when allocations are not allowed")));
     }
     if rev_count < 0 {
-        return Ok(EvalValue::Array(Vec::new().into()));
+        return Ok(Value::List(Vec::new().into()));
     }
-    Ok(EvalValue::Array(
+    Ok(Value::List(
         values.iter().take(rev_count as usize).cloned().collect(),
     ))
 }
@@ -2093,12 +2093,12 @@ pub fn array_drop(
 /// The callback receives accumulator, current value, and index. Without an explicit
 /// initial value the first list item is both the initial accumulator and the first output.
 pub fn array_cumul(
-    arguments: &[EvalValue],
-    formula: &mut FormulaEngine,
+    arguments: &[Value],
+    formula: &mut Engine,
     env: &Env,
-) -> Result<EvalValue> {
+) -> Result<Value> {
     expect_arity_between("cumul", arguments.len(), 2, 3)?;
-    let EvalValue::Array(values) = &arguments[0] else {
+    let Value::List(values) = &arguments[0] else {
         bail!(Type, "cumul requires a list as its first argument")
     };
     let function = arguments[1].clone();
@@ -2106,30 +2106,30 @@ pub fn array_cumul(
         Some(initial) => (initial.clone(), 0, Vec::with_capacity(values.len())),
         None => {
             let Some(first) = values.first() else {
-                return Ok(EvalValue::Array(Vec::new().into()));
+                return Ok(Value::List(Vec::new().into()));
             };
             (first.clone(), 1, vec![first.clone()])
         }
     };
     for (index, value) in values.iter().enumerate().skip(start) {
         accumulator = function.clone().call(
-            &[accumulator, value.clone(), EvalValue::Int(index as i64)],
+            &[accumulator, value.clone(), Value::Int(index as i64)],
             formula,
             env,
         )?;
         output.push(accumulator.clone());
     }
-    Ok(EvalValue::Array(output.into()))
+    Ok(Value::List(output.into()))
 }
 
 /// Folds a list into one value with an optional initial accumulator.
 pub fn array_reduce(
-    arguments: &[EvalValue],
-    formula: &mut FormulaEngine,
+    arguments: &[Value],
+    formula: &mut Engine,
     env: &Env,
-) -> Result<EvalValue> {
+) -> Result<Value> {
     expect_arity_between("reduce", arguments.len(), 2, 3)?;
-    let EvalValue::Array(values) = &arguments[0] else {
+    let Value::List(values) = &arguments[0] else {
         bail!(Type, "reduce requires a list as its first argument")
     };
     let function = arguments[1].clone();
@@ -2144,7 +2144,7 @@ pub fn array_reduce(
     };
     for (index, value) in values.iter().enumerate().skip(start) {
         accumulator = function.clone().call(
-            &[accumulator, value.clone(), EvalValue::Int(index as i64)],
+            &[accumulator, value.clone(), Value::Int(index as i64)],
             formula,
             env,
         )?;
@@ -2154,12 +2154,12 @@ pub fn array_reduce(
 
 /// Calls a function with the list's values as positional arguments.
 pub fn array_apply(
-    arguments: &[EvalValue],
-    formula: &mut FormulaEngine,
+    arguments: &[Value],
+    formula: &mut Engine,
     env: &Env,
-) -> Result<EvalValue> {
+) -> Result<Value> {
     expect_arity("apply", arguments, 2)?;
-    let EvalValue::Array(values) = &arguments[0] else {
+    let Value::List(values) = &arguments[0] else {
         bail!(Type, "apply requires a list as its receiver")
     };
     arguments[1].clone().call(values, formula, env)
@@ -2167,43 +2167,43 @@ pub fn array_apply(
 
 /// Returns the first list item accepted by a callback, or an optional default.
 pub fn array_find(
-    arguments: &[EvalValue],
-    formula: &mut FormulaEngine,
+    arguments: &[Value],
+    formula: &mut Engine,
     env: &Env,
-) -> Result<EvalValue> {
+) -> Result<Value> {
     expect_arity_between("find", arguments.len(), 2, 3)?;
-    let EvalValue::Array(values) = &arguments[0] else {
+    let Value::List(values) = &arguments[0] else {
         bail!(Type, "find requires a list as its first argument")
     };
     let function = arguments[1].clone();
     for (index, value) in values.iter().enumerate() {
         if function
             .clone()
-            .call(&[value.clone(), EvalValue::Int(index as i64)], formula, env)?
+            .call(&[value.clone(), Value::Int(index as i64)], formula, env)?
             .truthy()
         {
             return Ok(value.clone());
         }
     }
-    Ok(arguments.get(2).cloned().unwrap_or(EvalValue::Null))
+    Ok(arguments.get(2).cloned().unwrap_or(Value::Null))
 }
 /// Iter through a list of values, transforming each values into a str. If a value is a func, it is evaluated with no arguments.
 /// The second argument can be a dict (with string keys) providing additional environment variables for formatting.
 pub fn array_fmt(
-    arguments: &[EvalValue],
-    formula: &mut FormulaEngine,
+    arguments: &[Value],
+    formula: &mut Engine,
     env: &Env,
-) -> Result<EvalValue> {
+) -> Result<Value> {
     expect_arity_between("fmt", arguments.len(), 1, 2)?;
-    let EvalValue::Array(values) = &arguments[0] else {
+    let Value::List(values) = &arguments[0] else {
         bail!(Type, "fmt requires a list as its first argument")
     };
     let env_dict = match arguments.get(1) {
-        Some(EvalValue::Object(d)) => {
+        Some(Value::Dict(d)) => {
             let mut dict = IndexMap::new();
             for (k, v) in d.iter() {
                 match &k.0 {
-                    EvalValue::String(key) => {
+                    Value::String(key) => {
                         dict.insert(key.clone(), v.clone());
                     },
                     other => bail!(Type, "fmt requires string keys in the dictionary, got {:?}", other),
@@ -2217,7 +2217,7 @@ pub fn array_fmt(
     let mut formatted = formula.try_vec(values.len())?;
     for value in values.iter() {
         let formatted_value = match value {
-            EvalValue::Func(_) => {
+            Value::Func(_) => {
                 let value = value.clone().call(&[], formula, &env_dict)?;
                 formula.charge_text(&value)?;
                 value.display_raw()
@@ -2234,7 +2234,7 @@ pub fn array_fmt(
         .map(|s| s.as_ref())
         .collect::<Vec<_>>()
         .join("");
-    Ok(EvalValue::String(final_string.into()))
+    Ok(Value::String(final_string.into()))
 }
 
 /// `list.max()`: the largest element by formula ordering. Incomparable elements are treated
@@ -2244,12 +2244,12 @@ pub fn array_fmt(
 ///
 /// Fails on an empty list.
 pub fn array_max(
-    arguments: &[EvalValue],
-    _formula: &mut FormulaEngine,
+    arguments: &[Value],
+    _formula: &mut Engine,
     _env: &Env,
-) -> Result<EvalValue> {
+) -> Result<Value> {
     expect_arity("max", arguments, 1)?;
-    let EvalValue::Array(values) = &arguments[0] else {
+    let Value::List(values) = &arguments[0] else {
         bail!(Type, "max requires a list as its first argument")
     };
     if values.is_empty() {
@@ -2268,12 +2268,12 @@ pub fn array_max(
 ///
 /// Fails on an empty list.
 pub fn array_min(
-    arguments: &[EvalValue],
-    _formula: &mut FormulaEngine,
+    arguments: &[Value],
+    _formula: &mut Engine,
     _env: &Env,
-) -> Result<EvalValue> {
+) -> Result<Value> {
     expect_arity("min", arguments, 1)?;
-    let EvalValue::Array(values) = &arguments[0] else {
+    let Value::List(values) = &arguments[0] else {
         bail!(Type, "min requires a list as its first argument")
     };
     if values.is_empty() {
@@ -2290,7 +2290,7 @@ pub fn array_min(
 /// Methods of dictionaries, called as `dict.name(...)`: `keys`, `values`, `getpath`, ...
 /// A key stored in the dictionary takes precedence over a method of the same name
 /// for `dict.name`.
-pub static OBJECT_METHODS: Lazy<IndexMap<Arc<str>, EvalValue>> = Lazy::new(|| {
+pub static OBJECT_METHODS: Lazy<IndexMap<Arc<str>, Value>> = Lazy::new(|| {
     let mut map = IndexMap::new();
     build_dict(&mut map, "dict", "len", object_len);
     build_dict(&mut map, "dict", "indexof", object_indexof);
@@ -2313,32 +2313,32 @@ pub static OBJECT_METHODS: Lazy<IndexMap<Arc<str>, EvalValue>> = Lazy::new(|| {
 /// A type error naming the method `name` when the receiver is not a dictionary.
 fn object_argument<'a>(
     name: &str,
-    arguments: &'a [EvalValue],
-) -> Result<&'a Arc<IndexMap<EvalKey, EvalValue>>> {
+    arguments: &'a [Value],
+) -> Result<&'a Arc<IndexMap<Key, Value>>> {
     match arguments.first() {
-        Some(EvalValue::Object(values)) => Ok(values),
+        Some(Value::Dict(values)) => Ok(values),
         _ => bail!(Type, "{name} requires a dictionary as its first argument"),
     }
 }
 
 /// `dict.len()`: the number of entries.
 pub fn object_len(
-    arguments: &[EvalValue],
-    _formula: &mut FormulaEngine,
+    arguments: &[Value],
+    _formula: &mut Engine,
     _env: &Env,
-) -> Result<EvalValue> {
+) -> Result<Value> {
     expect_arity("len", arguments, 1)?;
-    Ok(EvalValue::Int(
+    Ok(Value::Int(
         object_argument("len", arguments)?.len() as i64
     ))
 }
 
 /// `dict.indexof(value)`: the key of the first entry whose value equals `value`, or `null`.
 pub fn object_indexof(
-    arguments: &[EvalValue],
-    _formula: &mut FormulaEngine,
+    arguments: &[Value],
+    _formula: &mut Engine,
     _env: &Env,
-) -> Result<EvalValue> {
+) -> Result<Value> {
     expect_arity("indexof", arguments, 2)?;
     Ok(indexof_object(
         object_argument("indexof", arguments)?,
@@ -2348,15 +2348,15 @@ pub fn object_indexof(
 
 /// `dict.keys()`: the keys, in insertion order.
 pub fn object_keys(
-    arguments: &[EvalValue],
-    _formula: &mut FormulaEngine,
+    arguments: &[Value],
+    _formula: &mut Engine,
     _env: &Env,
-) -> Result<EvalValue> {
+) -> Result<Value> {
     expect_arity("keys", arguments, 1)?;
     if !_formula.allow_alloc {
         return Err(Error::ForbiddenAllocation(Some("Attempted to use `keys` when allocations are not allowed")));
     }
-    Ok(EvalValue::Array(
+    Ok(Value::List(
         object_argument("keys", arguments)?
             .keys()
             .cloned()
@@ -2367,15 +2367,15 @@ pub fn object_keys(
 
 /// `dict.values()`: the values, in insertion order.
 pub fn object_values(
-    arguments: &[EvalValue],
-    _formula: &mut FormulaEngine,
+    arguments: &[Value],
+    _formula: &mut Engine,
     _env: &Env,
-) -> Result<EvalValue> {
+) -> Result<Value> {
     expect_arity("values", arguments, 1)?;
     if !_formula.allow_alloc {
         return Err(Error::ForbiddenAllocation(Some("Attempted to use `values` when allocations are not allowed")));
     }
-    Ok(EvalValue::Array(
+    Ok(Value::List(
         object_argument("values", arguments)?
             .values()
             .cloned()
@@ -2386,19 +2386,19 @@ pub fn object_values(
 /// `dict.entries()`: the `[key, value]` pairs, in insertion order. The inverse of
 /// `fromentries`.
 pub fn object_entries(
-    arguments: &[EvalValue],
-    _formula: &mut FormulaEngine,
+    arguments: &[Value],
+    _formula: &mut Engine,
     _env: &Env,
-) -> Result<EvalValue> {
+) -> Result<Value> {
     expect_arity("entries", arguments, 1)?;
     if !_formula.allow_alloc {
         return Err(Error::ForbiddenAllocation(Some("Attempted to use `entries` when allocations are not allowed")));
     }
-    Ok(EvalValue::Array(
+    Ok(Value::List(
         object_argument("entries", arguments)?
             .iter()
             .map(|(key, value)| {
-                EvalValue::Array(vec![key.0.clone(), value.clone()].into())
+                Value::List(vec![key.0.clone(), value.clone()].into())
             })
             .collect(),
     ))
@@ -2409,8 +2409,8 @@ pub fn object_entries(
 /// # Errors
 ///
 /// A type error when the path is not a string.
-fn object_path<'a>(name: &str, value: &'a EvalValue) -> Result<Vec<&'a str>> {
-    let EvalValue::String(path) = value else {
+fn object_path<'a>(name: &str, value: &'a Value) -> Result<Vec<&'a str>> {
+    let Value::String(path) = value else {
         bail!(Type, "{name} requires a string path")
     };
     Ok(path.split('.').collect())
@@ -2419,16 +2419,16 @@ fn object_path<'a>(name: &str, value: &'a EvalValue) -> Result<Vec<&'a str>> {
 /// `dict.haspath("a.b.0")`: whether the dotted path leads to a value. Numeric segments index
 /// lists; other segments are string keys. Never fails on a missing segment.
 pub fn object_haspath(
-    arguments: &[EvalValue],
-    _formula: &mut FormulaEngine,
+    arguments: &[Value],
+    _formula: &mut Engine,
     _env: &Env,
-) -> Result<EvalValue> {
+) -> Result<Value> {
     expect_arity("haspath", arguments, 2)?;
     object_argument("haspath", arguments)?;
     if !_formula.allow_alloc {
         return Err(Error::ForbiddenAllocation(Some("Attempted to use `haspath` when allocations are not allowed")));
     }
-    Ok(EvalValue::Bool(has_path(
+    Ok(Value::Bool(has_path(
         &arguments[0],
         &object_path("haspath", &arguments[1])?,
     )))
@@ -2442,10 +2442,10 @@ pub fn object_haspath(
 /// Without a default, fails when a segment is missing; also fails when a segment meets a
 /// value it cannot index.
 pub fn object_getpath(
-    arguments: &[EvalValue],
-    _formula: &mut FormulaEngine,
+    arguments: &[Value],
+    _formula: &mut Engine,
     _env: &Env,
-) -> Result<EvalValue> {
+) -> Result<Value> {
     expect_arity_between("getpath", arguments.len(), 2, 3)?;
     object_argument("getpath", arguments)?;
     if !_formula.allow_alloc {
@@ -2461,43 +2461,43 @@ pub fn object_getpath(
 /// `dict.tryget(key)` or `dict.tryget(key, default)`: the value for `key`, or `default`
 /// (`null` if omitted) when the key is absent.
 pub fn object_tryget(
-    arguments: &[EvalValue],
-    _formula: &mut FormulaEngine,
+    arguments: &[Value],
+    _formula: &mut Engine,
     _env: &Env,
-) -> Result<EvalValue> {
+) -> Result<Value> {
     expect_arity_between("tryget", arguments.len(), 2, 3)?;
     let values = object_argument("tryget", arguments)?;
-    let key = EvalKey(arguments[1].clone());
+    let key = Key(arguments[1].clone());
     Ok(values
         .get(&key)
         .cloned()
-        .unwrap_or_else(|| arguments.get(2).cloned().unwrap_or(EvalValue::Null)))
+        .unwrap_or_else(|| arguments.get(2).cloned().unwrap_or(Value::Null)))
 }
 
 /// `dict.remove(key)`: a copy of the dictionary without `key` (unchanged if it was absent).
 /// The remaining entries keep their order.
 pub fn object_remove(
-    arguments: &[EvalValue],
-    _formula: &mut FormulaEngine,
+    arguments: &[Value],
+    _formula: &mut Engine,
     _env: &Env,
-) -> Result<EvalValue> {
+) -> Result<Value> {
     expect_arity("remove", arguments, 2)?;
     let values = object_argument("remove", arguments)?;
-    let key = EvalKey(arguments[1].clone());
+    let key = Key(arguments[1].clone());
     if !_formula.allow_alloc {
         return Err(Error::ForbiddenAllocation(Some("Attempted to use `remove` when allocations are not allowed")));
     }
     let mut result = values.clone();
     Arc::make_mut(&mut result).shift_remove(&key);
-    Ok(EvalValue::Object(result))
+    Ok(Value::Dict(result))
 }
 
 /// Maps dictionary values while preserving their keys. The callback receives value and key.
 pub fn object_map(
-    arguments: &[EvalValue],
-    formula: &mut FormulaEngine,
+    arguments: &[Value],
+    formula: &mut Engine,
     env: &Env,
-) -> Result<EvalValue> {
+) -> Result<Value> {
     expect_arity("map", arguments, 2)?;
     let values = object_argument("map", arguments)?;
     let function = arguments[1].clone();
@@ -2515,15 +2515,15 @@ pub fn object_map(
             )?,
         );
     }
-    Ok(EvalValue::Object(result.into()))
+    Ok(Value::Dict(result.into()))
 }
 
 /// Keeps dictionary entries accepted by a callback receiving value and key.
 pub fn object_filter(
-    arguments: &[EvalValue],
-    formula: &mut FormulaEngine,
+    arguments: &[Value],
+    formula: &mut Engine,
     env: &Env,
-) -> Result<EvalValue> {
+) -> Result<Value> {
     expect_arity("filter", arguments, 2)?;
     let values = object_argument("filter", arguments)?;
     let function = arguments[1].clone();
@@ -2544,12 +2544,12 @@ pub fn object_filter(
             result.insert(key.clone(), value.clone());
         }
     }
-    Ok(EvalValue::Object(result.into()))
+    Ok(Value::Dict(result.into()))
 }
 
 // ---- String Methods ----
 /// Methods of strings, called as `str.name(...)`: `upper`, `split`, `replace`, `fmt`, ...
-pub static STRING_METHODS: Lazy<IndexMap<Arc<str>, EvalValue>> = Lazy::new(|| {
+pub static STRING_METHODS: Lazy<IndexMap<Arc<str>, Value>> = Lazy::new(|| {
     let mut map = IndexMap::new();
     build_dict(&mut map, "str", "len", string_len);
     build_dict(&mut map, "str", "indexof", string_indexof);
@@ -2574,34 +2574,34 @@ pub static STRING_METHODS: Lazy<IndexMap<Arc<str>, EvalValue>> = Lazy::new(|| {
 /// # Errors
 ///
 /// A type error naming the method `name` when the receiver is not a string.
-fn string_argument<'a>(name: &str, arguments: &'a [EvalValue]) -> Result<&'a Arc<str>> {
+fn string_argument<'a>(name: &str, arguments: &'a [Value]) -> Result<&'a Arc<str>> {
     match arguments.first() {
-        Some(EvalValue::String(value)) => Ok(value),
+        Some(Value::String(value)) => Ok(value),
         _ => bail!(Type, "{name} requires a string as its first argument"),
     }
 }
 
 /// `str.len()`: the number of characters (Unicode scalar values, not bytes).
 pub fn string_len(
-    arguments: &[EvalValue],
-    _formula: &mut FormulaEngine,
+    arguments: &[Value],
+    _formula: &mut Engine,
     _env: &Env,
-) -> Result<EvalValue> {
+) -> Result<Value> {
     expect_arity("len", arguments, 1)?;
-    Ok(EvalValue::Int(
+    Ok(Value::Int(
         string_argument("len", arguments)?.chars().count() as i64,
     ))
 }
 
 /// `str.indexof(substring)`: the character position of the first occurrence, or `null`.
 pub fn string_indexof(
-    arguments: &[EvalValue],
-    _formula: &mut FormulaEngine,
+    arguments: &[Value],
+    _formula: &mut Engine,
     _env: &Env,
-) -> Result<EvalValue> {
+) -> Result<Value> {
     expect_arity("indexof", arguments, 2)?;
     let value = string_argument("indexof", arguments)?;
-    let EvalValue::String(needle) = &arguments[1] else {
+    let Value::String(needle) = &arguments[1] else {
         bail!(Type, "indexof requires a string argument")
     };
     Ok(indexof_str(value, needle))
@@ -2609,67 +2609,67 @@ pub fn string_indexof(
 
 /// `str.lower()`: the string in lower case, following Unicode rules.
 pub fn string_lower(
-    arguments: &[EvalValue],
-    _formula: &mut FormulaEngine,
+    arguments: &[Value],
+    _formula: &mut Engine,
     _env: &Env,
-) -> Result<EvalValue> {
+) -> Result<Value> {
     expect_arity("lower", arguments, 1)?;
     if !_formula.allow_alloc {
         return Err(Error::ForbiddenAllocation(Some("Attempted to use `lower` when allocations are not allowed")));
     }
-    Ok(EvalValue::String(
+    Ok(Value::String(
         string_argument("lower", arguments)?.to_lowercase().into(),
     ))
 }
 
 /// `str.upper()`: the string in upper case, following Unicode rules (`'ß'.upper() == 'SS'`).
 pub fn string_upper(
-    arguments: &[EvalValue],
-    _formula: &mut FormulaEngine,
+    arguments: &[Value],
+    _formula: &mut Engine,
     _env: &Env,
-) -> Result<EvalValue> {
+) -> Result<Value> {
     expect_arity("upper", arguments, 1)?;
     if !_formula.allow_alloc {
         return Err(Error::ForbiddenAllocation(Some("Attempted to use `upper` when allocations are not allowed")));
     }
-    Ok(EvalValue::String(
+    Ok(Value::String(
         string_argument("upper", arguments)?.to_uppercase().into(),
     ))
 }
 
 /// `str.trim()`: the string without leading and trailing whitespace.
 pub fn string_trim(
-    arguments: &[EvalValue],
-    _formula: &mut FormulaEngine,
+    arguments: &[Value],
+    _formula: &mut Engine,
     _env: &Env,
-) -> Result<EvalValue> {
+) -> Result<Value> {
     expect_arity("trim", arguments, 1)?;
     let value = string_argument("trim", arguments)?;
     let trimmed = value.trim();
     if trimmed == value.as_ref() {
         // Nothing to trim: the string is shared, not copied.
-        return Ok(EvalValue::String(value.clone()));
+        return Ok(Value::String(value.clone()));
     }
     if !_formula.allow_alloc {
         return Err(Error::ForbiddenAllocation(Some("Attempted to use `trim` when allocations are not allowed")));
     }
-    Ok(EvalValue::String(trimmed.into()))
+    Ok(Value::String(trimmed.into()))
 }
 
 /// `str.replace(from, to)`: every occurrence of `from` replaced by `to`. An empty `from`
 /// matches between every character and at both ends. When the result can grow, its size is
 /// checked against the memory limit first.
 pub fn string_replace(
-    arguments: &[EvalValue],
-    formula: &mut FormulaEngine,
+    arguments: &[Value],
+    formula: &mut Engine,
     _env: &Env,
-) -> Result<EvalValue> {
+) -> Result<Value> {
     expect_arity("replace", arguments, 3)?;
     let value = string_argument("replace", arguments)?;
     if !formula.allow_alloc {
         return Err(Error::ForbiddenAllocation(Some("Attempted to use `replace` when allocations are not allowed")));
     }
-    let (EvalValue::String(from), EvalValue::String(to)) = (&arguments[1], &arguments[2])
+    let (Value::String(from), Value::String(to)) = (&arguments[1], &arguments[2])
     else {
         bail!(Type, "replace requires two string arguments")
     };
@@ -2684,7 +2684,7 @@ pub fn string_replace(
             value.len().saturating_add(matches.saturating_mul(to.len() - from.len())),
         )?;
     }
-    Ok(EvalValue::String(
+    Ok(Value::String(
         value.replace(from.as_ref(), to.as_ref()).into(),
     ))
 }
@@ -2692,61 +2692,61 @@ pub fn string_replace(
 /// `str.split(separator)`: the pieces between occurrences of `separator`, including empty
 /// pieces. `'a,,b'.split(',') == ['a', '', 'b']`.
 pub fn string_split(
-    arguments: &[EvalValue],
-    _formula: &mut FormulaEngine,
+    arguments: &[Value],
+    _formula: &mut Engine,
     _env: &Env,
-) -> Result<EvalValue> {
+) -> Result<Value> {
     expect_arity("split", arguments, 2)?;
     let value = string_argument("split", arguments)?;
     if !_formula.allow_alloc {
         return Err(Error::ForbiddenAllocation(Some("Attempted to use `split` when allocations are not allowed")));
     }
-    let EvalValue::String(separator) = &arguments[1] else {
+    let Value::String(separator) = &arguments[1] else {
         bail!(Type, "split requires a string separator")
     };
-    Ok(EvalValue::Array(
+    Ok(Value::List(
         value
             .split(separator.as_ref())
-            .map(|part| EvalValue::String(part.into()))
+            .map(|part| Value::String(part.into()))
             .collect(),
     ))
 }
 
 /// `str.startswith(prefix)`: whether the string starts with `prefix`.
 pub fn string_startswith(
-    arguments: &[EvalValue],
-    _formula: &mut FormulaEngine,
+    arguments: &[Value],
+    _formula: &mut Engine,
     _env: &Env,
-) -> Result<EvalValue> {
+) -> Result<Value> {
     expect_arity("startswith", arguments, 2)?;
     let value = string_argument("startswith", arguments)?;
-    let EvalValue::String(prefix) = &arguments[1] else {
+    let Value::String(prefix) = &arguments[1] else {
         bail!(Type, "startswith requires a string prefix")
     };
-    Ok(EvalValue::Bool(value.starts_with(prefix.as_ref())))
+    Ok(Value::Bool(value.starts_with(prefix.as_ref())))
 }
 
 /// `str.endswith(suffix)`: whether the string ends with `suffix`.
 pub fn string_endswith(
-    arguments: &[EvalValue],
-    _formula: &mut FormulaEngine,
+    arguments: &[Value],
+    _formula: &mut Engine,
     _env: &Env,
-) -> Result<EvalValue> {
+) -> Result<Value> {
     expect_arity("endswith", arguments, 2)?;
     let value = string_argument("endswith", arguments)?;
-    let EvalValue::String(suffix) = &arguments[1] else {
+    let Value::String(suffix) = &arguments[1] else {
         bail!(Type, "endswith requires a string suffix")
     };
-    Ok(EvalValue::Bool(value.ends_with(suffix.as_ref())))
+    Ok(Value::Bool(value.ends_with(suffix.as_ref())))
 }
 
 /// `str.capitalize()`: the string with its first character in upper case. The rest is left
 /// unchanged (unlike Python, it is not lowered).
 pub fn string_capitalize(
-    arguments: &[EvalValue],
-    _formula: &mut FormulaEngine,
+    arguments: &[Value],
+    _formula: &mut Engine,
     _env: &Env,
-) -> Result<EvalValue> {
+) -> Result<Value> {
     expect_arity("capitalize", arguments, 1)?;
     let value = string_argument("capitalize", arguments)?;
     if !_formula.allow_alloc {
@@ -2756,16 +2756,16 @@ pub fn string_capitalize(
     let result = characters.next().map_or_else(String::new, |first| {
         first.to_uppercase().collect::<String>() + characters.as_str()
     });
-    Ok(EvalValue::String(result.into()))
+    Ok(Value::String(result.into()))
 }
 
 /// `str.title()`: every whitespace-separated word with its first character in upper case.
 /// Runs of whitespace are collapsed into single spaces.
 pub fn string_title(
-    arguments: &[EvalValue],
-    _formula: &mut FormulaEngine,
+    arguments: &[Value],
+    _formula: &mut Engine,
     _env: &Env,
-) -> Result<EvalValue> {
+) -> Result<Value> {
     expect_arity("title", arguments, 1)?;
     if !_formula.allow_alloc {
         return Err(Error::ForbiddenAllocation(Some("Attempted to use `title` when allocations are not allowed")));
@@ -2781,17 +2781,17 @@ pub fn string_title(
         })
         .collect::<Vec<_>>()
         .join(" ");
-    Ok(EvalValue::String(result.into()))
+    Ok(Value::String(result.into()))
 }
 
 /// `str.slug()`: an identifier-friendly version of the string: lower case, with every
 /// character other than an ASCII letter or digit replaced by `_`
 /// (`'Fire Bolt!'.slug() == 'fire_bolt_'`). Accented letters become `_` as well.
 pub fn string_slug(
-    arguments: &[EvalValue],
-    _formula: &mut FormulaEngine,
+    arguments: &[Value],
+    _formula: &mut Engine,
     _env: &Env,
-) -> Result<EvalValue> {
+) -> Result<Value> {
     expect_arity("slug", arguments, 1)?;
     if !_formula.allow_alloc {
         return Err(Error::ForbiddenAllocation(Some("Attempted to use `slug` when allocations are not allowed")));
@@ -2807,7 +2807,7 @@ pub fn string_slug(
             }
         })
         .collect::<String>();
-    Ok(EvalValue::String(result.into()))
+    Ok(Value::String(result.into()))
 }
 
 /// `str.zfill(width)` or `str.zfill(width, fill)`: pads the string on the left with `fill`
@@ -2817,10 +2817,10 @@ pub fn string_slug(
 ///
 /// Fails for a negative width or a fill that is not exactly one character.
 pub fn string_zfill(
-    arguments: &[EvalValue],
-    formula: &mut FormulaEngine,
+    arguments: &[Value],
+    formula: &mut Engine,
     _env: &Env,
-) -> Result<EvalValue> {
+) -> Result<Value> {
     expect_arity_between("zfill", arguments.len(), 2, 3)?;
     if !formula.allow_alloc {
         return Err(Error::ForbiddenAllocation(Some("Attempted to use `zfill` when allocations are not allowed")));
@@ -2831,7 +2831,7 @@ pub fn string_zfill(
         bail!(InvalidArgument, "zfill requires a nonnegative width")
     }
     let fill = match arguments.get(2) {
-        Some(EvalValue::String(fill)) if fill.chars().count() == 1 => {
+        Some(Value::String(fill)) if fill.chars().count() == 1 => {
             fill.chars().next().expect("one character")
         }
         Some(_) => bail!(InvalidArgument, "zfill requires a single-character fill string"),
@@ -2845,7 +2845,7 @@ pub fn string_zfill(
         formula.try_string(value.len().saturating_add(missing.saturating_mul(fill.len_utf8())))?;
     result.extend(std::iter::repeat_n(fill, missing));
     result.push_str(value);
-    Ok(EvalValue::String(result.into()))
+    Ok(Value::String(result.into()))
 }
 
 /// `text.fmt()` or `text.fmt(variables)`: expands `${...}` and `$name` substitutions in the
@@ -2857,21 +2857,21 @@ pub fn string_zfill(
 ///
 /// Fails when an embedded formula fails, or when `variables` is not a dictionary with string
 /// keys.
-pub fn string_fmt(arguments: &[EvalValue], formula: &mut FormulaEngine, env: &Env) -> Result<EvalValue> {
+pub fn string_fmt(arguments: &[Value], formula: &mut Engine, env: &Env) -> Result<Value> {
     expect_arity_between("fmt", arguments.len(), 1, 2)?;
     if !formula.allow_alloc {
         return Err(Error::ForbiddenAllocation(Some("Attempted to use `fmt` when allocations are not allowed")));
     }
-    let Some(EvalValue::String(fmtstr)) = arguments.get(0) else {
+    let Some(Value::String(fmtstr)) = arguments.get(0) else {
         bail!(Type, "The first argument to fmt must be a string.");
     };
     let local_env = match arguments.get(1) {
         None => Env::new().with_parent(env),
-        Some(EvalValue::Object(obj)) => {
+        Some(Value::Dict(obj)) => {
             let mut map = IndexMap::new();
             for (k, v) in obj.iter() {
                 match &k.0 {
-                    EvalValue::String(key) => {
+                    Value::String(key) => {
                         map.insert(key.clone(), v.clone());
                     }
                     _ => bail!(Type, "fmt environment keys must be strings"),
@@ -2882,11 +2882,11 @@ pub fn string_fmt(arguments: &[EvalValue], formula: &mut FormulaEngine, env: &En
         Some(_) => bail!(Type, "The environment for fmt must be a dictionary."),
     };
     let res = formula.format(fmtstr.clone(), &local_env)?;
-    Ok(EvalValue::String(res))
+    Ok(Value::String(res))
 }
 
 /// Returns a substring of a string, given start and end indices.
-pub fn string_slice(arguments: &[EvalValue], formula: &mut FormulaEngine, _env: &Env) -> Result<EvalValue> {
+pub fn string_slice(arguments: &[Value], formula: &mut Engine, _env: &Env) -> Result<Value> {
     expect_arity("slice", arguments, 3)?;
     if !formula.allow_alloc {
         return Err(Error::ForbiddenAllocation(Some("Attempted to use `slice` when allocations are not allowed")));
@@ -2901,13 +2901,13 @@ pub fn string_slice(arguments: &[EvalValue], formula: &mut FormulaEngine, _env: 
         bail!(InvalidArgument, "slice indices are out of bounds");
     }
     let result: String = value.chars().skip(start as usize).take((end - start) as usize).collect();
-    Ok(EvalValue::String(result.into()))
+    Ok(Value::String(result.into()))
 }
 
 // ---- Number Methods ----
 /// Methods of integers, called as `n.name(...)`: `abs`, `pow`, `divmod`, the math
 /// functions, ...
-pub static INT_METHODS: Lazy<IndexMap<Arc<str>, EvalValue>> = Lazy::new(|| {
+pub static INT_METHODS: Lazy<IndexMap<Arc<str>, Value>> = Lazy::new(|| {
     let mut map = IndexMap::new();
     build_dict(&mut map, "int", "abs", number_abs);
     build_dict(&mut map, "int", "pow", number_pow);
@@ -2956,7 +2956,7 @@ pub static INT_METHODS: Lazy<IndexMap<Arc<str>, EvalValue>> = Lazy::new(|| {
 });
 /// Methods of floats, called as `x.name(...)`: `round`, `floor`, `isnan`, the math
 /// functions, ...
-pub static FLOAT_METHODS: Lazy<IndexMap<Arc<str>, EvalValue>> = Lazy::new(|| {
+pub static FLOAT_METHODS: Lazy<IndexMap<Arc<str>, Value>> = Lazy::new(|| {
     let mut map = IndexMap::new();
     build_dict(&mut map, "float", "round", number_round);
     build_dict(&mut map, "float",  "abs", number_abs);
@@ -3001,17 +3001,17 @@ pub static FLOAT_METHODS: Lazy<IndexMap<Arc<str>, EvalValue>> = Lazy::new(|| {
 });
 
 /// Returns the method's receiver as an integer (strictly: floats are refused).
-fn int_argument(name: &str, arguments: &[EvalValue]) -> Result<i64> {
+fn int_argument(name: &str, arguments: &[Value]) -> Result<i64> {
     match arguments.first() {
-        Some(EvalValue::Int(value)) => Ok(*value),
+        Some(Value::Int(value)) => Ok(*value),
         _ => bail!(Type, "{name} requires an integer as its first argument"),
     }
 }
 
 /// Returns the method's receiver as a float (strictly: integers are refused).
-fn float_argument(name: &str, arguments: &[EvalValue]) -> Result<f64> {
+fn float_argument(name: &str, arguments: &[Value]) -> Result<f64> {
     match arguments.first() {
-        Some(EvalValue::Float(value)) => Ok(*value),
+        Some(Value::Float(value)) => Ok(*value),
         _ => bail!(Type, "{name} requires a float as its first argument"),
     }
 }
@@ -3022,28 +3022,28 @@ fn float_argument(name: &str, arguments: &[EvalValue]) -> Result<f64> {
 ///
 /// Overflows for the smallest integer, whose absolute value does not fit.
 pub fn number_abs(
-    arguments: &[EvalValue],
-    _formula: &mut FormulaEngine,
+    arguments: &[Value],
+    _formula: &mut Engine,
     _env: &Env,
-) -> Result<EvalValue> {
+) -> Result<Value> {
     expect_arity("abs", arguments, 1)?;
     match &arguments[0] {
-        EvalValue::Int(value) => Ok(EvalValue::Int(value.checked_abs().ok_or_else(|| Error::Overflow("Integer absolute value overflow".into()))?)),
-        EvalValue::Float(value) => Ok(EvalValue::Float(value.abs())),
+        Value::Int(value) => Ok(Value::Int(value.checked_abs().ok_or_else(|| Error::Overflow("Integer absolute value overflow".into()))?)),
+        Value::Float(value) => Ok(Value::Float(value.abs())),
         _ => bail!(Type, "abs requires a number as its first argument"),
     }
 }
 /// `x.sign()`: `-1`, `0` or `1` as an integer. For floats, `0.0` and `-0.0` give `1` and
 /// `-1` (the sign bit), and NaN gives `0`.
 pub fn number_sign(
-    arguments: &[EvalValue],
-    _formula: &mut FormulaEngine,
+    arguments: &[Value],
+    _formula: &mut Engine,
     _env: &Env,
-) -> Result<EvalValue> {
+) -> Result<Value> {
     expect_arity("sign", arguments, 1)?;
     match &arguments[0] {
-        EvalValue::Int(value) => Ok(EvalValue::Int(value.signum())),
-        EvalValue::Float(value) => Ok(EvalValue::Int(value.signum() as i64)),
+        Value::Int(value) => Ok(Value::Int(value.signum())),
+        Value::Float(value) => Ok(Value::Int(value.signum() as i64)),
         _ => bail!(Type, "sign requires a number as its first argument"),
     }
 }
@@ -3055,33 +3055,33 @@ pub fn number_sign(
 ///
 /// Fails when a value is NaN, or an integer cannot be converted to a float exactly.
 pub fn number_clamp(
-    arguments: &[EvalValue],
-    _formula: &mut FormulaEngine,
+    arguments: &[Value],
+    _formula: &mut Engine,
     _env: &Env,
-) -> Result<EvalValue> {
+) -> Result<Value> {
     expect_arity("clamp", arguments, 3)?;
     match (&arguments[0], &arguments[1], &arguments[2]) {
-        (EvalValue::Int(val), EvalValue::Int(min), EvalValue::Int(max)) => {
+        (Value::Int(val), Value::Int(min), Value::Int(max)) => {
             let (min, max) = (*min.min(max), *min.max(max));
-            Ok(EvalValue::Int((*val).clamp(min, max)))
+            Ok(Value::Int((*val).clamp(min, max)))
         }
-        (EvalValue::Float(val), EvalValue::Float(min), EvalValue::Float(max)) => {
+        (Value::Float(val), Value::Float(min), Value::Float(max)) => {
             let (min, max) = (min.min(*max), min.max(*max));
             if val.is_nan() || min.is_nan() || max.is_nan() {
                 bail!(InvalidArgument, "clamp requires non-NaN bounds and value")
             }
-            Ok(EvalValue::Float((*val).clamp(min, max)))
+            Ok(Value::Float((*val).clamp(min, max)))
         }
-        (EvalValue::Float(val), EvalValue::Int(min), EvalValue::Int(max)) => {
+        (Value::Float(val), Value::Int(min), Value::Int(max)) => {
             let min = try_i64_to_f64(*min)?;
             let max = try_i64_to_f64(*max)?;
             let (min, max) = (min.min(max), min.max(max));
             if val.is_nan() || min.is_nan() || max.is_nan() {
                 bail!(InvalidArgument, "clamp requires non-NaN bounds and value")
             }
-            Ok(EvalValue::Float((*val).clamp(min, max)))
+            Ok(Value::Float((*val).clamp(min, max)))
         }
-        (EvalValue::Int(val), EvalValue::Float(min), EvalValue::Int(max)) => {
+        (Value::Int(val), Value::Float(min), Value::Int(max)) => {
             let val = try_i64_to_f64(*val)?;
             let min = *min;
             let max = try_i64_to_f64(*max)?;
@@ -3089,9 +3089,9 @@ pub fn number_clamp(
             if val.is_nan() || min.is_nan() || max.is_nan() {
                 bail!(InvalidArgument, "clamp requires non-NaN bounds and value")
             }
-            Ok(EvalValue::Float(val.clamp(min, max)))
+            Ok(Value::Float(val.clamp(min, max)))
         },
-        (EvalValue::Int(val), EvalValue::Int(min), EvalValue::Float(max)) => {
+        (Value::Int(val), Value::Int(min), Value::Float(max)) => {
             let val = try_i64_to_f64(*val)?;
             let min = try_i64_to_f64(*min)?;
             let max = *max;
@@ -3099,27 +3099,27 @@ pub fn number_clamp(
             if val.is_nan() || min.is_nan() || max.is_nan() {
                 bail!(InvalidArgument, "clamp requires non-NaN bounds and value")
             }
-            Ok(EvalValue::Float(val.clamp(min, max)))
+            Ok(Value::Float(val.clamp(min, max)))
         },
-        (EvalValue::Float(val), EvalValue::Float(min), EvalValue::Int(max)) => {
+        (Value::Float(val), Value::Float(min), Value::Int(max)) => {
             let min = *min;
             let max = try_i64_to_f64(*max)?;
             let (min, max) = (min.min(max), min.max(max));
             if val.is_nan() || min.is_nan() || max.is_nan() {
                 bail!(InvalidArgument, "clamp requires non-NaN bounds and value")
             }
-            Ok(EvalValue::Float((*val).clamp(min, max)))
+            Ok(Value::Float((*val).clamp(min, max)))
         },
-        (EvalValue::Float(val), EvalValue::Int(min), EvalValue::Float(max)) => {
+        (Value::Float(val), Value::Int(min), Value::Float(max)) => {
             let min = try_i64_to_f64(*min)?;
             let max = *max;
             let (min, max) = (min.min(max), min.max(max));
             if val.is_nan() || min.is_nan() || max.is_nan() {
                 bail!(InvalidArgument, "clamp requires non-NaN bounds and value")
             }
-            Ok(EvalValue::Float((*val).clamp(min, max)))
+            Ok(Value::Float((*val).clamp(min, max)))
         },
-        (EvalValue::Int(val), EvalValue::Float(min), EvalValue::Float(max)) => {
+        (Value::Int(val), Value::Float(min), Value::Float(max)) => {
             let val = try_i64_to_f64(*val)?;
             let min = *min;
             let max = *max;
@@ -3127,7 +3127,7 @@ pub fn number_clamp(
             if min.is_nan() || max.is_nan() {
                 bail!(InvalidArgument, "clamp requires non-NaN bounds and value")
             }
-            Ok(EvalValue::Float(val.clamp(min, max)))
+            Ok(Value::Float(val.clamp(min, max)))
         },
         _ => bail!(Type, "clamp requires a numbers as arguments"),
     }
@@ -3135,37 +3135,37 @@ pub fn number_clamp(
 /// `t.lerp(start, end)`: linear interpolation, `start + (end - start) * t`, as a float.
 /// `t` is not clamped, so values outside `[0, 1]` extrapolate.
 pub fn number_lerp(
-    arguments: &[EvalValue],
-    _formula: &mut FormulaEngine,
+    arguments: &[Value],
+    _formula: &mut Engine,
     _env: &Env,
-) -> Result<EvalValue> {
+) -> Result<Value> {
     expect_arity("lerp", arguments, 3)?;
     let factor = match &arguments[0] {
-        EvalValue::Int(val) => try_i64_to_f64(*val)?,
-        EvalValue::Float(val) => *val,
+        Value::Int(val) => try_i64_to_f64(*val)?,
+        Value::Float(val) => *val,
         _ => bail!(Type, "lerp requires a number as the first argument"),
     };
     let start = match &arguments[1] {
-        EvalValue::Int(val) => try_i64_to_f64(*val)?,
-        EvalValue::Float(val) => *val,
+        Value::Int(val) => try_i64_to_f64(*val)?,
+        Value::Float(val) => *val,
         _ => bail!(Type, "lerp requires a number as the second argument"),
     };
     let end = match &arguments[2] {
-        EvalValue::Int(val) => try_i64_to_f64(*val)?,
-        EvalValue::Float(val) => *val,
+        Value::Int(val) => try_i64_to_f64(*val)?,
+        Value::Float(val) => *val,
         _ => bail!(Type, "lerp requires a number as the third argument"),
     };
-    Ok(EvalValue::Float(start + (end - start) * factor))
+    Ok(Value::Float(start + (end - start) * factor))
 }
 
 /// `pow(base, exponent)` or `pow(base, exponent, modulo)`, or `x.pow(...)`: `base ** exponent`,
 /// optionally reduced modulo `modulo` (integers only, computed without building the full
 /// power).
 pub fn number_pow(
-    arguments: &[EvalValue],
-    _formula: &mut FormulaEngine,
+    arguments: &[Value],
+    _formula: &mut Engine,
     _env: &Env,
-) -> Result<EvalValue> {
+) -> Result<Value> {
     if arguments.len() < 2 || arguments.len() > 3 {
         return Err(Error::Arity { function: "pow".into(), expected: ArgumentCount::Between { min: 2, max: 3 }, actual: arguments.len() })
     }
@@ -3181,10 +3181,10 @@ pub fn number_pow(
 ///
 /// Fails for a zero divisor, or `i64::MIN` divided by `-1`.
 pub fn int_divmod(
-    arguments: &[EvalValue],
-    _formula: &mut FormulaEngine,
+    arguments: &[Value],
+    _formula: &mut Engine,
     _env: &Env,
-) -> Result<EvalValue> {
+) -> Result<Value> {
     expect_arity("divmod", arguments, 2)?;
     let value = int_argument("divmod", arguments)?;
     let divisor = arguments[1].to_i64()?;
@@ -3197,10 +3197,10 @@ pub fn int_divmod(
         quo -= 1;
         rem += divisor;
     }
-    Ok(EvalValue::Array(
+    Ok(Value::List(
         vec![
-            EvalValue::Int(quo),
-            EvalValue::Int(rem),
+            Value::Int(quo),
+            Value::Int(rem),
         ]
         .into(),
     ))
@@ -3209,10 +3209,10 @@ pub fn int_divmod(
 /// The quotient is rounded toward zero (truncated).
 /// The remainder can be negative when the dividend is negative.
 pub fn int_tdivmod(
-    arguments: &[EvalValue],
-    _formula: &mut FormulaEngine,
+    arguments: &[Value],
+    _formula: &mut Engine,
     _env: &Env,
-) -> Result<EvalValue> {
+) -> Result<Value> {
     expect_arity("tdivmod", arguments, 2)?;
     let value = int_argument("tdivmod", arguments)?;
     let divisor = arguments[1].to_i64()?;
@@ -3221,10 +3221,10 @@ pub fn int_tdivmod(
     }
     let quo = value.checked_div(divisor).ok_or_else(|| Error::Overflow("Overflow in integer tdivmod operation".into()))?;
     let rem = value.checked_rem(divisor).ok_or_else(|| Error::Overflow("Overflow in integer tdivmod operation".into()))?;
-    Ok(EvalValue::Array(
+    Ok(Value::List(
         vec![
-            EvalValue::Int(quo),
-            EvalValue::Int(rem),
+            Value::Int(quo),
+            Value::Int(rem),
         ]
         .into(),
     ))
@@ -3236,21 +3236,21 @@ pub fn int_tdivmod(
 ///
 /// Fails for a negative shift.
 pub fn int_rotr(
-    arguments: &[EvalValue],
-    _formula: &mut FormulaEngine,
+    arguments: &[Value],
+    _formula: &mut Engine,
     _env: &Env,
-) -> Result<EvalValue> {
+) -> Result<Value> {
     expect_arity("rotr", arguments, 2)?;
     let value = int_argument("rotr", arguments)?;
     let shift = match &arguments[1] {
-        EvalValue::Int(i) => *i,
+        Value::Int(i) => *i,
         _ => bail!(Type, "rotr requires an integer shift count"),
     };
     if shift < 0 {
         bail!(InvalidArgument, "rotr requires a nonnegative shift count")
     }
     let result = value.rotate_right(shift as u32);
-    Ok(EvalValue::Int(result))
+    Ok(Value::Int(result))
 }
 /// `n.rotl(shift)`: rotates the 64 bits of `n` left by `shift` places.
 ///
@@ -3258,21 +3258,21 @@ pub fn int_rotr(
 ///
 /// Fails for a negative shift.
 pub fn int_rotl(
-    arguments: &[EvalValue],
-    _formula: &mut FormulaEngine,
+    arguments: &[Value],
+    _formula: &mut Engine,
     _env: &Env,
-) -> Result<EvalValue> {
+) -> Result<Value> {
     expect_arity("rotl", arguments, 2)?;
     let value = int_argument("rotl", arguments)?;
     let shift = match &arguments[1] {
-        EvalValue::Int(i) => *i,
+        Value::Int(i) => *i,
         _ => bail!(Type, "rotl requires an integer shift count"),
     };
     if shift < 0 {
         bail!(InvalidArgument, "rotl requires a nonnegative shift count")
     }
     let result = value.rotate_left(shift as u32);
-    Ok(EvalValue::Int(result))
+    Ok(Value::Int(result))
 }
 
 /// `round(x)`, `round(x, digits)`, or `x.round(...)`: rounds to `digits` decimal places
@@ -3286,147 +3286,147 @@ pub fn int_rotl(
 /// Fails for non-numeric values and for a number of digits so large that the scaling factor
 /// overflows.
 pub fn number_round(
-    arguments: &[EvalValue],
-    _formula: &mut FormulaEngine,
+    arguments: &[Value],
+    _formula: &mut Engine,
     _env: &Env,
-) -> Result<EvalValue> {
+) -> Result<Value> {
     expect_arity_between("round", arguments.len(), 1, 2)?;
     let value = match &arguments[0] {
-        EvalValue::Int(i) => return Ok(EvalValue::Int(*i)),
-        EvalValue::Float(f) => *f,
+        Value::Int(i) => return Ok(Value::Int(*i)),
+        Value::Float(f) => *f,
         _ => bail!(Type, "round requires a numeric value"),
     };
     let digits = arguments
         .get(1)
-        .map(EvalValue::to_i64)
+        .map(Value::to_i64)
         .transpose()?
         .unwrap_or(0);
     let rounded = python_round(value, digits)?;
     if digits <= 0 {
-        Ok(EvalValue::Int(rounded as i64))
+        Ok(Value::Int(rounded as i64))
     } else {
-        Ok(EvalValue::Float(rounded))
+        Ok(Value::Float(rounded))
     }
 }
 /// `x.ceil()`: the smallest integer not less than `x`, as an integer. Integers are returned
 /// unchanged. Floats outside the integer range saturate, and NaN gives `0`.
 pub fn number_ceil(
-    arguments: &[EvalValue],
-    _formula: &mut FormulaEngine,
+    arguments: &[Value],
+    _formula: &mut Engine,
     _env: &Env,
-) -> Result<EvalValue> {
+) -> Result<Value> {
     expect_arity("ceil", arguments, 1)?;
-    if let EvalValue::Int(i) = &arguments[0] {
-        return Ok(EvalValue::Int(*i));
+    if let Value::Int(i) = &arguments[0] {
+        return Ok(Value::Int(*i));
     }
-    Ok(EvalValue::Int(
+    Ok(Value::Int(
         float_argument("ceil", arguments)?.ceil() as i64
     ))
 }
 /// `x.floor()`: the largest integer not greater than `x`, as an integer. Integers are
 /// returned unchanged. Floats outside the integer range saturate, and NaN gives `0`.
 pub fn number_floor(
-    arguments: &[EvalValue],
-    _formula: &mut FormulaEngine,
+    arguments: &[Value],
+    _formula: &mut Engine,
     _env: &Env,
-) -> Result<EvalValue> {
+) -> Result<Value> {
     expect_arity("floor", arguments, 1)?;
-    if let EvalValue::Int(i) = &arguments[0] {
-        return Ok(EvalValue::Int(*i));
+    if let Value::Int(i) = &arguments[0] {
+        return Ok(Value::Int(*i));
     }
-    Ok(EvalValue::Int(
+    Ok(Value::Int(
         float_argument("floor", arguments)?.floor() as i64
     ))
 }
 /// `x.bits()`: the raw IEEE-754 bit pattern of a float, as an integer. Integers are returned
 /// unchanged.
 pub fn number_bits(
-    arguments: &[EvalValue],
-    _formula: &mut FormulaEngine,
+    arguments: &[Value],
+    _formula: &mut Engine,
     _env: &Env,
-) -> Result<EvalValue> {
+) -> Result<Value> {
     expect_arity("bits", arguments, 1)?;
-    if let EvalValue::Int(i) = &arguments[0] {
-        return Ok(EvalValue::Int(*i));
+    if let Value::Int(i) = &arguments[0] {
+        return Ok(Value::Int(*i));
     }
     let value = float_argument("bits", arguments)?;
-    Ok(EvalValue::Int(value.to_bits() as i64))
+    Ok(Value::Int(value.to_bits() as i64))
 }
 /// `x.isnan()`: whether `x` is NaN. Always `false` for integers.
 pub fn number_isnan(
-    arguments: &[EvalValue],
-    _formula: &mut FormulaEngine,
+    arguments: &[Value],
+    _formula: &mut Engine,
     _env: &Env,
-) -> Result<EvalValue> {
+) -> Result<Value> {
     expect_arity("isnan", arguments, 1)?;
     let x = match arguments[0] {
-        EvalValue::Float(f) => f,
-        EvalValue::Int(_) => return Ok(EvalValue::Bool(false)),
+        Value::Float(f) => f,
+        Value::Int(_) => return Ok(Value::Bool(false)),
         _ => return Err(Error::InvalidArgument("isnan requires a number argument".into())),
     };
-    Ok(EvalValue::Bool(x.is_nan()))
+    Ok(Value::Bool(x.is_nan()))
 }
 /// `x.isinf()`: whether `x` is `inf` or `-inf`. Always `false` for integers.
 pub fn number_isinf(
-    arguments: &[EvalValue],
-    _formula: &mut FormulaEngine,
+    arguments: &[Value],
+    _formula: &mut Engine,
     _env: &Env,
-) -> Result<EvalValue> {
+) -> Result<Value> {
     expect_arity("isinf", arguments, 1)?;
     let x = match &arguments[0] {
-        EvalValue::Float(f) => *f,
-        EvalValue::Int(_) => return Ok(EvalValue::Bool(false)),
+        Value::Float(f) => *f,
+        Value::Int(_) => return Ok(Value::Bool(false)),
         _ => return Err(Error::InvalidArgument("isinf requires a number argument".into())),
     };
-    Ok(EvalValue::Bool(x.is_infinite()))
+    Ok(Value::Bool(x.is_infinite()))
 }
 /// `x.isfin()`: whether `x` is neither infinite nor NaN. Always `true` for integers.
 pub fn number_isfin(
-    arguments: &[EvalValue],
-    _formula: &mut FormulaEngine,
+    arguments: &[Value],
+    _formula: &mut Engine,
     _env: &Env,
-) -> Result<EvalValue> {
+) -> Result<Value> {
     expect_arity("isfin", arguments, 1)?;
     let x = match &arguments[0] {
-        EvalValue::Float(f) => *f,
-        EvalValue::Int(_) => return Ok(EvalValue::Bool(true)),
+        Value::Float(f) => *f,
+        Value::Int(_) => return Ok(Value::Bool(true)),
         _ => return Err(Error::InvalidArgument("isfin requires a number argument".into())),
     };
-    Ok(EvalValue::Bool(x.is_finite()))
+    Ok(Value::Bool(x.is_finite()))
 }
 /// `x.trunc()`: `x` rounded towards zero. Floats stay floats; integers are unchanged.
 pub fn number_trunc(
-    arguments: &[EvalValue],
-    _formula: &mut FormulaEngine,
+    arguments: &[Value],
+    _formula: &mut Engine,
     _env: &Env,
-) -> Result<EvalValue> {
+) -> Result<Value> {
     expect_arity("trunc", arguments, 1)?;
     let x = match &arguments[0] {
-        EvalValue::Float(f) => *f,
-        EvalValue::Int(i) => return Ok(EvalValue::Int(*i)),
+        Value::Float(f) => *f,
+        Value::Int(i) => return Ok(Value::Int(*i)),
         _ => return Err(Error::InvalidArgument("trunc requires a number argument".into())),
     };
-    Ok(EvalValue::Float(x.trunc()))
+    Ok(Value::Float(x.trunc()))
 }
 /// `x.fract()`: the fractional part of `x`, with the sign of `x` (`-1.25` gives `-0.25`).
 /// `0.0` for integers.
 pub fn number_fract(
-    arguments: &[EvalValue],
-    _formula: &mut FormulaEngine,
+    arguments: &[Value],
+    _formula: &mut Engine,
     _env: &Env,
-) -> Result<EvalValue> {
+) -> Result<Value> {
     expect_arity("fract", arguments, 1)?;
     let x = match &arguments[0] {
-        EvalValue::Float(f) => *f,
-        EvalValue::Int(_) => return Ok(EvalValue::Float(0.0)),
+        Value::Float(f) => *f,
+        Value::Int(_) => return Ok(Value::Float(0.0)),
         _ => return Err(Error::InvalidArgument("fract requires a number argument".into())),
     };
-    Ok(EvalValue::Float(x.fract()))
+    Ok(Value::Float(x.fract()))
 }
 
 // ---- Type Methods ----
 /// Methods of the `int` type value: `int.min()` and `int.max()`, the integer bounds.
-pub static T_INT_METHODS: Lazy<Arc<IndexMap<Arc<str>, EvalValue>>> = Lazy::new(|| {
+pub static T_INT_METHODS: Lazy<Arc<IndexMap<Arc<str>, Value>>> = Lazy::new(|| {
     let mut map = IndexMap::new();
     build_dict(&mut map, "inttype", "min", t_int_min);
     build_dict(&mut map, "inttype", "max", t_int_max);
@@ -3434,7 +3434,7 @@ pub static T_INT_METHODS: Lazy<Arc<IndexMap<Arc<str>, EvalValue>>> = Lazy::new(|
 });
 /// Methods of the `float` type value: the constants `float.pi()`, `float.e()`,
 /// `float.eps()`, `float.inf()`, `float.nan()`, `float.min()` and `float.max()`.
-pub static T_FLOAT_METHODS: Lazy<Arc<IndexMap<Arc<str>, EvalValue>>> = Lazy::new(|| {
+pub static T_FLOAT_METHODS: Lazy<Arc<IndexMap<Arc<str>, Value>>> = Lazy::new(|| {
     let mut map = IndexMap::new();
     build_dict(&mut map, "floattype", "pi", t_float_pi);
     build_dict(&mut map, "floattype", "e", t_float_e);
@@ -3446,100 +3446,100 @@ pub static T_FLOAT_METHODS: Lazy<Arc<IndexMap<Arc<str>, EvalValue>>> = Lazy::new
     Arc::new(map)
 });
 /// Methods of the `str` type value. None yet.
-pub static T_STR_METHODS: Lazy<Arc<IndexMap<Arc<str>, EvalValue>>> = Lazy::new(|| {
+pub static T_STR_METHODS: Lazy<Arc<IndexMap<Arc<str>, Value>>> = Lazy::new(|| {
     #[allow(unused_mut)]
     let mut map = IndexMap::new();
     Arc::new(map)
 });
 /// Methods of the `bool` type value. None yet.
-pub static T_BOOL_METHODS: Lazy<Arc<IndexMap<Arc<str>, EvalValue>>> = Lazy::new(|| {
+pub static T_BOOL_METHODS: Lazy<Arc<IndexMap<Arc<str>, Value>>> = Lazy::new(|| {
     #[allow(unused_mut)]
     let mut map = IndexMap::new();
     Arc::new(map)
 });
 /// Methods of the `list` type value: `list.gen(n, f)`.
-pub static T_LIST_METHODS: Lazy<Arc<IndexMap<Arc<str>, EvalValue>>> = Lazy::new(|| {
+pub static T_LIST_METHODS: Lazy<Arc<IndexMap<Arc<str>, Value>>> = Lazy::new(|| {
     let mut map = IndexMap::new();
     build_dict(&mut map, "listtype", "gen", t_list_gen);
     Arc::new(map)
 });
 /// Methods of the `dict` type value. None yet.
-pub static T_DICT_METHODS: Lazy<Arc<IndexMap<Arc<str>, EvalValue>>> = Lazy::new(|| {
+pub static T_DICT_METHODS: Lazy<Arc<IndexMap<Arc<str>, Value>>> = Lazy::new(|| {
     #[allow(unused_mut)]
     let mut map = IndexMap::new();
     Arc::new(map)
 });
 /// Methods of the null type. None yet.
-pub static T_NULL_METHODS: Lazy<Arc<IndexMap<Arc<str>, EvalValue>>> = Lazy::new(|| {
+pub static T_NULL_METHODS: Lazy<Arc<IndexMap<Arc<str>, Value>>> = Lazy::new(|| {
     #[allow(unused_mut)]
     let mut map = IndexMap::new();
     Arc::new(map)
 });
 /// Methods of the `type` type value. None yet.
-pub static T_TYPE_METHODS: Lazy<Arc<IndexMap<Arc<str>, EvalValue>>> = Lazy::new(|| {
+pub static T_TYPE_METHODS: Lazy<Arc<IndexMap<Arc<str>, Value>>> = Lazy::new(|| {
     #[allow(unused_mut)]
     let mut map = IndexMap::new();
     Arc::new(map)
 });
 /// Registry of "static" methods, called on a type value rather than an instance
 /// (`float.pi()`, `list.gen(...)`). The type value itself is passed as the first argument.
-pub static T_METHODS: Lazy<IndexMap<EvalType, Arc<IndexMap<Arc<str>, EvalValue>>>> = Lazy::new(|| {
+pub static T_METHODS: Lazy<IndexMap<Type, Arc<IndexMap<Arc<str>, Value>>>> = Lazy::new(|| {
     let mut map = IndexMap::new();
-    map.insert(EvalType::Int, Arc::clone(&T_INT_METHODS));
-    map.insert(EvalType::Float, Arc::clone(&T_FLOAT_METHODS));
-    map.insert(EvalType::Str, Arc::clone(&T_STR_METHODS));
-    map.insert(EvalType::Bool, Arc::clone(&T_BOOL_METHODS));
-    map.insert(EvalType::List, Arc::clone(&T_LIST_METHODS));
-    map.insert(EvalType::Dict, Arc::clone(&T_DICT_METHODS));
-    map.insert(EvalType::Null, Arc::clone(&T_NULL_METHODS));
-    map.insert(EvalType::Type, Arc::clone(&T_TYPE_METHODS));
+    map.insert(Type::Int, Arc::clone(&T_INT_METHODS));
+    map.insert(Type::Float, Arc::clone(&T_FLOAT_METHODS));
+    map.insert(Type::Str, Arc::clone(&T_STR_METHODS));
+    map.insert(Type::Bool, Arc::clone(&T_BOOL_METHODS));
+    map.insert(Type::List, Arc::clone(&T_LIST_METHODS));
+    map.insert(Type::Dict, Arc::clone(&T_DICT_METHODS));
+    map.insert(Type::Null, Arc::clone(&T_NULL_METHODS));
+    map.insert(Type::Type, Arc::clone(&T_TYPE_METHODS));
     map
 });
 
 /// `float.pi()`: the constant π.
-pub fn t_float_pi(arguments: &[EvalValue], _engine: &mut FormulaEngine, _env: &Env) -> Result<EvalValue> {
+pub fn t_float_pi(arguments: &[Value], _engine: &mut Engine, _env: &Env) -> Result<Value> {
     expect_arity("pi", arguments, 1)?;
-    Ok(EvalValue::Float(std::f64::consts::PI))
+    Ok(Value::Float(std::f64::consts::PI))
 }
 /// `float.e()`: Euler's number.
-pub fn t_float_e(arguments: &[EvalValue], _engine: &mut FormulaEngine, _env: &Env) -> Result<EvalValue> {
+pub fn t_float_e(arguments: &[Value], _engine: &mut Engine, _env: &Env) -> Result<Value> {
     expect_arity("e", arguments, 1)?;
-    Ok(EvalValue::Float(std::f64::consts::E))
+    Ok(Value::Float(std::f64::consts::E))
 }
 /// `float.eps()`: the machine epsilon of floats.
-pub fn t_float_eps(arguments: &[EvalValue], _engine: &mut FormulaEngine, _env: &Env) -> Result<EvalValue> {
+pub fn t_float_eps(arguments: &[Value], _engine: &mut Engine, _env: &Env) -> Result<Value> {
     expect_arity("eps", arguments, 1)?;
-    Ok(EvalValue::Float(f64::EPSILON))
+    Ok(Value::Float(f64::EPSILON))
 }
 /// `float.inf()`: positive infinity.
-pub fn t_float_inf(arguments: &[EvalValue], _engine: &mut FormulaEngine, _env: &Env) -> Result<EvalValue> {
+pub fn t_float_inf(arguments: &[Value], _engine: &mut Engine, _env: &Env) -> Result<Value> {
     expect_arity("inf", arguments, 1)?;
-    Ok(EvalValue::Float(f64::INFINITY))
+    Ok(Value::Float(f64::INFINITY))
 }
 /// `float.nan()`: a NaN value.
-pub fn t_float_nan(arguments: &[EvalValue], _engine: &mut FormulaEngine, _env: &Env) -> Result<EvalValue> {
+pub fn t_float_nan(arguments: &[Value], _engine: &mut Engine, _env: &Env) -> Result<Value> {
     expect_arity("nan", arguments, 1)?;
-    Ok(EvalValue::Float(f64::NAN))
+    Ok(Value::Float(f64::NAN))
 }
 /// `float.min()`: the most negative finite float (not the smallest positive one).
-pub fn t_float_min(arguments: &[EvalValue], _engine: &mut FormulaEngine, _env: &Env) -> Result<EvalValue> {
+pub fn t_float_min(arguments: &[Value], _engine: &mut Engine, _env: &Env) -> Result<Value> {
     expect_arity("min", arguments, 1)?;
-    Ok(EvalValue::Float(f64::MIN))
+    Ok(Value::Float(f64::MIN))
 }
 /// `float.max()`: the largest finite float.
-pub fn t_float_max(arguments: &[EvalValue], _engine: &mut FormulaEngine, _env: &Env) -> Result<EvalValue> {
+pub fn t_float_max(arguments: &[Value], _engine: &mut Engine, _env: &Env) -> Result<Value> {
     expect_arity("max", arguments, 1)?;
-    Ok(EvalValue::Float(f64::MAX))
+    Ok(Value::Float(f64::MAX))
 }
 /// `int.min()`: the smallest integer, `-2**63`.
-pub fn t_int_min(arguments: &[EvalValue], _engine: &mut FormulaEngine, _env: &Env) -> Result<EvalValue> {
+pub fn t_int_min(arguments: &[Value], _engine: &mut Engine, _env: &Env) -> Result<Value> {
     expect_arity("min", arguments, 1)?;
-    Ok(EvalValue::Int(i64::MIN))
+    Ok(Value::Int(i64::MIN))
 }
 /// `int.max()`: the largest integer, `2**63 - 1`.
-pub fn t_int_max(arguments: &[EvalValue], _engine: &mut FormulaEngine, _env: &Env) -> Result<EvalValue> {
+pub fn t_int_max(arguments: &[Value], _engine: &mut Engine, _env: &Env) -> Result<Value> {
     expect_arity("max", arguments, 1)?;
-    Ok(EvalValue::Int(i64::MAX))
+    Ok(Value::Int(i64::MAX))
 }
 // TODO gen for lists
 /// `list.gen(n, f)`: `[f(0), f(1), ..., f(n - 1)]`, like the global `genlist(n, f)`.
@@ -3547,15 +3547,15 @@ pub fn t_int_max(arguments: &[EvalValue], _engine: &mut FormulaEngine, _env: &En
 /// # Errors
 ///
 /// Fails when `n` is negative or not an integer, `f` is not a function, or a call to `f` fails.
-pub fn t_list_gen(arguments: &[EvalValue], engine: &mut FormulaEngine, env: &Env) -> Result<EvalValue> {
+pub fn t_list_gen(arguments: &[Value], engine: &mut Engine, env: &Env) -> Result<Value> {
     expect_arity("gen", arguments, 3)?;
-    let EvalValue::Int(n) = arguments[1] else {
+    let Value::Int(n) = arguments[1] else {
         return Err(Error::InvalidArgument("gen expects a positive integer as its second argument".into()));
     };
     if n < 0 {
         return Err(Error::InvalidArgument("gen expects a positive integer as its second argument".into()));
     }
-    let EvalValue::Func(_func) = &arguments[2] else {
+    let Value::Func(_func) = &arguments[2] else {
         return Err(Error::InvalidArgument("gen expects a function as its third argument".into()));
     };
     // Same body as the global `genlist`, which reserves the list through the engine so
@@ -3572,7 +3572,7 @@ pub fn t_list_gen(arguments: &[EvalValue], engine: &mut FormulaEngine, env: &Env
 /// A built-in registered by a host is not in it, so a value holding one cannot be
 /// deserialized.
 #[allow(unused)]
-pub static ALL_BUILTINS: Lazy<IndexMap<Arc<str>, EvalValue>> = Lazy::new(|| {
+pub static ALL_BUILTINS: Lazy<IndexMap<Arc<str>, Value>> = Lazy::new(|| {
     let mut map = IndexMap::new();
     insert_registry(&mut map, &GLOBAL_ENV.vars);
     insert_registry(&mut map, &ARRAY_METHODS);

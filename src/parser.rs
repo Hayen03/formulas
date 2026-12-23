@@ -5,9 +5,9 @@ use std::sync::Arc;
 use crate::env::BindingPattern;
 use crate::err::{Error, LexError, Result, SyntaxError};
 use crate::expr::{Comprehension, Expr, Index};
-use crate::func::{FormulaClosure, FormulaFunction, Function};
+use crate::func::{Closure, UserFunction, Function};
 use crate::utils::{fully_wrapped_formula, is_word, quoted_formula_literal_end};
-use crate::values::{EvalType, EvalValue};
+use crate::values::{Type, Value};
 
 /// Lists unary operators supported by the formula language.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Copy)]
@@ -681,7 +681,7 @@ impl Parser {
         }
         self.expect(Token::Arrow)?;
         let body = self.parse_expression()?;
-        Ok(Expr::Function(FormulaFunction::new(Some(parameters.into()), Arc::new(body))))
+        Ok(Expr::Function(UserFunction::new(Some(parameters.into()), Arc::new(body))))
     }
 
     /// Parses `let x = value, y = value for expression`.
@@ -1164,20 +1164,20 @@ impl Parser {
             // Their bodies still consume a full expression, preserving scope.
             Token::Identifier(value) if value == "let" => self.parse_let(),
             Token::Identifier(value) if value == "fn" => self.parse_function(),
-            Token::Int(value) => Ok(Expr::Literal(EvalValue::Int(value))),
-            Token::Float(value) => Ok(Expr::Literal(EvalValue::Float(value))),
-            Token::String(value) => Ok(Expr::Literal(EvalValue::String(value.into()))),
+            Token::Int(value) => Ok(Expr::Literal(Value::Int(value))),
+            Token::Float(value) => Ok(Expr::Literal(Value::Float(value))),
+            Token::String(value) => Ok(Expr::Literal(Value::String(value.into()))),
             Token::Identifier(value) if value == "True" || value == "true" => {
-                Ok(Expr::Literal(EvalValue::Bool(true)))
+                Ok(Expr::Literal(Value::Bool(true)))
             }
             Token::Identifier(value) if value == "False" || value == "false" => {
-                Ok(Expr::Literal(EvalValue::Bool(false)))
+                Ok(Expr::Literal(Value::Bool(false)))
             }
             Token::Identifier(value) if value == "None" || value == "null" => {
-                Ok(Expr::Literal(EvalValue::Null))
+                Ok(Expr::Literal(Value::Null))
             }
-            Token::Identifier(value) => Ok(match EvalType::from_name(&value) {
-                Some(value_type) => Expr::Literal(EvalValue::Type(value_type)),
+            Token::Identifier(value) => Ok(match Type::from_name(&value) {
+                Some(value_type) => Expr::Literal(Value::Type(value_type)),
                 None => Expr::Variable(Arc::from(value)),
             }),
             Token::LeftParen => {
@@ -1387,7 +1387,7 @@ impl Parser {
 
 /// Returns whether a formula word cannot be used as a local binding name.
 pub fn is_reserved_binding(name: &str) -> bool {
-    EvalType::from_name(name).is_some() || matches!(
+    Type::from_name(name).is_some() || matches!(
         name,
         "let"
             | "for"
@@ -1416,7 +1416,7 @@ pub fn compile_fmt(formula: &str) -> Result<Expr> {
         let parser = Parser::new(tokens.tokenize()?);
         parser.parse()
     } else {
-        let mut parts: Vec<EvalValue> = Vec::new();
+        let mut parts: Vec<Value> = Vec::new();
         let mut pos = 0;
         let mut end = 0;
         let len = formula.chars().count();
@@ -1425,7 +1425,7 @@ pub fn compile_fmt(formula: &str) -> Result<Expr> {
             if c == '$' && formula.chars().nth(pos + end + 1) == Some('{') {
                 if end > 0 {
                     let slice = formula.chars().skip(pos).take(end).collect::<String>();
-                    parts.push(EvalValue::String(slice.into()));
+                    parts.push(Value::String(slice.into()));
                     pos += end;
                     end = 0;
                 }
@@ -1452,9 +1452,9 @@ pub fn compile_fmt(formula: &str) -> Result<Expr> {
                 let tokens = Tokenizer::new(&expr);
                 let parser = Parser::new(tokens.tokenize()?);
                 let expr = parser.parse()?;
-                let func = FormulaFunction::new(None, Arc::new(expr));
-                let closure = FormulaClosure::without_captures(func);
-                let func = EvalValue::Func(Arc::new(Function::User(closure)));
+                let func = UserFunction::new(None, Arc::new(expr));
+                let closure = Closure::without_captures(func);
+                let func = Value::Func(Arc::new(Function::User(closure)));
                 parts.push(func);
             } else {
                 end += 1;
@@ -1462,10 +1462,10 @@ pub fn compile_fmt(formula: &str) -> Result<Expr> {
         }
         if end > 0 {
             let slice = formula.chars().skip(pos).take(end).collect::<String>();
-            parts.push(EvalValue::String(slice.into()));
+            parts.push(Value::String(slice.into()));
         }
         // assemble the final expression from the collected parts
-        let list = EvalValue::Array(parts.into());
+        let list = Value::List(parts.into());
         Ok(Expr::Call(
             Arc::new(Expr::Get(
                 Arc::new(Expr::Literal(list)),

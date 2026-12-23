@@ -6,7 +6,7 @@ use serde::de::{Error as DeError};
 use std::sync::LazyLock as Lazy;
 use std::hash::Hash;
 
-use crate::{builtins, engine::{CallName, FormulaEngine}, env::Env, err::{Error, Result, ResultContext, bail, error}, expr::Expr, func::{Function, FunctionSerializer}, utils::{checked_floor_div_float, checked_floor_div_mod, expect_arity, normalize_index, text_size_bound}};
+use crate::{builtins, engine::{CallName, Engine}, env::Env, err::{Error, Result, ResultContext, bail, error}, expr::Expr, func::{Function, FunctionSerializer}, utils::{checked_floor_div_float, checked_floor_div_mod, expect_arity, normalize_index, text_size_bound}};
 
 /// Interned name of the `int` type, shared to avoid allocating it for every type error.
 pub static INT: Lazy<Arc<str>> = Lazy::new(|| Arc::from("int"));
@@ -30,7 +30,7 @@ pub static TYPE: Lazy<Arc<str>> = Lazy::new(|| Arc::from("type"));
 /// A first-class formula type. Calling a type converts one value to that type.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
-pub enum EvalType {
+pub enum Type {
     /// The type of `null`. It has no literal of its own (`null` is the value); it prints as `type(null)`.
     Null,
     /// `true` and `false`.
@@ -51,7 +51,7 @@ pub enum EvalType {
     Type,
 }
 
-impl EvalType {
+impl Type {
     /// Returns the name of the type as written in formulas (`"int"`, `"func"`, ...).
     ///
     /// Unlike [`Display`](std::fmt::Display), the null type is named plainly `"null"`.
@@ -85,35 +85,35 @@ impl EvalType {
     }
 
     /// Converts a value, returning a type error for unsupported conversions.
-    pub fn convert(self, value: &EvalValue) -> Result<EvalValue> {
+    pub fn convert(self, value: &Value) -> Result<Value> {
         match (self, value) {
-            (Self::Type, _) => Ok(EvalValue::Type(value.value_type())),
-            (Self::Bool, _) => Ok(EvalValue::Bool(value.truthy())),
-            (Self::Int, _) => Ok(EvalValue::Int(value.to_i64()?)),
-            (Self::Float, _) => Ok(EvalValue::Float(value.to_f64()?)),
-            (Self::Str, _) => Ok(EvalValue::String(value.to_string().into())),
-            (Self::Null, EvalValue::Null)
-            | (Self::List, EvalValue::Array(_))
-            | (Self::Dict, EvalValue::Object(_))
-            | (Self::Func, EvalValue::Func(_)) => Ok(value.clone()),
-            (Self::List, EvalValue::String(text)) => Ok(EvalValue::Array(
-                text.chars().map(|ch| EvalValue::String(ch.to_string().into())).collect(),
+            (Self::Type, _) => Ok(Value::Type(value.value_type())),
+            (Self::Bool, _) => Ok(Value::Bool(value.truthy())),
+            (Self::Int, _) => Ok(Value::Int(value.to_i64()?)),
+            (Self::Float, _) => Ok(Value::Float(value.to_f64()?)),
+            (Self::Str, _) => Ok(Value::String(value.to_string().into())),
+            (Self::Null, Value::Null)
+            | (Self::List, Value::List(_))
+            | (Self::Dict, Value::Dict(_))
+            | (Self::Func, Value::Func(_)) => Ok(value.clone()),
+            (Self::List, Value::String(text)) => Ok(Value::List(
+                text.chars().map(|ch| Value::String(ch.to_string().into())).collect(),
             )),
-            (Self::List, EvalValue::Object(entries)) => Ok(EvalValue::Array(
+            (Self::List, Value::Dict(entries)) => Ok(Value::List(
                 entries.keys().cloned().map(|key| key.0).collect(),
             )),
-            (Self::Dict, EvalValue::Array(entries)) => {
+            (Self::Dict, Value::List(entries)) => {
                 let mut result = IndexMap::new();
                 for entry in entries.iter() {
-                    let EvalValue::Array(pair) = entry else {
+                    let Value::List(pair) = entry else {
                         bail!(Type, "dict requires a list of [key, value] pairs");
                     };
                     let [key, value] = pair.as_ref() else {
                         bail!(Type, "dict requires [key, value] pairs");
                     };
-                    result.insert(EvalKey(key.clone()), value.clone());
+                    result.insert(Key(key.clone()), value.clone());
                 }
-                Ok(EvalValue::Object(Arc::new(result)))
+                Ok(Value::Dict(Arc::new(result)))
             }
             _ => bail!(Type, "Cannot convert {} to {}", value.diagnostic(), self.name()),
         }
@@ -121,18 +121,18 @@ impl EvalType {
 
     /// Like [`convert`](Self::convert), but refuses the conversions that allocate when the
     /// engine forbids allocations.
-    pub fn checked_convert(self, value: &EvalValue, engine: &FormulaEngine) -> Result<EvalValue> {
+    pub fn checked_convert(self, value: &Value, engine: &Engine) -> Result<Value> {
         self.check_alloc(value, engine)?;
         self.convert(value)
     }
 
     /// Refuses converting `value` to this type when that allocates and the engine forbids it.
-    fn check_alloc(self, value: &EvalValue, engine: &FormulaEngine) -> Result<()> {
+    fn check_alloc(self, value: &Value, engine: &Engine) -> Result<()> {
         match (self, value) {
             (Self::Str, _) if !engine.allow_alloc => Err(Error::ForbiddenAllocation(Some("Attempted to convert to a str when allocation are not allowed"))),
-            (Self::List, EvalValue::String(_)) if !engine.allow_alloc => Err(Error::ForbiddenAllocation(Some("Attempted to convert a str to a list when allocation are not allowed"))),
-            (Self::List, EvalValue::Object(_)) if !engine.allow_alloc => Err(Error::ForbiddenAllocation(Some("Attempted to convert a dict to a list when allocation are not allowed"))),
-            (Self::Dict, EvalValue::Array(_)) if !engine.allow_alloc => Err(Error::ForbiddenAllocation(Some("Attempted to convert a list to a dict when allocation are not allowed"))),
+            (Self::List, Value::String(_)) if !engine.allow_alloc => Err(Error::ForbiddenAllocation(Some("Attempted to convert a str to a list when allocation are not allowed"))),
+            (Self::List, Value::Dict(_)) if !engine.allow_alloc => Err(Error::ForbiddenAllocation(Some("Attempted to convert a dict to a list when allocation are not allowed"))),
+            (Self::Dict, Value::List(_)) if !engine.allow_alloc => Err(Error::ForbiddenAllocation(Some("Attempted to convert a list to a dict when allocation are not allowed"))),
             _ => Ok(()),
         }
     }
@@ -141,7 +141,7 @@ impl EvalType {
 
 /// Writes the type as formula source: its name, except the null type, which is written
 /// `type(null)` so that a formatted AST does not turn it into the null *value*.
-impl std::fmt::Display for EvalType {
+impl std::fmt::Display for Type {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         // Keep the null type distinct from the null value in formatted ASTs.
         if *self == Self::Null {
@@ -156,10 +156,10 @@ impl std::fmt::Display for EvalType {
 /// It ensure that NaN values are equal to each other and that the hashing and equality semantics are consistent with the intended behavior for use as keys in hash maps.
 /// Also that +0.0 == -0.0 for hashing and equality purposes.
 #[derive(Debug, Clone)]
-pub struct EvalKey(pub EvalValue);
+pub struct Key(pub Value);
 /// Hashes the wrapped value consistently with [`EvalKey`]'s equality: all NaNs hash alike,
 /// and so do `0.0` and `-0.0`.
-impl Hash for EvalKey {
+impl Hash for Key {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
         self.0.hash(state);
     }
@@ -167,13 +167,13 @@ impl Hash for EvalKey {
 
 /// Key equality is *strict* ([`EvalValue::total_strict_eq`]): `1`, `1.0` and `true` are
 /// three different keys, while NaN equals NaN.
-impl PartialEq for EvalKey {
+impl PartialEq for Key {
     fn eq(&self, other: &Self) -> bool {
         self.0.total_strict_eq(&other.0)
     }
 }
-impl Eq for EvalKey {}
-impl EvalValue {
+impl Eq for Key {}
+impl Value {
     /// Feeds the value into `state` for use as a dictionary key.
     ///
     /// Each variant writes a distinct tag byte first, so values of different types never
@@ -183,18 +183,18 @@ impl EvalValue {
     /// order. Functions hash by identity (the address of their shared allocation).
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
         match self {
-            EvalValue::Null => {
+            Value::Null => {
                 state.write_u8(0);
             }
-            EvalValue::Bool(b) => {
+            Value::Bool(b) => {
                 state.write_u8(1);
                 b.hash(state);
             }
-            EvalValue::Int(i) => {
+            Value::Int(i) => {
                 state.write_u8(2);
                 i.hash(state);
             }
-            EvalValue::Float(f) => {
+            Value::Float(f) => {
                 state.write_u8(3);
                 if f.is_nan() {
                     f64::NAN.to_bits().hash(state);
@@ -204,17 +204,17 @@ impl EvalValue {
                     f.to_bits().hash(state);
                 }
             }
-            EvalValue::String(s) => {
+            Value::String(s) => {
                 state.write_u8(4);
                 s.hash(state);
             }
-            EvalValue::Array(arr) => {
+            Value::List(arr) => {
                 state.write_u8(5);
                 for item in arr.iter() {
                     item.hash(state);
                 }
             }
-            EvalValue::Object(obj) => {
+            Value::Dict(obj) => {
                 state.write_u8(6);
                 // Hash each key-value pair in the object.
                 let mut pairs: Vec<_> = obj.iter().collect(); 
@@ -224,11 +224,11 @@ impl EvalValue {
                     value.hash(state);
                 }
             }
-            EvalValue::Func(func) => {
+            Value::Func(func) => {
                 state.write_u8(7);
                 Arc::as_ptr(func).hash(state);
             }
-            EvalValue::Type(t) => {
+            Value::Type(t) => {
                 state.write_u8(8);
                 t.hash(state);
             }
@@ -236,16 +236,16 @@ impl EvalValue {
     }
 }
 /// Writes the key as formula source ([`EvalValue::repr`]), so string keys appear quoted.
-impl std::fmt::Display for EvalKey {
+impl std::fmt::Display for Key {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{}", self.0.repr())
     }
 }
 
 /// Builds a key from anything that converts into an [`EvalValue`], e.g. `EvalKey::from("name")`.
-impl<T> From<T> for EvalKey where EvalValue: From<T> {
+impl<T> From<T> for Key where Value: From<T> {
     fn from(value: T) -> Self {
-        EvalKey(EvalValue::from(value))
+        Key(Value::from(value))
     }
 }
 
@@ -278,7 +278,7 @@ fn cmp_int_float(i: i64, f: f64) -> Ordering {
 
 /// Represents a value understood by the formula language at runtime.
 #[derive(Clone, Debug)]
-pub enum EvalValue {
+pub enum Value {
     /// The absence of a value. Falsy.
     Null,
     /// A boolean. In arithmetic and comparisons it behaves like `0` or `1`.
@@ -290,13 +290,13 @@ pub enum EvalValue {
     /// Immutable text, shared so that cloning a value never copies the characters.
     String(Arc<str>),
     /// An immutable list. Operations that "modify" a list build a new one.
-    Array(Arc<[EvalValue]>),
+    List(Arc<[Value]>),
     /// An immutable dictionary that remembers insertion order.
-    Object(Arc<IndexMap<EvalKey, EvalValue>>),
+    Dict(Arc<IndexMap<Key, Value>>),
     /// A callable: a built-in or a user closure.
     Func(Arc<Function>),
     /// A type value such as `int`, which converts its argument when called.
-    Type(EvalType),
+    Type(Type),
 }
 /// Formula equality (`==`): numbers compare by value across `int`, `float` and `bool`
 /// (so `1 == 1.0 == true`), NaN is not equal to itself, lists and dictionaries compare
@@ -304,28 +304,28 @@ pub enum EvalValue {
 /// types are never equal.
 ///
 /// For the stricter equality used by dictionary keys, see [`EvalValue::total_strict_eq`].
-impl PartialEq for EvalValue {
+impl PartialEq for Value {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
-            (EvalValue::Null, EvalValue::Null) => true,
-            (EvalValue::Bool(a), EvalValue::Bool(b)) => a == b,
-            (EvalValue::Int(a), EvalValue::Int(b)) => a == b,
-            (EvalValue::Float(a), EvalValue::Float(b)) => a == b,
-            (EvalValue::Int(a), EvalValue::Float(b)) => cmp_int_float(*a, *b) == Ordering::Equal,
-            (EvalValue::Int(a), EvalValue::Bool(true)) => *a == 1,
-            (EvalValue::Int(a), EvalValue::Bool(false)) => *a == 0,
-            (EvalValue::Bool(true), EvalValue::Int(b)) => *b == 1,
-            (EvalValue::Bool(false), EvalValue::Int(b)) => *b == 0,
-            (EvalValue::Float(a), EvalValue::Bool(true)) => *a == 1.0,
-            (EvalValue::Float(a), EvalValue::Bool(false)) => *a == 0.0,
-            (EvalValue::Bool(true), EvalValue::Float(b)) => *b == 1.0,
-            (EvalValue::Bool(false), EvalValue::Float(b)) => *b == 0.0,
-            (EvalValue::Float(a), EvalValue::Int(b)) => cmp_int_float(*b, *a) == Ordering::Equal,
-            (EvalValue::String(a), EvalValue::String(b)) => a == b,
-            (EvalValue::Array(a), EvalValue::Array(b)) => a == b,
-            (EvalValue::Object(a), EvalValue::Object(b)) => a == b,
-            (EvalValue::Func(a), EvalValue::Func(b)) => a == b,
-            (EvalValue::Type(a), EvalValue::Type(b)) => a == b,
+            (Value::Null, Value::Null) => true,
+            (Value::Bool(a), Value::Bool(b)) => a == b,
+            (Value::Int(a), Value::Int(b)) => a == b,
+            (Value::Float(a), Value::Float(b)) => a == b,
+            (Value::Int(a), Value::Float(b)) => cmp_int_float(*a, *b) == Ordering::Equal,
+            (Value::Int(a), Value::Bool(true)) => *a == 1,
+            (Value::Int(a), Value::Bool(false)) => *a == 0,
+            (Value::Bool(true), Value::Int(b)) => *b == 1,
+            (Value::Bool(false), Value::Int(b)) => *b == 0,
+            (Value::Float(a), Value::Bool(true)) => *a == 1.0,
+            (Value::Float(a), Value::Bool(false)) => *a == 0.0,
+            (Value::Bool(true), Value::Float(b)) => *b == 1.0,
+            (Value::Bool(false), Value::Float(b)) => *b == 0.0,
+            (Value::Float(a), Value::Int(b)) => cmp_int_float(*b, *a) == Ordering::Equal,
+            (Value::String(a), Value::String(b)) => a == b,
+            (Value::List(a), Value::List(b)) => a == b,
+            (Value::Dict(a), Value::Dict(b)) => a == b,
+            (Value::Func(a), Value::Func(b)) => a == b,
+            (Value::Type(a), Value::Type(b)) => a == b,
             _ => false,
         }
     }
@@ -336,169 +336,169 @@ impl PartialEq for EvalValue {
 /// and mixed types are unordered (`None`), which comparison operators report as a type
 /// error. For a total order used by sorting, see
 /// [`EvalValue::total_cmp`].
-impl PartialOrd for EvalValue {
+impl PartialOrd for Value {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
         match (self, other) {
-            (EvalValue::Int(a), EvalValue::Int(b)) => a.partial_cmp(b),
-            (EvalValue::Float(a), EvalValue::Float(b)) => a.partial_cmp(b),
-            (EvalValue::Int(a), EvalValue::Float(b)) => cmp_int_float(*a, *b).into(),
-            (EvalValue::Float(a), EvalValue::Int(b)) => cmp_int_float(*b, *a).reverse().into(),
-            (EvalValue::String(a), EvalValue::String(b)) => a.partial_cmp(b),
-            (EvalValue::Bool(a), EvalValue::Bool(b)) => a.partial_cmp(b),
-            (EvalValue::Null, EvalValue::Null) => Some(Ordering::Equal),
-            (EvalValue::Type(a), EvalValue::Type(b)) => a.partial_cmp(b),
-            (EvalValue::Array(a), EvalValue::Array(b)) => a.partial_cmp(b),
-            (EvalValue::Int(a), EvalValue::Bool(true)) => (*a).partial_cmp(&1),
-            (EvalValue::Int(a), EvalValue::Bool(false)) => (*a).partial_cmp(&0),
-            (EvalValue::Bool(true), EvalValue::Int(b)) => (1).partial_cmp(b),
-            (EvalValue::Bool(false), EvalValue::Int(b)) => (0).partial_cmp(b),
-            (EvalValue::Float(a), EvalValue::Bool(true)) => (*a).partial_cmp(&1.0),
-            (EvalValue::Float(a), EvalValue::Bool(false)) => (*a).partial_cmp(&0.0),
-            (EvalValue::Bool(true), EvalValue::Float(b)) => (1.0).partial_cmp(b),
-            (EvalValue::Bool(false), EvalValue::Float(b)) => (0.0).partial_cmp(b),
+            (Value::Int(a), Value::Int(b)) => a.partial_cmp(b),
+            (Value::Float(a), Value::Float(b)) => a.partial_cmp(b),
+            (Value::Int(a), Value::Float(b)) => cmp_int_float(*a, *b).into(),
+            (Value::Float(a), Value::Int(b)) => cmp_int_float(*b, *a).reverse().into(),
+            (Value::String(a), Value::String(b)) => a.partial_cmp(b),
+            (Value::Bool(a), Value::Bool(b)) => a.partial_cmp(b),
+            (Value::Null, Value::Null) => Some(Ordering::Equal),
+            (Value::Type(a), Value::Type(b)) => a.partial_cmp(b),
+            (Value::List(a), Value::List(b)) => a.partial_cmp(b),
+            (Value::Int(a), Value::Bool(true)) => (*a).partial_cmp(&1),
+            (Value::Int(a), Value::Bool(false)) => (*a).partial_cmp(&0),
+            (Value::Bool(true), Value::Int(b)) => (1).partial_cmp(b),
+            (Value::Bool(false), Value::Int(b)) => (0).partial_cmp(b),
+            (Value::Float(a), Value::Bool(true)) => (*a).partial_cmp(&1.0),
+            (Value::Float(a), Value::Bool(false)) => (*a).partial_cmp(&0.0),
+            (Value::Bool(true), Value::Float(b)) => (1.0).partial_cmp(b),
+            (Value::Bool(false), Value::Float(b)) => (0.0).partial_cmp(b),
             _ => None,
         }
     }
 }
 /// Lets host code compare a value directly with an integer, e.g. `value > 3`.
 /// Only numbers and booleans are comparable; anything else gives `None`.
-impl PartialOrd<i64> for EvalValue {
+impl PartialOrd<i64> for Value {
     fn partial_cmp(&self, other: &i64) -> Option<Ordering> {
         match self {
-            EvalValue::Int(a) => a.partial_cmp(other),
-            EvalValue::Float(a) => cmp_int_float(*other, *a).reverse().into(),
-            EvalValue::Bool(true) => (1).partial_cmp(other),
-            EvalValue::Bool(false) => (0).partial_cmp(other),
+            Value::Int(a) => a.partial_cmp(other),
+            Value::Float(a) => cmp_int_float(*other, *a).reverse().into(),
+            Value::Bool(true) => (1).partial_cmp(other),
+            Value::Bool(false) => (0).partial_cmp(other),
             _ => None,
         }
     }
 }
 /// Mirror of `PartialOrd<i64> for EvalValue`, so the integer can be on the left.
-impl PartialOrd<EvalValue> for i64 {
-    fn partial_cmp(&self, other: &EvalValue) -> Option<Ordering> {
+impl PartialOrd<Value> for i64 {
+    fn partial_cmp(&self, other: &Value) -> Option<Ordering> {
         return other.partial_cmp(self).map(|o| o.reverse());
     }
 }
 /// Mirror of `PartialEq<i64> for EvalValue`.
-impl PartialEq<EvalValue> for i64 {
-    fn eq(&self, other: &EvalValue) -> bool {
+impl PartialEq<Value> for i64 {
+    fn eq(&self, other: &Value) -> bool {
         other == self
     }
 }
 /// `value == 3` from host code. Numbers compare by value, but a boolean equals every
 /// integer with the same truthiness: `EvalValue::Bool(true) == 5` holds here, whereas in a
 /// formula only `1` equals `true`.
-impl PartialEq<i64> for EvalValue {
+impl PartialEq<i64> for Value {
     fn eq(&self, other: &i64) -> bool {
         match self {
-            EvalValue::Int(a) => a == other,
-            EvalValue::Float(a) => cmp_int_float(*other, *a) == Ordering::Equal,
-            EvalValue::Bool(true) => *other != 0,
-            EvalValue::Bool(false) => *other == 0,
+            Value::Int(a) => a == other,
+            Value::Float(a) => cmp_int_float(*other, *a) == Ordering::Equal,
+            Value::Bool(true) => *other != 0,
+            Value::Bool(false) => *other == 0,
             _ => false,
         }
     }
 }
 /// Lets host code compare a value directly with a float, e.g. `value < 0.5`.
-impl PartialOrd<f64> for EvalValue {
+impl PartialOrd<f64> for Value {
     fn partial_cmp(&self, other: &f64) -> Option<Ordering> {
         match self {
-            EvalValue::Int(a) => cmp_int_float(*a, *other).into(),
-            EvalValue::Float(a) => a.partial_cmp(other),
-            EvalValue::Bool(true) => (1.0).partial_cmp(other),
-            EvalValue::Bool(false) => (0.0).partial_cmp(other),
+            Value::Int(a) => cmp_int_float(*a, *other).into(),
+            Value::Float(a) => a.partial_cmp(other),
+            Value::Bool(true) => (1.0).partial_cmp(other),
+            Value::Bool(false) => (0.0).partial_cmp(other),
             _ => None,
         }
     }
 }
 /// `value == 0.5` from host code. Numbers compare by value, but a boolean equals every
 /// float with the same truthiness (`true` equals `2.5`), unlike formula `==`.
-impl PartialEq<f64> for EvalValue {
+impl PartialEq<f64> for Value {
     fn eq(&self, other: &f64) -> bool {
         match self {
-            EvalValue::Int(a) => cmp_int_float(*a, *other) == Ordering::Equal,
-            EvalValue::Float(a) => *a == *other,
-            EvalValue::Bool(true) => *other != 0.0,
-            EvalValue::Bool(false) => *other == 0.0,
+            Value::Int(a) => cmp_int_float(*a, *other) == Ordering::Equal,
+            Value::Float(a) => *a == *other,
+            Value::Bool(true) => *other != 0.0,
+            Value::Bool(false) => *other == 0.0,
             _ => false,
         }
     }
 }
 /// Mirror of `PartialOrd<f64> for EvalValue`.
-impl PartialOrd<EvalValue> for f64 {
-    fn partial_cmp(&self, other: &EvalValue) -> Option<Ordering> {
+impl PartialOrd<Value> for f64 {
+    fn partial_cmp(&self, other: &Value) -> Option<Ordering> {
         return other.partial_cmp(self).map(|o| o.reverse());
     }
 }
 /// Mirror of `PartialEq<f64> for EvalValue`.
-impl PartialEq<EvalValue> for f64 {
-    fn eq(&self, other: &EvalValue) -> bool {
+impl PartialEq<Value> for f64 {
+    fn eq(&self, other: &Value) -> bool {
         other == self
     }
 }
 /// Lets host code compare a value directly with a boolean. Numbers are compared by their
 /// truthiness (`false < true`), so `5` compares equal to `true`. Other values give `None`.
-impl PartialOrd<bool> for EvalValue {
+impl PartialOrd<bool> for Value {
     fn partial_cmp(&self, other: &bool) -> Option<Ordering> {
         match self {
-            EvalValue::Bool(a) => a.partial_cmp(other),
-            EvalValue::Int(a) => (*a != 0).partial_cmp(other),
-            EvalValue::Float(a) => (*a != 0.0).partial_cmp(other),
+            Value::Bool(a) => a.partial_cmp(other),
+            Value::Int(a) => (*a != 0).partial_cmp(other),
+            Value::Float(a) => (*a != 0.0).partial_cmp(other),
             _ => None,
         }
     }
 }
 /// `value == true` from host code. Numbers are compared by truthiness, so every nonzero
 /// number equals `true`. This is looser than formula `==`, where only `1` equals `true`.
-impl PartialEq<bool> for EvalValue {
+impl PartialEq<bool> for Value {
     fn eq(&self, other: &bool) -> bool {
         match self {
-            EvalValue::Bool(a) => a == other,
-            EvalValue::Int(a) => (*a != 0) == *other,
-            EvalValue::Float(a) => (*a != 0.0) == *other,
+            Value::Bool(a) => a == other,
+            Value::Int(a) => (*a != 0) == *other,
+            Value::Float(a) => (*a != 0.0) == *other,
             _ => false,
         }
     }
 }
 /// Mirror of `PartialOrd<bool> for EvalValue`.
-impl PartialOrd<EvalValue> for bool {
-    fn partial_cmp(&self, other: &EvalValue) -> Option<Ordering> {
+impl PartialOrd<Value> for bool {
+    fn partial_cmp(&self, other: &Value) -> Option<Ordering> {
         return other.partial_cmp(self).map(|o| o.reverse());
     }
 }
 /// Mirror of `PartialEq<bool> for EvalValue`.
-impl PartialEq<EvalValue> for bool {
-    fn eq(&self, other: &EvalValue) -> bool {
+impl PartialEq<Value> for bool {
+    fn eq(&self, other: &Value) -> bool {
         other == self
     }
 }
 /// Lets host code compare a string value with a `&str`; other values give `None`.
-impl PartialOrd<str> for EvalValue {
+impl PartialOrd<str> for Value {
     fn partial_cmp(&self, other: &str) -> Option<Ordering> {
         match self {
-            EvalValue::String(a) => (**a).partial_cmp(other),
+            Value::String(a) => (**a).partial_cmp(other),
             _ => None,
         }
     }
 }
 /// `value == *"text"` from host code; only string values can be equal.
-impl PartialEq<str> for EvalValue {
+impl PartialEq<str> for Value {
     fn eq(&self, other: &str) -> bool {
         match self {
-            EvalValue::String(a) => **a == *other,
+            Value::String(a) => **a == *other,
             _ => false,
         }
     }
 }
 /// Mirror of `PartialOrd<str> for EvalValue`.
-impl PartialOrd<EvalValue> for str {
-    fn partial_cmp(&self, other: &EvalValue) -> Option<Ordering> {
+impl PartialOrd<Value> for str {
+    fn partial_cmp(&self, other: &Value) -> Option<Ordering> {
         return other.partial_cmp(self).map(|o| o.reverse());
     }
 }
 /// Mirror of `PartialEq<str> for EvalValue`.
-impl PartialEq<EvalValue> for str {
-    fn eq(&self, other: &EvalValue) -> bool {
+impl PartialEq<Value> for str {
+    fn eq(&self, other: &Value) -> bool {
         other == self
     }
 }
@@ -508,13 +508,13 @@ impl PartialEq<EvalValue> for str {
 ///
 /// This is not guaranteed to parse back. Use [`EvalValue::repr`] for valid, escaped
 /// formula source and [`EvalValue::display`] for user-facing text without quotes.
-impl std::fmt::Display for EvalValue {
+impl std::fmt::Display for Value {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            EvalValue::Null => write!(f, "null"),
-            EvalValue::Bool(value) => write!(f, "{}", value),
-            EvalValue::Int(value) => write!(f, "{}", value),
-            EvalValue::Float(value) => {
+            Value::Null => write!(f, "null"),
+            Value::Bool(value) => write!(f, "{}", value),
+            Value::Int(value) => write!(f, "{}", value),
+            Value::Float(value) => {
                 if value.is_nan() {
                     write!(f, "nan")
                 } else if value.is_infinite() {
@@ -529,26 +529,26 @@ impl std::fmt::Display for EvalValue {
                     write!(f, "{}", value)
                 }
             },
-            EvalValue::String(value) => write!(f, "\"{}\"", value),
-            EvalValue::Array(values) => {
+            Value::String(value) => write!(f, "\"{}\"", value),
+            Value::List(values) => {
                 let strings: Vec<String> = values.iter().map(|v| v.to_string()).collect();
                 write!(f, "[{}]", strings.join(", "))
             }
-            EvalValue::Object(values) => {
+            Value::Dict(values) => {
                 let strings: Vec<String> = values
                     .iter()
                     .map(|(k, v)| format!("\"{}\": {}", &k.0, v))
                     .collect();
                 write!(f, "{{{}}}", strings.join(", "))
             }
-            EvalValue::Func(func) => write!(f, "{func}"),
-            EvalValue::Type(value_type) => write!(f, "{value_type}"),
+            Value::Func(func) => write!(f, "{func}"),
+            Value::Type(value_type) => write!(f, "{value_type}"),
         }
     }
 }
 
 /// Formats positional arguments for a call-site error without losing their values or types.
-pub(crate) fn diagnostic_arguments(arguments: &[EvalValue]) -> String {
+pub(crate) fn diagnostic_arguments(arguments: &[Value]) -> String {
     if arguments.is_empty() {
         return "no arguments".to_owned();
     }
@@ -576,23 +576,23 @@ pub(crate) fn diagnostic_expression(expression: &Expr) -> String {
 }
 /// Deserializes through [`EvalValueSerializer`], then rebuilds the runtime value. Built-in
 /// functions are looked up by name in the current registry, so an unknown name fails.
-impl<'de> Deserialize<'de> for EvalValue {
+impl<'de> Deserialize<'de> for Value {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
         D: serde::Deserializer<'de>,
     {
-        let deser = EvalValueSerializer::deserialize(deserializer)?;
+        let deser = ValueSerializer::deserialize(deserializer)?;
         Self::try_from(deser).map_err(|err| <D as serde::Deserializer<'de>>::Error::custom(err))
     }
 }
 /// Serializes through [`EvalValueSerializer`], which represents non-finite floats
 /// explicitly and stores built-ins by name, so every value round-trips with any serde format.
-impl Serialize for EvalValue {
+impl Serialize for Value {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
     where
         S: serde::Serializer,
     {
-        EvalValueSerializer::from(self).serialize(serializer)
+        ValueSerializer::from(self).serialize(serializer)
     }
 }
 
@@ -607,7 +607,7 @@ impl Serialize for EvalValue {
 /// It also implements a total order and hashing, so serialized values can be compared or
 /// deduplicated without rebuilding them.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub enum EvalValueSerializer {
+pub enum ValueSerializer {
     Null,
     Bool(bool),
     Int(i64),
@@ -620,50 +620,50 @@ pub enum EvalValueSerializer {
     /// Negative float infinity.
     NegInf,
     String(String),
-    Array(Box<[EvalValueSerializer]>),
+    Array(Box<[ValueSerializer]>),
     /// A dictionary as an ordered list of key/value pairs, so non-string keys survive formats
     /// whose maps only accept string keys.
-    Object(Box<[EvalObjSerializer]>),
+    Object(Box<[DictSerializer]>),
     /// A function: either a closure with its captures, or a built-in by name.
     Func(Box<FunctionSerializer>),
-    Type(EvalType),
+    Type(Type),
 }
 /// Converts a runtime value, splitting non-finite floats into their own variants and
 /// replacing built-in function pointers by their names. This copies the whole value.
-impl From<&EvalValue> for EvalValueSerializer {
-    fn from(value: &EvalValue) -> Self {
+impl From<&Value> for ValueSerializer {
+    fn from(value: &Value) -> Self {
         match value {
-            EvalValue::Null => EvalValueSerializer::Null,
-            EvalValue::Bool(b) => EvalValueSerializer::Bool(*b),
-            EvalValue::Int(i) => EvalValueSerializer::Int(*i),
-            EvalValue::Float(f) => {
+            Value::Null => ValueSerializer::Null,
+            Value::Bool(b) => ValueSerializer::Bool(*b),
+            Value::Int(i) => ValueSerializer::Int(*i),
+            Value::Float(f) => {
                 if f.is_nan() {
-                    return EvalValueSerializer::Nan;
+                    return ValueSerializer::Nan;
                 }
                 if f.is_infinite() {
                     if f.is_sign_positive() {
-                        return EvalValueSerializer::PosInf;
+                        return ValueSerializer::PosInf;
                     } else {
-                        return EvalValueSerializer::NegInf;
+                        return ValueSerializer::NegInf;
                     }
                 }
-                EvalValueSerializer::Float(*f)
+                ValueSerializer::Float(*f)
             },
-            EvalValue::String(s) => EvalValueSerializer::String(s.to_string()),
-            EvalValue::Array(arr) => {
-                let serialized_arr: Box<[EvalValueSerializer]> =
-                    arr.iter().map(EvalValueSerializer::from).collect::<Box<[EvalValueSerializer]>>();
-                EvalValueSerializer::Array(serialized_arr)
+            Value::String(s) => ValueSerializer::String(s.to_string()),
+            Value::List(arr) => {
+                let serialized_arr: Box<[ValueSerializer]> =
+                    arr.iter().map(ValueSerializer::from).collect::<Box<[ValueSerializer]>>();
+                ValueSerializer::Array(serialized_arr)
             }
-            EvalValue::Object(obj) => {
-                let serialized_obj: Box<[EvalObjSerializer]> =
+            Value::Dict(obj) => {
+                let serialized_obj: Box<[DictSerializer]> =
                     obj.iter()
-                        .map(|(k, v)| EvalObjSerializer { key: EvalValueSerializer::from(&k.0), value: EvalValueSerializer::from(v) })
-                        .collect::<Vec<EvalObjSerializer>>().into();
-                EvalValueSerializer::Object(serialized_obj)
+                        .map(|(k, v)| DictSerializer { key: ValueSerializer::from(&k.0), value: ValueSerializer::from(v) })
+                        .collect::<Vec<DictSerializer>>().into();
+                ValueSerializer::Object(serialized_obj)
             }
-            EvalValue::Func(func) => EvalValueSerializer::Func(Box::new(FunctionSerializer::from(func.as_ref()))),
-            EvalValue::Type(value_type) => EvalValueSerializer::Type(*value_type),
+            Value::Func(func) => ValueSerializer::Func(Box::new(FunctionSerializer::from(func.as_ref()))),
+            Value::Type(value_type) => ValueSerializer::Type(*value_type),
         }
     }
 }
@@ -673,34 +673,34 @@ impl From<&EvalValue> for EvalValueSerializer {
 ///
 /// Fails when a serialized built-in function is not registered in [`builtins::ALL_BUILTINS`],
 /// or when a serialized closure body is not a valid expression.
-impl TryFrom<EvalValueSerializer> for EvalValue {
+impl TryFrom<ValueSerializer> for Value {
     type Error = crate::err::Error;
-    fn try_from(value: EvalValueSerializer) -> Result<Self, crate::err::Error> {
+    fn try_from(value: ValueSerializer) -> Result<Self, crate::err::Error> {
         Ok(match value {
-            EvalValueSerializer::Null => EvalValue::Null,
-            EvalValueSerializer::Bool(b) => EvalValue::Bool(b),
-            EvalValueSerializer::Int(i) => EvalValue::Int(i),
-            EvalValueSerializer::Float(f) => EvalValue::Float(f),
-            EvalValueSerializer::Nan => EvalValue::Float(f64::NAN),
-            EvalValueSerializer::PosInf => EvalValue::Float(f64::INFINITY),
-            EvalValueSerializer::NegInf => EvalValue::Float(f64::NEG_INFINITY),
-            EvalValueSerializer::Type(value_type) => EvalValue::Type(value_type),
-            EvalValueSerializer::String(s) => EvalValue::String(Arc::from(s)),
-            EvalValueSerializer::Array(arr) => {
-                let deserialized_arr: Arc<[EvalValue]> =
-                    arr.into_vec().into_iter().map(|value| EvalValue::try_from(value)).collect::<Result<Vec<EvalValue>, crate::err::Error>>()?.into();
-                EvalValue::Array(deserialized_arr)
+            ValueSerializer::Null => Value::Null,
+            ValueSerializer::Bool(b) => Value::Bool(b),
+            ValueSerializer::Int(i) => Value::Int(i),
+            ValueSerializer::Float(f) => Value::Float(f),
+            ValueSerializer::Nan => Value::Float(f64::NAN),
+            ValueSerializer::PosInf => Value::Float(f64::INFINITY),
+            ValueSerializer::NegInf => Value::Float(f64::NEG_INFINITY),
+            ValueSerializer::Type(value_type) => Value::Type(value_type),
+            ValueSerializer::String(s) => Value::String(Arc::from(s)),
+            ValueSerializer::Array(arr) => {
+                let deserialized_arr: Arc<[Value]> =
+                    arr.into_vec().into_iter().map(|value| Value::try_from(value)).collect::<Result<Vec<Value>, crate::err::Error>>()?.into();
+                Value::List(deserialized_arr)
             }
-            EvalValueSerializer::Object(obj) => {
-                let deserialized_obj: Arc<IndexMap<EvalKey, EvalValue>> =
+            ValueSerializer::Object(obj) => {
+                let deserialized_obj: Arc<IndexMap<Key, Value>> =
                     obj.into_iter()
-                        .map(|EvalObjSerializer { key, value }| Ok((EvalKey(EvalValue::try_from(key)?), EvalValue::try_from(value)?)))
-                        .collect::<Result<IndexMap<EvalKey, EvalValue>, crate::err::Error>>()?.into();
-                EvalValue::Object(deserialized_obj)
+                        .map(|DictSerializer { key, value }| Ok((Key(Value::try_from(key)?), Value::try_from(value)?)))
+                        .collect::<Result<IndexMap<Key, Value>, crate::err::Error>>()?.into();
+                Value::Dict(deserialized_obj)
             }
-            EvalValueSerializer::Func(func) => {
+            ValueSerializer::Func(func) => {
                 let func = Function::try_from(*func)?;
-                EvalValue::Func(Arc::new(func))
+                Value::Func(Arc::new(func))
             }
         })
     }
@@ -708,65 +708,65 @@ impl TryFrom<EvalValueSerializer> for EvalValue {
 
 /// One dictionary entry of an [`EvalValueSerializer::Object`].
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct EvalObjSerializer {
+pub struct DictSerializer {
     /// The entry's key, which can be any value.
-    pub key: EvalValueSerializer,
+    pub key: ValueSerializer,
     /// The entry's value.
-    pub value: EvalValueSerializer,
+    pub value: ValueSerializer,
 }
 
 /// Equality defined by the total order ([`Ord`]), so it is consistent with sorting and
 /// hashing: NaN equals NaN, `0.0` equals `-0.0`, and all functions are equal.
-impl PartialEq for EvalValueSerializer {
+impl PartialEq for ValueSerializer {
     fn eq(&self, other: &Self) -> bool {
         self.cmp(other) == std::cmp::Ordering::Equal
     }
 }
-impl Eq for EvalValueSerializer {}
+impl Eq for ValueSerializer {}
 /// Hashing consistent with [`Ord`]: each variant writes a distinct tag, dictionaries hash
 /// their entries in sorted order, and functions hash only their tag (they are all equal).
-impl std::hash::Hash for EvalValueSerializer {
+impl std::hash::Hash for ValueSerializer {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
         match self {
-            EvalValueSerializer::Null => {
+            ValueSerializer::Null => {
                 state.write_u8(0);
             }
-            EvalValueSerializer::Bool(value) => {
+            ValueSerializer::Bool(value) => {
                 state.write_u8(1);
                 state.write_u8(*value as u8);
             }
-            EvalValueSerializer::Int(value) => {
+            ValueSerializer::Int(value) => {
                 state.write_u8(2);
                 state.write_i64(*value);
             }
-            EvalValueSerializer::Float(value) => {
+            ValueSerializer::Float(value) => {
                 state.write_u8(3);
                 state.write_u64(value.to_bits());
             }
-            EvalValueSerializer::Nan => {
+            ValueSerializer::Nan => {
                 state.write_u8(4);
             }
-            EvalValueSerializer::PosInf => {
+            ValueSerializer::PosInf => {
                 state.write_u8(5);
             }
-            EvalValueSerializer::NegInf => {
+            ValueSerializer::NegInf => {
                 state.write_u8(6);
             }
-            EvalValueSerializer::Type(value) => {
+            ValueSerializer::Type(value) => {
                 state.write_u8(7);
                 value.hash(state);
             }
-            EvalValueSerializer::String(value) => {
+            ValueSerializer::String(value) => {
                 state.write_u8(8);
                 value.hash(state);
             }
-            EvalValueSerializer::Array(value) => {
+            ValueSerializer::Array(value) => {
                 state.write_u8(9);
                 for item in value {
                     item.hash(state);
                 }
             }
-            EvalValueSerializer::Object(value) => {
+            ValueSerializer::Object(value) => {
                 state.write_u8(10);
                 let mut sorted = value.iter().collect::<Vec<_>>();
                 sorted.sort();
@@ -774,7 +774,7 @@ impl std::hash::Hash for EvalValueSerializer {
                     obj.hash(state);
                 }
             }
-            EvalValueSerializer::Func(_) => {
+            ValueSerializer::Func(_) => {
                 state.write_u8(11);
             }
         }
@@ -786,7 +786,7 @@ impl std::hash::Hash for EvalValueSerializer {
 /// `null < bool < -inf < finite floats < +inf < nan < int < str < list < dict < func < type`.
 /// Within a kind: numbers by value, strings lexicographically, lists first by length and
 /// then element by element, dictionaries by their sorted entries. All functions are equal.
-impl Ord for EvalValueSerializer {
+impl Ord for ValueSerializer {
     fn cmp(&self, other: &Self) -> Ordering {
         use std::cmp::Ordering;
         match (self, other) {
@@ -854,13 +854,13 @@ impl Ord for EvalValueSerializer {
     }
 }
 /// Always `Some`, from the total order.
-impl PartialOrd for EvalValueSerializer {
+impl PartialOrd for ValueSerializer {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
         Some(self.cmp(other))
     }
 }
 
-impl EvalValue {
+impl Value {
 
     /// Returns whether this value is considered true by formula semantics.
     pub fn truthy(&self) -> bool {
@@ -870,8 +870,8 @@ impl EvalValue {
             Self::Int(value) => *value != 0,
             Self::Float(value) => *value != 0.0,
             Self::String(value) => !value.is_empty(),
-            Self::Array(value) => !value.is_empty(),
-            Self::Object(value) => !value.is_empty(),
+            Self::List(value) => !value.is_empty(),
+            Self::Dict(value) => !value.is_empty(),
             Self::Func(_) | Self::Type(_) => true,
         }
     }
@@ -970,7 +970,7 @@ impl EvalValue {
                 }
             }
             Self::String(value) => format!("{:?}", value).into(),
-            Self::Array(values) => format!(
+            Self::List(values) => format!(
                 "[{}]",
                 values
                     .iter()
@@ -982,7 +982,7 @@ impl EvalValue {
                     .join(", ")
             )
             .into(),
-            Self::Object(values) => format!(
+            Self::Dict(values) => format!(
                 "{{{}}}",
                 values
                     .iter()
@@ -1007,7 +1007,7 @@ impl EvalValue {
         }
         match self {
             Self::String(text) => quoted(out, text, limit),
-            Self::Array(values) => {
+            Self::List(values) => {
                 out.push('[');
                 for (index, value) in values.iter().enumerate() {
                     if index > 0 {
@@ -1028,7 +1028,7 @@ impl EvalValue {
                 }
                 out.push(']');
             }
-            Self::Object(entries) => {
+            Self::Dict(entries) => {
                 out.push('{');
                 for (index, (key, value)) in entries.iter().enumerate() {
                     if index > 0 {
@@ -1057,25 +1057,25 @@ impl EvalValue {
             Self::Int(_) => INT.clone(),
             Self::Float(_) => FLOAT.clone(),
             Self::String(_) => STR.clone(),
-            Self::Array(_) => LIST.clone(),
-            Self::Object(_) => DICT.clone(),
+            Self::List(_) => LIST.clone(),
+            Self::Dict(_) => DICT.clone(),
             Self::Func(_) => FUNCTION.clone(),
             Self::Type(_) => TYPE.clone(),
         }
     }
 
     /// Returns the first-class type represented by `type(value)` in formulas.
-    pub fn value_type(&self) -> EvalType {
+    pub fn value_type(&self) -> Type {
         match self {
-            Self::Null => EvalType::Null,
-            Self::Bool(_) => EvalType::Bool,
-            Self::Int(_) => EvalType::Int,
-            Self::Float(_) => EvalType::Float,
-            Self::String(_) => EvalType::Str,
-            Self::Array(_) => EvalType::List,
-            Self::Object(_) => EvalType::Dict,
-            Self::Func(_) => EvalType::Func,
-            Self::Type(_) => EvalType::Type,
+            Self::Null => Type::Null,
+            Self::Bool(_) => Type::Bool,
+            Self::Int(_) => Type::Int,
+            Self::Float(_) => Type::Float,
+            Self::String(_) => Type::Str,
+            Self::List(_) => Type::List,
+            Self::Dict(_) => Type::Dict,
+            Self::Func(_) => Type::Func,
+            Self::Type(_) => Type::Type,
         }
     }
 
@@ -1091,16 +1091,16 @@ impl EvalValue {
     /// lists for compatibility with `liste.0`.
     pub(crate) fn direct_member(
         &self,
-        member: &EvalValue,
-    ) -> Result<Option<EvalValue>> {
+        member: &Value,
+    ) -> Result<Option<Value>> {
         match (self, member) {
-            (Self::Object(values), key) => Ok(values.get(&EvalKey(key.clone())).cloned()),
+            (Self::Dict(values), key) => Ok(values.get(&Key(key.clone())).cloned()),
             /*
             (Self::Object(values), Self::Int(key)) => {
                 Ok(values.get(key.to_string().as_str()).cloned())
             }
             */
-            (Self::Array(values), Self::Int(index)) => {
+            (Self::List(values), Self::Int(index)) => {
                 let index = normalize_index(*index, values.len())?;
                 Ok(values.get(index).cloned())
             }
@@ -1133,10 +1133,10 @@ impl EvalValue {
     }
 
     /// Returns the registry of methods exposed by this value type.
-    pub fn method_registry(&self) -> Option<&'static IndexMap<Arc<str>, EvalValue>> {
+    pub fn method_registry(&self) -> Option<&'static IndexMap<Arc<str>, Value>> {
         match self {
-            Self::Array(_) => Some(&*builtins::ARRAY_METHODS),
-            Self::Object(_) => Some(&*builtins::OBJECT_METHODS),
+            Self::List(_) => Some(&*builtins::ARRAY_METHODS),
+            Self::Dict(_) => Some(&*builtins::OBJECT_METHODS),
             Self::String(_) => Some(&*builtins::STRING_METHODS),
             Self::Int(_) => Some(&*builtins::INT_METHODS),
             Self::Float(_) => Some(&*builtins::FLOAT_METHODS),
@@ -1159,8 +1159,8 @@ impl EvalValue {
     /// Returns an error for unsupported member types, invalid indexes, or unknown members.
     pub fn get_member(
         &self,
-        member: &EvalValue,
-    ) -> Result<EvalValue> {
+        member: &Value,
+    ) -> Result<Value> {
         if let Some(value) = self.direct_member(member)? {
             return Ok(value);
         }
@@ -1191,26 +1191,26 @@ impl EvalValue {
     /// when the shared function-call depth limit is reached, or when the called function fails.
     pub fn call(
         self,
-        arguments: &[EvalValue],
-        formula: &mut FormulaEngine,
+        arguments: &[Value],
+        formula: &mut Engine,
         env: &Env,
-    ) -> Result<EvalValue> {
+    ) -> Result<Value> {
         match self {
             Self::Type(value_type) => formula.with_call_frame(CallName::Static(value_type.name()), |formula| {
                 expect_arity(value_type.name(), arguments, 1)?;
                 value_type.check_alloc(&arguments[0], formula)?;
                 match (value_type, &arguments[0]) {
-                    (EvalType::Str, value) => {
+                    (Type::Str, value) => {
                         formula.charge_text(value)?;
                     }
-                    (EvalType::List, EvalValue::String(text)) => {
-                        formula.charge_items::<EvalValue>(text.len())?;
+                    (Type::List, Value::String(text)) => {
+                        formula.charge_items::<Value>(text.len())?;
                     }
-                    (EvalType::List, EvalValue::Object(entries)) => {
-                        formula.charge_items::<EvalValue>(entries.len())?;
+                    (Type::List, Value::Dict(entries)) => {
+                        formula.charge_items::<Value>(entries.len())?;
                     }
-                    (EvalType::Dict, EvalValue::Array(entries)) => {
-                        formula.charge_items::<(EvalKey, EvalValue, u64)>(entries.len())?;
+                    (Type::Dict, Value::List(entries)) => {
+                        formula.charge_items::<(Key, Value, u64)>(entries.len())?;
                     }
                     _ => {}
                 }
@@ -1291,13 +1291,13 @@ impl EvalValue {
             (Self::Int(a), Self::Float(b)) => Ok(Self::Float((*a as f64) + b)),
             (Self::Float(a), Self::Int(b)) => Ok(Self::Float(a + (*b as f64))),
             (Self::String(a), Self::String(b)) => Ok(Self::String(format!("{a}{b}").into()).into()),
-            (Self::Array(a), Self::Array(b)) => {
-                Ok(Self::Array(a.iter().chain(b.iter()).cloned().collect()))
+            (Self::List(a), Self::List(b)) => {
+                Ok(Self::List(a.iter().chain(b.iter()).cloned().collect()))
             }
-            (Self::Object(a), Self::Object(b)) => {
+            (Self::Dict(a), Self::Dict(b)) => {
                 let mut merged = a.clone();
                 Arc::make_mut(&mut merged).extend((**b).clone());
-                Ok(Self::Object(merged))
+                Ok(Self::Dict(merged))
             }
             _ => bail!(Type,
                 "Cannot add {} and {}: both values must be compatible numbers, two strings, two lists, or two dictionaries",
@@ -1307,11 +1307,11 @@ impl EvalValue {
         }
     }
     /// Like [`try_add`](Self::try_add), but checks the engine's allocation policy for str, list, and dict (concatenations).
-    pub fn checked_try_add(&self, other: &Self, engine: &FormulaEngine) -> Result<Self> {
+    pub fn checked_try_add(&self, other: &Self, engine: &Engine) -> Result<Self> {
         match (self, other) {
-            (Self::Array(_), Self::Array(_)) if !engine.allow_alloc => Err(Error::ForbiddenAllocation(Some("Attempted to concatenate lists when allocations are not allowed"))),
+            (Self::List(_), Self::List(_)) if !engine.allow_alloc => Err(Error::ForbiddenAllocation(Some("Attempted to concatenate lists when allocations are not allowed"))),
             (Self::String(_), Self::String(_)) if !engine.allow_alloc => Err(Error::ForbiddenAllocation(Some("Attempted to concatenate strs when allocations are not allowed"))),
-            (Self::Object(_), Self::Object(_)) if !engine.allow_alloc => Err(Error::ForbiddenAllocation(Some("Attempted to concatenate dicts when allocations are not allowed"))),
+            (Self::Dict(_), Self::Dict(_)) if !engine.allow_alloc => Err(Error::ForbiddenAllocation(Some("Attempted to concatenate dicts when allocations are not allowed"))),
             _ => self.try_add(other),
         }
     }
@@ -1365,7 +1365,7 @@ impl EvalValue {
                     Ok(Self::Int(0))
                 }
             },
-            (Self::Bool(a), Self::Bool(b)) => Ok(EvalValue::Int(if *a && *b {1} else {0})),
+            (Self::Bool(a), Self::Bool(b)) => Ok(Value::Int(if *a && *b {1} else {0})),
             (Self::Int(a), Self::Int(b)) => Ok(Self::Int(a.checked_mul(*b).ok_or_else(|| Error::Overflow("Integer multiplication overflow".into()))?)),
             (Self::Float(a), Self::Float(b)) => Ok(Self::Float(a * b)),
             (Self::Int(a), Self::Float(b)) => Ok(Self::Float((*a as f64) * b)),
@@ -1385,8 +1385,8 @@ impl EvalValue {
                     Ok(Self::String((*a).repeat(*b as usize).into()))
                 }
             }
-            (Self::Array(arr), Self::Int(b))
-            | (Self::Int(b), Self::Array(arr)) => {
+            (Self::List(arr), Self::Int(b))
+            | (Self::Int(b), Self::List(arr)) => {
                 if *b < 0 {
                     bail!(InvalidArgument,
                         "Cannot multiply {} by {}: an array repetition count cannot be negative",
@@ -1395,7 +1395,7 @@ impl EvalValue {
                     );
                 }
                 if *b == 1 {
-                    Ok(Self::Array(arr.clone()))
+                    Ok(Self::List(arr.clone()))
                 } else {
                     let n = arr.len() as u128 * (*b as u128);
                     if n > usize::MAX as u128 {
@@ -1405,7 +1405,7 @@ impl EvalValue {
                             other.diagnostic()
                         );
                     }
-                    Ok(Self::Array(arr.iter().cloned().cycle().take(arr.len() * (*b as usize)).collect()))
+                    Ok(Self::List(arr.iter().cloned().cycle().take(arr.len() * (*b as usize)).collect()))
                 }
             },
             _ => bail!(Type,
@@ -1416,12 +1416,12 @@ impl EvalValue {
         }
     }
     /// Checked multiplication that respects the allocation rules of the engine.
-    pub fn checked_try_mul(&self, other: &Self, engine: &FormulaEngine) -> Result<Self> {
+    pub fn checked_try_mul(&self, other: &Self, engine: &Engine) -> Result<Self> {
         match (self, other) {
             (Self::String(_), Self::Int(count)) if *count != 1 && !engine.allow_alloc => {Err(Error::ForbiddenAllocation(Some("Attempted to repeat a str when allocations are not allowed")))},
             (Self::Int(count), Self::String(_)) if *count != 1 && !engine.allow_alloc => {Err(Error::ForbiddenAllocation(Some("Attempted to repeat a str when allocations are not allowed")))},
-            (Self::Array(_), Self::Int(count)) if *count != 1 && !engine.allow_alloc => {Err(Error::ForbiddenAllocation(Some("Attempted to repeat a list when allocations are not allowed")))},
-            (Self::Int(count), Self::Array(_)) if *count != 1 && !engine.allow_alloc => {Err(Error::ForbiddenAllocation(Some("Attempted to repeat a list when allocations are not allowed")))},
+            (Self::List(_), Self::Int(count)) if *count != 1 && !engine.allow_alloc => {Err(Error::ForbiddenAllocation(Some("Attempted to repeat a list when allocations are not allowed")))},
+            (Self::Int(count), Self::List(_)) if *count != 1 && !engine.allow_alloc => {Err(Error::ForbiddenAllocation(Some("Attempted to repeat a list when allocations are not allowed")))},
             _ => self.try_mul(other),
         }
     }
@@ -1567,8 +1567,8 @@ impl EvalValue {
     /// lists and dictionaries are compared lexicographically based on their elements or key-value pairs.
     pub fn total_cmp(&self, other: &Self) -> Ordering {
         match (self, other) {
-            (EvalValue::Int(a), EvalValue::Int(b)) => a.cmp(b),
-            (EvalValue::Float(a), EvalValue::Float(b)) => {
+            (Value::Int(a), Value::Int(b)) => a.cmp(b),
+            (Value::Float(a), Value::Float(b)) => {
                 if a.is_nan() && b.is_nan() {
                     Ordering::Equal
                 } else if *a == 0.0 && *b == 0.0 {
@@ -1577,12 +1577,12 @@ impl EvalValue {
                     a.total_cmp(b)
                 }
             },
-            (EvalValue::Int(a), EvalValue::Float(b)) => cmp_int_float(*a, *b).into(),
-            (EvalValue::Float(a), EvalValue::Int(b)) => cmp_int_float(*b, *a).reverse().into(),
-            (EvalValue::String(a), EvalValue::String(b)) => a.cmp(b),
-            (EvalValue::Bool(a), EvalValue::Bool(b)) => a.cmp(b),
-            (EvalValue::Null, EvalValue::Null) => Ordering::Equal,
-            (EvalValue::Array(a), EvalValue::Array(b)) => {
+            (Value::Int(a), Value::Float(b)) => cmp_int_float(*a, *b).into(),
+            (Value::Float(a), Value::Int(b)) => cmp_int_float(*b, *a).reverse().into(),
+            (Value::String(a), Value::String(b)) => a.cmp(b),
+            (Value::Bool(a), Value::Bool(b)) => a.cmp(b),
+            (Value::Null, Value::Null) => Ordering::Equal,
+            (Value::List(a), Value::List(b)) => {
                 let len_cmp = a.len().cmp(&b.len());
                 if len_cmp != Ordering::Equal {
                     return len_cmp;
@@ -1595,7 +1595,7 @@ impl EvalValue {
                 }
                 Ordering::Equal
             },
-            (EvalValue::Object(a), EvalValue::Object(b)) => {
+            (Value::Dict(a), Value::Dict(b)) => {
                 let mut entries_a: Vec<_> = a.iter().collect();
                 let mut entries_b: Vec<_> = b.iter().collect();
                 entries_a.sort_by(|(k1, _), (k2, _)| k1.0.total_cmp(&k2.0));
@@ -1612,32 +1612,32 @@ impl EvalValue {
                 }
                 entries_a.len().cmp(&entries_b.len())
             },
-            (EvalValue::Int(a), EvalValue::Bool(true)) => (*a).cmp(&1),
-            (EvalValue::Int(a), EvalValue::Bool(false)) => (*a).cmp(&0),
-            (EvalValue::Bool(true), EvalValue::Int(b)) => (1).cmp(b),
-            (EvalValue::Bool(false), EvalValue::Int(b)) => (0).cmp(b),
-            (EvalValue::Float(a), EvalValue::Bool(true)) => (*a).total_cmp(&1.0),
-            (EvalValue::Float(a), EvalValue::Bool(false)) => (*a).total_cmp(&0.0),
-            (EvalValue::Bool(true), EvalValue::Float(b)) => (1.0f64).total_cmp(b),
-            (EvalValue::Bool(false), EvalValue::Float(b)) => (0.0f64).total_cmp(b),
-            (EvalValue::Null, _) => Ordering::Less,
-            (_, EvalValue::Null) => Ordering::Greater,
-            (EvalValue::Int(_), _) => Ordering::Less,
-            (_, EvalValue::Int(_)) => Ordering::Greater,
-            (EvalValue::Bool(_), _) => Ordering::Less,
-            (_, EvalValue::Bool(_)) => Ordering::Greater,
-            (EvalValue::Float(_), _) => Ordering::Less,
-            (_, EvalValue::Float(_)) => Ordering::Greater,
-            (EvalValue::String(_), _) => Ordering::Less,
-            (_, EvalValue::String(_)) => Ordering::Greater,
-            (EvalValue::Array(_), _) => Ordering::Less,
-            (_, EvalValue::Array(_)) => Ordering::Greater,
-            (EvalValue::Object(_), _) => Ordering::Less,
-            (_, EvalValue::Object(_)) => Ordering::Greater,
-            (EvalValue::Func(_), EvalValue::Func(_)) => Ordering::Equal,
-            (EvalValue::Func(_), EvalValue::Type(_)) => Ordering::Less,
-            (EvalValue::Type(_), EvalValue::Func(_)) => Ordering::Greater,
-            (EvalValue::Type(a), EvalValue::Type(b)) => a.cmp(b),
+            (Value::Int(a), Value::Bool(true)) => (*a).cmp(&1),
+            (Value::Int(a), Value::Bool(false)) => (*a).cmp(&0),
+            (Value::Bool(true), Value::Int(b)) => (1).cmp(b),
+            (Value::Bool(false), Value::Int(b)) => (0).cmp(b),
+            (Value::Float(a), Value::Bool(true)) => (*a).total_cmp(&1.0),
+            (Value::Float(a), Value::Bool(false)) => (*a).total_cmp(&0.0),
+            (Value::Bool(true), Value::Float(b)) => (1.0f64).total_cmp(b),
+            (Value::Bool(false), Value::Float(b)) => (0.0f64).total_cmp(b),
+            (Value::Null, _) => Ordering::Less,
+            (_, Value::Null) => Ordering::Greater,
+            (Value::Int(_), _) => Ordering::Less,
+            (_, Value::Int(_)) => Ordering::Greater,
+            (Value::Bool(_), _) => Ordering::Less,
+            (_, Value::Bool(_)) => Ordering::Greater,
+            (Value::Float(_), _) => Ordering::Less,
+            (_, Value::Float(_)) => Ordering::Greater,
+            (Value::String(_), _) => Ordering::Less,
+            (_, Value::String(_)) => Ordering::Greater,
+            (Value::List(_), _) => Ordering::Less,
+            (_, Value::List(_)) => Ordering::Greater,
+            (Value::Dict(_), _) => Ordering::Less,
+            (_, Value::Dict(_)) => Ordering::Greater,
+            (Value::Func(_), Value::Func(_)) => Ordering::Equal,
+            (Value::Func(_), Value::Type(_)) => Ordering::Less,
+            (Value::Type(_), Value::Func(_)) => Ordering::Greater,
+            (Value::Type(a), Value::Type(b)) => a.cmp(b),
         }
     }
     /// similar to `total_cmp` but with stricter rules for numbers and bools
@@ -1646,8 +1646,8 @@ impl EvalValue {
     /// null < bool < float < int < string < array < dict < func
     pub fn total_strict_cmp(&self, other: &Self) -> Ordering {
         match (self, other) {
-            (EvalValue::Int(a), EvalValue::Int(b)) => a.cmp(b),
-            (EvalValue::Float(a), EvalValue::Float(b)) => {
+            (Value::Int(a), Value::Int(b)) => a.cmp(b),
+            (Value::Float(a), Value::Float(b)) => {
                 if a.is_nan() && b.is_nan() {
                     Ordering::Equal
                 } else if *a == 0.0 && *b == 0.0 {
@@ -1656,10 +1656,10 @@ impl EvalValue {
                     a.total_cmp(b)
                 }
             },
-            (EvalValue::String(a), EvalValue::String(b)) => a.cmp(b),
-            (EvalValue::Bool(a), EvalValue::Bool(b)) => a.cmp(b),
-            (EvalValue::Null, EvalValue::Null) => Ordering::Equal,
-            (EvalValue::Array(a), EvalValue::Array(b)) => {
+            (Value::String(a), Value::String(b)) => a.cmp(b),
+            (Value::Bool(a), Value::Bool(b)) => a.cmp(b),
+            (Value::Null, Value::Null) => Ordering::Equal,
+            (Value::List(a), Value::List(b)) => {
                 let len_cmp = a.len().cmp(&b.len());
                 if len_cmp != Ordering::Equal {
                     return len_cmp;
@@ -1672,7 +1672,7 @@ impl EvalValue {
                 }
                 Ordering::Equal
             },
-            (EvalValue::Object(a), EvalValue::Object(b)) => {
+            (Value::Dict(a), Value::Dict(b)) => {
                 let mut entries_a: Vec<_> = a.iter().collect();
                 let mut entries_b: Vec<_> = b.iter().collect();
                 entries_a.sort_by(|(k1, _), (k2, _)| k1.0.total_strict_cmp(&k2.0));
@@ -1689,33 +1689,33 @@ impl EvalValue {
                 }
                 entries_a.len().cmp(&entries_b.len())
             },
-            (EvalValue::Null, _) => Ordering::Less,
-            (_, EvalValue::Null) => Ordering::Greater,
-            (EvalValue::Bool(_), _) => Ordering::Less,
-            (_, EvalValue::Bool(_)) => Ordering::Greater,
-            (EvalValue::Float(_), _) => Ordering::Less,
-            (_, EvalValue::Float(_)) => Ordering::Greater,
-            (EvalValue::Int(_), _) => Ordering::Less,
-            (_, EvalValue::Int(_)) => Ordering::Greater,
-            (EvalValue::String(_), _) => Ordering::Less,
-            (_, EvalValue::String(_)) => Ordering::Greater,
-            (EvalValue::Array(_), _) => Ordering::Less,
-            (_, EvalValue::Array(_)) => Ordering::Greater,
-            (EvalValue::Object(_), _) => Ordering::Less,
-            (_, EvalValue::Object(_)) => Ordering::Greater,
-            (EvalValue::Func(_), EvalValue::Func(_)) => Ordering::Equal,
-            (EvalValue::Func(_), EvalValue::Type(_)) => Ordering::Less,
-            (EvalValue::Type(_), EvalValue::Func(_)) => Ordering::Greater,
-            (EvalValue::Type(a), EvalValue::Type(b)) => a.cmp(b),
+            (Value::Null, _) => Ordering::Less,
+            (_, Value::Null) => Ordering::Greater,
+            (Value::Bool(_), _) => Ordering::Less,
+            (_, Value::Bool(_)) => Ordering::Greater,
+            (Value::Float(_), _) => Ordering::Less,
+            (_, Value::Float(_)) => Ordering::Greater,
+            (Value::Int(_), _) => Ordering::Less,
+            (_, Value::Int(_)) => Ordering::Greater,
+            (Value::String(_), _) => Ordering::Less,
+            (_, Value::String(_)) => Ordering::Greater,
+            (Value::List(_), _) => Ordering::Less,
+            (_, Value::List(_)) => Ordering::Greater,
+            (Value::Dict(_), _) => Ordering::Less,
+            (_, Value::Dict(_)) => Ordering::Greater,
+            (Value::Func(_), Value::Func(_)) => Ordering::Equal,
+            (Value::Func(_), Value::Type(_)) => Ordering::Less,
+            (Value::Type(_), Value::Func(_)) => Ordering::Greater,
+            (Value::Type(a), Value::Type(b)) => a.cmp(b),
         }
     }
     /// Strict equality comparison.
     /// Returns true if `self` and `other` are of the same type and have the same value.
-    pub fn strict_eq(&self, other: &EvalValue) -> bool {
+    pub fn strict_eq(&self, other: &Value) -> bool {
         match (self, other) {
-            (EvalValue::Null, EvalValue::Null) => true,
-            (EvalValue::Int(a), EvalValue::Int(b)) => a == b,
-            (EvalValue::Float(a), EvalValue::Float(b)) => {
+            (Value::Null, Value::Null) => true,
+            (Value::Int(a), Value::Int(b)) => a == b,
+            (Value::Float(a), Value::Float(b)) => {
                 if a.is_nan() && b.is_nan() {
                     true
                 } else if *a == 0.0 && *b == 0.0 {
@@ -1724,9 +1724,9 @@ impl EvalValue {
                     a == b
                 }
             },
-            (EvalValue::Bool(a), EvalValue::Bool(b)) => a == b,
-            (EvalValue::String(a), EvalValue::String(b)) => a == b,
-            (EvalValue::Array(a), EvalValue::Array(b)) => {
+            (Value::Bool(a), Value::Bool(b)) => a == b,
+            (Value::String(a), Value::String(b)) => a == b,
+            (Value::List(a), Value::List(b)) => {
                 if a.len() != b.len() {
                     return false;
                 }
@@ -1737,7 +1737,7 @@ impl EvalValue {
                 }
                 true
             },
-            (EvalValue::Object(a), EvalValue::Object(b)) => {
+            (Value::Dict(a), Value::Dict(b)) => {
                 if a.len() != b.len() {
                     return false;
                 }
@@ -1753,18 +1753,18 @@ impl EvalValue {
                 }
                 true
             },
-            (EvalValue::Func(a), EvalValue::Func(b)) => Arc::ptr_eq(a, b),
-            (EvalValue::Type(a), EvalValue::Type(b)) => a == b,
+            (Value::Func(a), Value::Func(b)) => Arc::ptr_eq(a, b),
+            (Value::Type(a), Value::Type(b)) => a == b,
             _ => false,
         }
     }
     /// Total strict equality comparison. Uses total ordering.
     /// Returns true if `self` and `other` are of the same type and have the same value.
-    pub fn total_strict_eq(&self, other: &EvalValue) -> bool {
+    pub fn total_strict_eq(&self, other: &Value) -> bool {
         match (self, other) {
-            (EvalValue::Null, EvalValue::Null) => true,
-            (EvalValue::Int(a), EvalValue::Int(b)) => a == b,
-            (EvalValue::Float(a), EvalValue::Float(b)) => {
+            (Value::Null, Value::Null) => true,
+            (Value::Int(a), Value::Int(b)) => a == b,
+            (Value::Float(a), Value::Float(b)) => {
                 if a.is_nan() && b.is_nan() {
                     true
                 } else if *a == 0.0 && *b == 0.0 {
@@ -1773,9 +1773,9 @@ impl EvalValue {
                     a.total_cmp(b) == std::cmp::Ordering::Equal
                 }
             },
-            (EvalValue::Bool(a), EvalValue::Bool(b)) => a == b,
-            (EvalValue::String(a), EvalValue::String(b)) => a == b,
-            (EvalValue::Array(a), EvalValue::Array(b)) => {
+            (Value::Bool(a), Value::Bool(b)) => a == b,
+            (Value::String(a), Value::String(b)) => a == b,
+            (Value::List(a), Value::List(b)) => {
                 if a.len() != b.len() {
                     return false;
                 }
@@ -1786,7 +1786,7 @@ impl EvalValue {
                 }
                 true
             },
-            (EvalValue::Object(a), EvalValue::Object(b)) => {
+            (Value::Dict(a), Value::Dict(b)) => {
                 if a.len() != b.len() {
                     return false;
                 }
@@ -1801,8 +1801,8 @@ impl EvalValue {
                 }
                 true
             },
-            (EvalValue::Func(a), EvalValue::Func(b)) => Arc::ptr_eq(a, b),
-            (EvalValue::Type(a), EvalValue::Type(b)) => a == b,
+            (Value::Func(a), Value::Func(b)) => Arc::ptr_eq(a, b),
+            (Value::Type(a), Value::Type(b)) => a == b,
             _ => false,
         }
     }
@@ -1819,9 +1819,9 @@ impl EvalValue {
     /// assert_eq!(name.as_ref(), "double");
     /// assert!(value.is_callable());
     /// ```
-    pub fn func(name: &str, func: fn(&[EvalValue], &mut FormulaEngine, &Env) -> Result<EvalValue>) -> (Arc<str>, Self) {
+    pub fn func(name: &str, func: fn(&[Value], &mut Engine, &Env) -> Result<Value>) -> (Arc<str>, Self) {
         let key: Arc<str> = Arc::from(name);
-        (key.clone(), EvalValue::Func(Function::Builtin(key, Arc::new(func)).into()))
+        (key.clone(), Value::Func(Function::Builtin(key, Arc::new(func)).into()))
     }
 
     /// Renders the value on several lines, indented with tabs. `idt` is the current depth;
@@ -1830,10 +1830,10 @@ impl EvalValue {
     fn pretty_print_inner(&self, idt: usize, first_indent: bool) -> String {
         let indent = if first_indent { "\t".repeat(idt) } else { String::new() };
         match self {
-            EvalValue::Null => format!("{indent}null"),
-            EvalValue::Bool(value) => format!("{indent}{value}"),
-            EvalValue::Int(value) => format!("{indent}{value}"),
-            EvalValue::Float(value) => {
+            Value::Null => format!("{indent}null"),
+            Value::Bool(value) => format!("{indent}{value}"),
+            Value::Int(value) => format!("{indent}{value}"),
+            Value::Float(value) => {
                 if value.is_nan() {
                     format!("{indent}nan")
                 } else if value.is_infinite() {
@@ -1848,8 +1848,8 @@ impl EvalValue {
                     format!("{indent}{value}")
                 }
             },
-            EvalValue::String(value) => format!("{indent}\"{value}\""),
-            EvalValue::Array(values) => {
+            Value::String(value) => format!("{indent}\"{value}\""),
+            Value::List(values) => {
                 let strings: Vec<String> = values.iter().map(|v| v.pretty_print_inner(idt + 1, true)).collect();
                 if strings.is_empty() {
                     format!("{indent}[]")
@@ -1857,7 +1857,7 @@ impl EvalValue {
                     format!("{indent}[\n{}\n{indent}]", strings.join(",\n"))
                 }
             }
-            EvalValue::Object(values) => {
+            Value::Dict(values) => {
                 let indentp1 = "\t".repeat(idt + 1);
                 let strings: Vec<String> = values
                     .iter()
@@ -1869,8 +1869,8 @@ impl EvalValue {
                     format!("{indent}{{\n{}\n{indent}}}", strings.join(",\n"))
                 }
             }
-            EvalValue::Func(func) => format!("{indent}{func}"),
-            EvalValue::Type(value_type) => format!("{indent}{value_type}"),
+            Value::Func(func) => format!("{indent}{func}"),
+            Value::Type(value_type) => format!("{indent}{value_type}"),
         }
     }
     /// Renders the value over several lines, with each list element and dictionary entry on
@@ -1882,31 +1882,31 @@ impl EvalValue {
     /// Renders the value as text for an end user: strings without quotes, at any depth.
     pub fn display(&self) -> String {
         match self {
-            EvalValue::Null => "null".to_string(),
-            EvalValue::Bool(value) => value.to_string(),
-            EvalValue::Int(value) => value.to_string(),
-            EvalValue::Float(value) => format!("{:.?}", value),
-            EvalValue::String(value) => value.to_string(),
-            EvalValue::Array(values) => {
+            Value::Null => "null".to_string(),
+            Value::Bool(value) => value.to_string(),
+            Value::Int(value) => value.to_string(),
+            Value::Float(value) => format!("{:.?}", value),
+            Value::String(value) => value.to_string(),
+            Value::List(values) => {
                 let strings: Vec<String> = values.iter().map(|v| v.display()).collect();
                 format!("[{}]", strings.join(", "))
             }
-            EvalValue::Object(values) => {
+            Value::Dict(values) => {
                 let strings: Vec<String> = values.iter().map(|(k, v)| format!("{}: {}", k.0.display(), v.display())).collect();
                 format!("{{{}}}", strings.join(", "))
             }
-            EvalValue::Func(func) => func.to_string(),
-            EvalValue::Type(value_type) => value_type.to_string(),
+            Value::Func(func) => func.to_string(),
+            Value::Type(value_type) => value_type.to_string(),
         }
     }
     /// Renders the value as raw text, using `repr` for arrays and objects (keeping quotes around strings in collections).
     pub fn display_raw(&self) -> String {
         match self {
-            EvalValue::Array(arr) => {
+            Value::List(arr) => {
                 let strings: Vec<String> = arr.iter().map(|v| v.repr().to_string()).collect();
                 format!("[{}]", strings.join(", "))
             },
-            EvalValue::Object(values) => {
+            Value::Dict(values) => {
                 let strings: Vec<String> = values.iter().map(|(k, v)| format!("{}: {}", k.0.repr().to_string(), v.repr().to_string())).collect();
                 format!("{{{}}}", strings.join(", "))
             }
@@ -1916,39 +1916,39 @@ impl EvalValue {
 }
 
 /// Wraps text as a string value.
-impl From<String> for EvalValue {
+impl From<String> for Value {
     fn from(value: String) -> Self {
-        EvalValue::String(value.into())
+        Value::String(value.into())
     }
 }
 /// Wraps shared text as a string value without copying it.
-impl From<Arc<str>> for EvalValue {
+impl From<Arc<str>> for Value {
     fn from(value: Arc<str>) -> Self {
-        EvalValue::String(value)
+        Value::String(value)
     }
 }
 /// Copies text into a string value.
-impl From<&str> for EvalValue {
+impl From<&str> for Value {
     fn from(value: &str) -> Self {
-        EvalValue::String(value.into())
+        Value::String(value.into())
     }
 }
 /// Wraps an integer.
-impl From<i64> for EvalValue {
+impl From<i64> for Value {
     fn from(value: i64) -> Self {
-        EvalValue::Int(value)
+        Value::Int(value)
     }
 }
 /// Wraps a float.
-impl From<f64> for EvalValue {
+impl From<f64> for Value {
     fn from(value: f64) -> Self {
-        EvalValue::Float(value)
+        Value::Float(value)
     }
 }
 /// Wraps a boolean.
-impl From<bool> for EvalValue {
+impl From<bool> for Value {
     fn from(value: bool) -> Self {
-        EvalValue::Bool(value)
+        Value::Bool(value)
     }
 }
 /// Extracts the text of a string value without copying it.
@@ -1956,12 +1956,12 @@ impl From<bool> for EvalValue {
 /// # Errors
 ///
 /// A type error for any other value; nothing is converted to text implicitly.
-impl TryFrom<EvalValue> for Arc<str> {
+impl TryFrom<Value> for Arc<str> {
     type Error = crate::err::Error;
 
-    fn try_from(value: EvalValue) -> Result<Self, Self::Error> {
+    fn try_from(value: Value) -> Result<Self, Self::Error> {
         match value {
-            EvalValue::String(s) => Ok(s),
+            Value::String(s) => Ok(s),
             other => Err(error!(Type,
                 "Cannot use {} as a string: a value of type str is required",
                 other.diagnostic()
@@ -1974,12 +1974,12 @@ impl TryFrom<EvalValue> for Arc<str> {
 /// # Errors
 ///
 /// A type error for any other value; nothing is converted to text implicitly.
-impl TryFrom<EvalValue> for String {
+impl TryFrom<Value> for String {
     type Error = crate::err::Error;
 
-    fn try_from(value: EvalValue) -> Result<Self, Self::Error> {
+    fn try_from(value: Value) -> Result<Self, Self::Error> {
         match value {
-            EvalValue::String(s) => Ok(s.to_string()),
+            Value::String(s) => Ok(s.to_string()),
             other => Err(error!(Type,
                 "Cannot use {} as a string: a value of type str is required",
                 other.diagnostic()
@@ -1989,12 +1989,12 @@ impl TryFrom<EvalValue> for String {
 }
 /// Extracts an integer value. Strict: floats, booleans and numeric strings are refused.
 /// Use [`EvalValue::to_i64`] for the lenient conversion.
-impl TryFrom<EvalValue> for i64 {
+impl TryFrom<Value> for i64 {
     type Error = crate::err::Error;
 
-    fn try_from(value: EvalValue) -> Result<Self, Self::Error> {
+    fn try_from(value: Value) -> Result<Self, Self::Error> {
         match value {
-            EvalValue::Int(i) => Ok(i),
+            Value::Int(i) => Ok(i),
             other => Err(error!(Type,
                 "Cannot use {} as a strict integer: a value of type int is required",
                 other.diagnostic()
@@ -2004,12 +2004,12 @@ impl TryFrom<EvalValue> for i64 {
 }
 /// Extracts a float value. Strict: integers are refused. Use [`EvalValue::to_f64`] for the
 /// lenient conversion.
-impl TryFrom<EvalValue> for f64 {
+impl TryFrom<Value> for f64 {
     type Error = crate::err::Error;
 
-    fn try_from(value: EvalValue) -> Result<Self, Self::Error> {
+    fn try_from(value: Value) -> Result<Self, Self::Error> {
         match value {
-            EvalValue::Float(f) => Ok(f),
+            Value::Float(f) => Ok(f),
             other => Err(error!(Type,
                 "Cannot use {} as a strict float: a value of type float is required",
                 other.diagnostic()
@@ -2019,12 +2019,12 @@ impl TryFrom<EvalValue> for f64 {
 }
 /// Extracts a boolean value. Strict: other values are refused, even though every value has a
 /// truthiness. Use [`EvalValue::truthy`] for that.
-impl TryFrom<EvalValue> for bool {
+impl TryFrom<Value> for bool {
     type Error = crate::err::Error;
 
-    fn try_from(value: EvalValue) -> Result<Self, Self::Error> {
+    fn try_from(value: Value) -> Result<Self, Self::Error> {
         match value {
-            EvalValue::Bool(b) => Ok(b),
+            Value::Bool(b) => Ok(b),
             other => Err(error!(Type,
                 "Cannot use {} as a strict boolean: a value of type bool is required",
                 other.diagnostic()

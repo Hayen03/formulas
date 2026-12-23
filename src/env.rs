@@ -7,7 +7,7 @@ use std::sync::LazyLock;
 use crate::builtins::GLOBAL_ENV;
 use crate::err::{Error, Result, bail};
 use crate::utils::is_identifier;
-use crate::values::EvalValue;
+use crate::values::Value;
 
 /// Origin of the binding selected by environment lookup, independent of its value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -20,7 +20,7 @@ pub enum BindingOrigin {
 }
 
 /// The value map shared by every environment created empty. 
-static EMPTY_VARS: LazyLock<Arc<IndexMap<Arc<str>, EvalValue>>> = LazyLock::new(|| Arc::new(IndexMap::new()));
+static EMPTY_VARS: LazyLock<Arc<IndexMap<Arc<str>, Value>>> = LazyLock::new(|| Arc::new(IndexMap::new()));
 /// The origin map shared by every environment created empty.
 static EMPTY_ORIGINS: LazyLock<Arc<IndexMap<Arc<str>, BindingOrigin>>> = LazyLock::new(|| Arc::new(IndexMap::new()));
 
@@ -83,9 +83,9 @@ pub struct Env<'a> {
     parent: Parents<'a>,
     /// A single binding searched before `vars`: the one a `let` or a function parameter adds.
     /// The name is borrowed from the formula, so creating the binding never allocates.
-    local: Option<(&'a str, EvalValue)>,
+    local: Option<(&'a str, Value)>,
     /// This scope's own bindings. Shared, so cloning an environment does not copy them.
-    pub vars: Arc<IndexMap<Arc<str>, EvalValue>>,
+    pub vars: Arc<IndexMap<Arc<str>, Value>>,
     /// Origins of direct global bindings. An absent entry means a local binding.
     origins: Arc<IndexMap<Arc<str>, BindingOrigin>>,
 }
@@ -111,7 +111,7 @@ impl<'a> Env<'a> {
     /// Never allocates: the name is borrowed and the parent is referenced.
     ///
     /// `name` must be a valid identifier; callers pass names from parsed binding patterns.
-    pub(crate) fn frame(parent: &'a Env<'a>, name: &'a str, value: EvalValue) -> Env<'a> {
+    pub(crate) fn frame(parent: &'a Env<'a>, name: &'a str, value: Value) -> Env<'a> {
         let mut frame = Env::new();
         frame.parent.push(parent);
         frame.local = Some((name, value));
@@ -120,7 +120,7 @@ impl<'a> Env<'a> {
 
     /// Creates an environment by cloning an existing map of evaluated values.
     /// Returns an error if any of the keys are not valid identifiers.
-    pub fn from_index_map(values: &IndexMap<Arc<str>, EvalValue>) -> Result<Env<'static>> {
+    pub fn from_index_map(values: &IndexMap<Arc<str>, Value>) -> Result<Env<'static>> {
         Ok(Env {
             parent: Parents::default(),
             local: None,
@@ -142,14 +142,14 @@ impl<'a> Env<'a> {
 
     /// Like [`from_arc`](Self::from_arc), without checking the names: for maps whose names
     /// are already known to be identifiers, such as closure captures. Never allocates.
-    pub(crate) fn from_arc_unchecked(values: Arc<IndexMap<Arc<str>, EvalValue>>) -> Env<'static> {
+    pub(crate) fn from_arc_unchecked(values: Arc<IndexMap<Arc<str>, Value>>) -> Env<'static> {
         let mut env = Env::new();
         env.vars = values;
         env
     }
 
     /// Creates an owned environment that shares an existing immutable value map.
-    pub fn from_arc(values: Arc<IndexMap<Arc<str>, EvalValue>>) -> Result<Env<'static>> {
+    pub fn from_arc(values: Arc<IndexMap<Arc<str>, Value>>) -> Result<Env<'static>> {
         if let Some(key) = values.keys().find(|key| !is_identifier(key)) {
             return Err(Error::InvalidIdentifier { value: key.to_string() });
         }
@@ -175,7 +175,7 @@ impl<'a> Env<'a> {
         globals
     }
     /// Creates a local binding, replacing any existing binding even when the value is equal.
-    pub fn insert(&mut self, key: impl Into<Arc<str>>, value: EvalValue) -> Result<()> {
+    pub fn insert(&mut self, key: impl Into<Arc<str>>, value: Value) -> Result<()> {
         let key: Arc<str> = key.into();
         if !is_identifier(&key) {
             return Err(Error::InvalidIdentifier { value: key.to_string() });
@@ -190,7 +190,7 @@ impl<'a> Env<'a> {
     }
 
     /// Extends this environment with values from another environment.
-    pub fn extend(&mut self, values: &IndexMap<Arc<str>, EvalValue>) -> Result<()> {
+    pub fn extend(&mut self, values: &IndexMap<Arc<str>, Value>) -> Result<()> {
         let inner = Arc::make_mut(&mut self.vars);
         let origins = Arc::make_mut(&mut self.origins);
         // Validate all keys before inserting any values.
@@ -210,12 +210,12 @@ impl<'a> Env<'a> {
     }
 
     /// Returns the value bound to `key`, or `None` when the name is undefined.
-    pub fn get(&self, key: &str) -> Option<&EvalValue> {
+    pub fn get(&self, key: &str) -> Option<&Value> {
         self.get_binding(key).map(|(value, _)| value)
     }
 
     /// Resolves the value and its origin together using the same lookup precedence.
-    pub(crate) fn get_binding(&self, key: &str) -> Option<(&EvalValue, BindingOrigin)> {
+    pub(crate) fn get_binding(&self, key: &str) -> Option<(&Value, BindingOrigin)> {
         if let Some((name, value)) = &self.local {
             if *name == key {
                 return Some((value, BindingOrigin::Local));
@@ -356,11 +356,11 @@ impl<'a> Env<'a> {
 
 pub struct EnvIterator<'a> {
     visited: BTreeSet<&'a str>,
-    sources: Vec<indexmap::map::Iter<'a, Arc<str>, EvalValue>>,
+    sources: Vec<indexmap::map::Iter<'a, Arc<str>, Value>>,
 }
 
 impl<'a> Iterator for EnvIterator<'a> {
-    type Item = (&'a Arc<str>, &'a EvalValue);
+    type Item = (&'a Arc<str>, &'a Value);
 
     fn next(&mut self) -> Option<Self::Item> {
         loop {
@@ -525,8 +525,8 @@ impl BindingPattern {
     /// Bindings made before the failure stay in `env`.
     /// Checks that `value` matches the list pattern `self` (whose elements are `patterns`)
     /// and returns how many elements its rest capture takes (0 without one).
-    pub(crate) fn list_extra(&self, patterns: &[BindingPattern], value: &EvalValue) -> Result<usize> {
-        let EvalValue::Array(values) = value else {
+    pub(crate) fn list_extra(&self, patterns: &[BindingPattern], value: &Value) -> Result<usize> {
+        let Value::List(values) = value else {
             bail!(Type,
                 "Pattern {self} requires a list, got {}",
                 value.diagnostic()
@@ -549,7 +549,7 @@ impl BindingPattern {
         Ok(values.len() - required)
     }
 
-    pub(crate) fn bind(&self, value: EvalValue, env: &mut Env) -> Result<()> {
+    pub(crate) fn bind(&self, value: Value, env: &mut Env) -> Result<()> {
         match self {
             Self::Name(name) if name != "_" => {
                 // can discard the result as we know the name is a valid identifier.
@@ -557,7 +557,7 @@ impl BindingPattern {
             }
             Self::List(patterns) => {
                 let extra = self.list_extra(patterns, &value)?;
-                let EvalValue::Array(values) = &value else {
+                let Value::List(values) = &value else {
                     unreachable!("list_extra accepts only lists")
                 };
                 let required = values.len() - extra;
@@ -572,7 +572,7 @@ impl BindingPattern {
                         let end = index + values.len() - required;
                         if name != "_" {
                             // can discard the result as we know the name is a valid identifier.
-                            let _ = env.insert(name.as_str(), EvalValue::Array(values[index..end].into()));
+                            let _ = env.insert(name.as_str(), Value::List(values[index..end].into()));
                         }
                         index = end;
                     } else {

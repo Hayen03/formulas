@@ -4,14 +4,14 @@ use rand_chacha::ChaCha8Rng;
 use smallvec::SmallVec;
 use std::sync::Arc;
 
-use crate::{builtins::GLOBAL_ENV, env::{BindingOrigin, BindingPattern, Env, format_patterns}, err::{ArgumentCount, Error, Result, ResultContext, bail}, expr::{Comprehension, Expr, Index}, func::{FormulaClosure, FormulaFunction, Function}, parser::{BinaryOperator, Parser, Tokenizer, UnaryOperator}, utils::{comprehension_rows, evaluate_binary, find_formula_end, full_formula, fully_wrapped_formula, is_word, slice_value, strip_formula_dollars, text_size_bound}, values::{EvalKey, EvalType, EvalValue, diagnostic_expression}};
+use crate::{builtins::GLOBAL_ENV, env::{BindingOrigin, BindingPattern, Env, format_patterns}, err::{ArgumentCount, Error, Result, ResultContext, bail}, expr::{Comprehension, Expr, Index}, func::{Closure, UserFunction, Function}, parser::{BinaryOperator, Parser, Tokenizer, UnaryOperator}, utils::{comprehension_rows, evaluate_binary, find_formula_end, full_formula, fully_wrapped_formula, is_word, slice_value, strip_formula_dollars, text_size_bound}, values::{Key, Type, Value, diagnostic_expression}};
 
 /// Number of arguments a call holds without allocating, receiver included. Calls with more
 /// arguments are refused when allocations are forbidden.
 pub const INLINE_ARGUMENTS: usize = 8;
 
 /// The evaluated arguments of one call. Held on the Rust stack up to [`INLINE_ARGUMENTS`].
-type Arguments = SmallVec<[EvalValue; INLINE_ARGUMENTS]>;
+type Arguments = SmallVec<[Value; INLINE_ARGUMENTS]>;
 
 
 /// One entry of the engine's call stack. Cheap to create: a user function's name, such as
@@ -42,7 +42,7 @@ impl std::fmt::Display for CallName {
 
 
 /// Parses, formats, and evaluates formulas with deterministic random support.
-pub struct FormulaEngine {
+pub struct Engine {
     /// Source of every random number (`dice`, `random`, `shuffle`, ...). Seeded from
     /// [`FormulaEngine::new`], so a fixed seed replays the same rolls.
     pub(crate) rng: ChaCha8Rng,
@@ -77,7 +77,7 @@ pub struct FormulaEngine {
     pub(crate) allow_alloc: bool,
 }
 
-impl FormulaEngine {
+impl Engine {
     /// Default memory limit of one top-level evaluation: 128 MiB.
     pub const DEFAULT_MAX_ALLOC: usize = 128 * 1024 * 1024;
 
@@ -341,15 +341,15 @@ impl FormulaEngine {
     }
 
     /// Returns an empty dictionary with room for `capacity` entries, checked against the limit.
-    pub fn try_map(&mut self, capacity: usize) -> Result<IndexMap<EvalKey, EvalValue>> {
+    pub fn try_map(&mut self, capacity: usize) -> Result<IndexMap<Key, Value>> {
         if !self.allow_alloc {
             return Err(Error::ForbiddenAllocation(Some("Attempted to allocate a map when allocations are not allowed")));
         }
         // IndexMap stores each entry with its hash, hence the extra u64.
-        self.charge_items::<(EvalKey, EvalValue, u64)>(capacity)?;
+        self.charge_items::<(Key, Value, u64)>(capacity)?;
         let mut map = IndexMap::new();
         map.try_reserve_exact(capacity).map_err(|_| Error::AllocationFailed {
-            requested: capacity.saturating_mul(size_of::<(EvalKey, EvalValue, u64)>()),
+            requested: capacity.saturating_mul(size_of::<(Key, Value, u64)>()),
         })?;
         Ok(map)
     }
@@ -372,7 +372,7 @@ impl FormulaEngine {
     /// The walk stops as soon as the estimate exceeds what is left under the limit, so it
     /// never does more work than the text it guards against. With the limit disabled
     /// the walk is still bounded, by the largest string Rust can allocate.
-    pub fn charge_text(&mut self, value: &EvalValue) -> Result<usize> {
+    pub fn charge_text(&mut self, value: &Value) -> Result<usize> {
         let remaining = match self.max_alloc {
             Some(limit) => limit.saturating_sub(self.allocated()),
             None => isize::MAX as usize,
@@ -397,8 +397,8 @@ impl FormulaEngine {
     pub(crate) fn with_call_frame(
         &mut self,
         name: CallName,
-        operation: impl FnOnce(&mut Self) -> Result<EvalValue>,
-    ) -> Result<EvalValue> {
+        operation: impl FnOnce(&mut Self) -> Result<Value>,
+    ) -> Result<Value> {
         self.scoped(|engine| engine.with_call_frame_inner(name, operation))
     }
 
@@ -408,8 +408,8 @@ impl FormulaEngine {
     fn with_call_frame_inner(
         &mut self,
         name: CallName,
-        operation: impl FnOnce(&mut Self) -> Result<EvalValue>,
-    ) -> Result<EvalValue> {
+        operation: impl FnOnce(&mut Self) -> Result<Value>,
+    ) -> Result<Value> {
         // Entering a function is a step of its own, so that calls which do no other
         // work (an empty body, a cheap builtin) still count.
         self.charge_steps(1)?;
@@ -452,7 +452,7 @@ impl FormulaEngine {
     /// # Errors
     ///
     /// Returns contextual tokenizer, parser, lookup, type, arithmetic, or evaluation errors.
-    pub fn evaluate(&mut self, expression: &str, env: &Env) -> Result<EvalValue> {
+    pub fn evaluate(&mut self, expression: &str, env: &Env) -> Result<Value> {
         if !self.allow_alloc {
             return Err(Error::ForbiddenAllocation(Some("Attempted to compile a formula when allocations are not allowed")));
         }
@@ -464,7 +464,7 @@ impl FormulaEngine {
     /// Strips an outer `${...}` and the `$` sigils of `$name` variables, then parses the text
     /// and evaluates it with the engine globals as the outermost
     /// scope. Errors are wrapped with the formula's source text for context.
-    fn evaluate_inner(&mut self, expression: &str, env: &Env) -> Result<EvalValue> {
+    fn evaluate_inner(&mut self, expression: &str, env: &Env) -> Result<Value> {
         let expression = full_formula(expression).unwrap_or(expression);
         let expression = strip_formula_dollars(expression);
         let tokens = Tokenizer::new(&expression)
@@ -486,13 +486,13 @@ impl FormulaEngine {
     /// # Errors
     ///
     /// Propagates formatting or formula evaluation errors.
-    pub fn resolve(&mut self, value: &EvalValue, env: &Env) -> Result<EvalValue> {
+    pub fn resolve(&mut self, value: &Value, env: &Env) -> Result<Value> {
         match value {
-            EvalValue::String(text) => {
+            Value::String(text) => {
                 if let Some(expression) = fully_wrapped_formula(text) {
                     self.evaluate(expression, env)
                 } else {
-                    Ok(EvalValue::String(self.format(text.clone(), env)?))
+                    Ok(Value::String(self.format(text.clone(), env)?))
                 }
             }
             _ => Ok(value.clone()),
@@ -503,7 +503,7 @@ impl FormulaEngine {
     /// # Errors
     ///
     /// Returns an error when formula evaluation fails or the resolved value is not integer-compatible.
-    pub fn resolve_int(&mut self, value: &EvalValue, env: &Env) -> Result<i64> {
+    pub fn resolve_int(&mut self, value: &Value, env: &Env) -> Result<i64> {
         let resolved = self
             .resolve(value, env)
             .context("Cannot resolve the value expected to be an integer")?;
@@ -516,7 +516,7 @@ impl FormulaEngine {
     /// # Errors
     ///
     /// Returns an error when formula evaluation fails or the resolved value is not numeric.
-    pub fn resolve_float(&mut self, value: &EvalValue, env: &Env) -> Result<f64> {
+    pub fn resolve_float(&mut self, value: &Value, env: &Env) -> Result<f64> {
         let resolved = self
             .resolve(value, env)
             .context("Cannot resolve the value expected to be a number")?;
@@ -529,7 +529,7 @@ impl FormulaEngine {
     /// # Errors
     ///
     /// Propagates formula evaluation errors.
-    pub fn resolve_bool(&mut self, value: &EvalValue, env: &Env) -> Result<bool> {
+    pub fn resolve_bool(&mut self, value: &Value, env: &Env) -> Result<bool> {
         let resolved = self.resolve(value, env)?;
         Ok(resolved.truthy())
     }
@@ -609,7 +609,7 @@ impl FormulaEngine {
             if name == "_" {
                 return Err(Error::InvalidJoker);
             }
-            if let Some(value_type) = EvalType::from_name(&name) {
+            if let Some(value_type) = Type::from_name(&name) {
                 output.push_str(&value_type.to_string());
             } else if let Some(value) = env.get(&name) {
                 output.push_str(&value.display_raw());
@@ -632,7 +632,7 @@ impl FormulaEngine {
     /// # Errors
     ///
     /// Propagates errors from calling the function.
-    pub fn fmt_value(&mut self, value: &EvalValue, env: &Env) -> Result<Arc<str>> {
+    pub fn fmt_value(&mut self, value: &Value, env: &Env) -> Result<Arc<str>> {
         Ok(self.resolve_formula(value, env)?.display_raw().into())
     }
     /// Evaluates a stored formula: a function value is called with no arguments and its
@@ -644,9 +644,9 @@ impl FormulaEngine {
     /// # Errors
     ///
     /// Propagates errors from calling the function.
-    pub fn resolve_formula(&mut self, value: &EvalValue, env: &Env) -> Result<EvalValue> {
+    pub fn resolve_formula(&mut self, value: &Value, env: &Env) -> Result<Value> {
         match value {
-            EvalValue::Func(_) => {
+            Value::Func(_) => {
                 let globals = self.globals.clone();
                 let env = env.clone().with_parent(&globals);
                 value.clone().call(&[], self, &env)
@@ -661,7 +661,7 @@ impl FormulaEngine {
     /// # Errors
     ///
     /// Fails when calling the function fails or the result is not integer-compatible.
-    pub fn resolve_formula_int(&mut self, value: &EvalValue, env: &Env) -> Result<i64> {
+    pub fn resolve_formula_int(&mut self, value: &Value, env: &Env) -> Result<i64> {
         let resolved = self
             .resolve_formula(value, env)
             .context("Cannot evaluate the formula expected to produce an integer")?;
@@ -676,7 +676,7 @@ impl FormulaEngine {
     /// # Errors
     ///
     /// Fails when calling the function fails or the result is not numeric.
-    pub fn resolve_formula_float(&mut self, value: &EvalValue, env: &Env) -> Result<f64> {
+    pub fn resolve_formula_float(&mut self, value: &Value, env: &Env) -> Result<f64> {
         let resolved = self
             .resolve_formula(value, env)
             .context("Cannot evaluate the formula expected to produce a number")?;
@@ -690,7 +690,7 @@ impl FormulaEngine {
     /// # Errors
     ///
     /// Propagates errors from calling the function.
-    pub fn resolve_formula_bool(&mut self, value: &EvalValue, env: &Env) -> Result<bool> {
+    pub fn resolve_formula_bool(&mut self, value: &Value, env: &Env) -> Result<bool> {
         Ok(self.resolve_formula(value, env)?.truthy())
     }
 
@@ -698,7 +698,7 @@ impl FormulaEngine {
     ///
     /// Engine globals stay dynamic. Local bindings are captured even when their
     /// values equal a global; capture depends on the binding's origin, never value equality.
-    fn close_function(&self, function: &FormulaFunction, env: &Env) -> FormulaClosure {
+    fn close_function(&self, function: &UserFunction, env: &Env) -> Closure {
         let mut captures = IndexMap::new();
         for name in function.free_variables() {
             let Some((value, origin)) = env.get_binding(name.as_ref()) else {
@@ -716,22 +716,22 @@ impl FormulaEngine {
                 }
             }
         }
-        FormulaClosure {
+        Closure {
             definition: function.clone(),
             captures: Arc::new(captures),
         }
     }
 
     /// Evaluates one parsed expression against the supplied environment.
-    fn evaluate_ast(&mut self, expression: &Expr, env: &Env) -> Result<EvalValue> {
+    fn evaluate_ast(&mut self, expression: &Expr, env: &Env) -> Result<Value> {
         // Every node visited is one step. All formula code goes through here, so loops,
         // comprehensions and recursion are all bounded by the step limit.
         self.charge_steps(1)?;
         match expression {
             Expr::Literal(value) => Ok(value.clone()),
             Expr::Variable(jkr) if jkr.as_ref() == "_" => Err(Error::InvalidJoker),
-            Expr::Variable(name) if EvalType::from_name(name).is_some() => {
-                Ok(EvalValue::Type(EvalType::from_name(name).unwrap()))
+            Expr::Variable(name) if Type::from_name(name).is_some() => {
+                Ok(Value::Type(Type::from_name(name).unwrap()))
             }
             Expr::Variable(name) => env
                 .get(name)
@@ -759,7 +759,7 @@ impl FormulaEngine {
                             .with_context(|| format!("Evaluating list element {index}"))?,
                     );
                 }
-                Ok(EvalValue::Array(array.into()))
+                Ok(Value::List(array.into()))
             }
             Expr::Object(entries) => {
                 if !self.allow_alloc {
@@ -782,9 +782,9 @@ impl FormulaEngine {
                     let resolved = self
                         .evaluate_ast(value, env)
                         .with_context(|| format!("Evaluating the value associated with key `{key}`"))?;
-                    values.insert(EvalKey(key), resolved);
+                    values.insert(Key(key), resolved);
                 }
-                Ok(EvalValue::Object(Arc::from(values)))
+                Ok(Value::Dict(Arc::from(values)))
             }
             Expr::ListComprehension {
                 value,
@@ -805,7 +805,7 @@ impl FormulaEngine {
                     self.grow(&mut values)?;
                     values.push(value);
                 }
-                Ok(EvalValue::Array(Arc::from(values)))
+                Ok(Value::List(Arc::from(values)))
             }
             Expr::ObjectComprehension {
                 key,
@@ -832,39 +832,39 @@ impl FormulaEngine {
                         ),
                     };
                     */
-                    let resolved_key = EvalKey(self.evaluate_ast(key, &local_env)?);
+                    let resolved_key = Key(self.evaluate_ast(key, &local_env)?);
                     let resolved = self.evaluate_ast(value, &local_env)?;
-                    self.charge_items::<(EvalKey, EvalValue, u64)>(1)?;
+                    self.charge_items::<(Key, Value, u64)>(1)?;
                     values.try_reserve(1).map_err(|_| Error::AllocationFailed {
                         requested: values.len().saturating_add(1)
-                            .saturating_mul(size_of::<(EvalKey, EvalValue, u64)>()),
+                            .saturating_mul(size_of::<(Key, Value, u64)>()),
                     })?;
                     values.insert(resolved_key, resolved);
                 }
-                Ok(EvalValue::Object(Arc::from(values)))
+                Ok(Value::Dict(Arc::from(values)))
             }
             Expr::Unary(operator, value) => {
                 let value = self.evaluate_ast(value, env)?;
                 match operator {
                     UnaryOperator::Positive => match value {
-                        EvalValue::Int(_) | EvalValue::Float(_) => Ok(value),
+                        Value::Int(_) | Value::Float(_) => Ok(value),
                         other => bail!(Type,
                             "Cannot apply unary operator + to {}: a number is required",
                             other.diagnostic()
                         ),
                     },
                     UnaryOperator::Negative => match value {
-                        EvalValue::Int(value) => Ok(EvalValue::Int(value.checked_neg().ok_or_else(|| Error::Overflow("Overflow in integer negation".into()))?)),
-                        EvalValue::Float(value) => Ok(EvalValue::Float(-value)),
+                        Value::Int(value) => Ok(Value::Int(value.checked_neg().ok_or_else(|| Error::Overflow("Overflow in integer negation".into()))?)),
+                        Value::Float(value) => Ok(Value::Float(-value)),
                         other => bail!(Type,
                             "Cannot apply unary operator - to {}: a number is required",
                             other.diagnostic()
                         ),
                     },
-                    UnaryOperator::Not => Ok(EvalValue::Bool(!value.truthy())),
+                    UnaryOperator::Not => Ok(Value::Bool(!value.truthy())),
                     UnaryOperator::BitwiseNot => match value {
-                        EvalValue::Int(value) => Ok(EvalValue::Int(!value)),
-                        EvalValue::Bool(value) => Ok(EvalValue::Int(!(value as i64))),
+                        Value::Int(value) => Ok(Value::Int(!value)),
+                        Value::Bool(value) => Ok(Value::Int(!(value as i64))),
                         other => bail!(Type,
                             "Cannot apply unary operator ~ to {}: an integer is required",
                             other.diagnostic()
@@ -890,7 +890,7 @@ impl FormulaEngine {
             }
             Expr::Binary(left, BinaryOperator::Coalesce, right) => {
                 let left = self.evaluate_ast(left, env)?;
-                if matches!(left, EvalValue::Null) {
+                if matches!(left, Value::Null) {
                     self.evaluate_ast(right, env)
                 } else {
                     Ok(left)
@@ -908,11 +908,11 @@ impl FormulaEngine {
                     let right = self.evaluate_ast(right_expression, env)?;
                     let result = evaluate_binary(operator, left.clone(), right.clone(), self)?;
                     if !result.truthy() {
-                        return Ok(EvalValue::Bool(false));
+                        return Ok(Value::Bool(false));
                     }
                     left = right;
                 }
-                Ok(EvalValue::Bool(true))
+                Ok(Value::Bool(true))
             }
             Expr::Ternary {
                 then_expression,
@@ -929,7 +929,7 @@ impl FormulaEngine {
                 "Attempted to create a function when allocations are not allowed",
             ))),
             Expr::Function(function) => {
-                Ok(EvalValue::Func(Arc::new(Function::User(
+                Ok(Value::Func(Arc::new(Function::User(
                     self.close_function(function, env),
                 ))))
             }
@@ -964,8 +964,8 @@ impl FormulaEngine {
                             )
                         })?;
                     let idx = match member {
-                        Index::Int(i) => EvalValue::Int(*i),
-                        Index::String(s) => EvalValue::String(s.clone()),
+                        Index::Int(i) => Value::Int(*i),
+                        Index::String(s) => Value::String(s.clone()),
                     };
                     return self.call_member(
                         object,
@@ -1010,8 +1010,8 @@ impl FormulaEngine {
             Expr::Get(object, property) => {
                 let resolved_object = self.evaluate_ast(object, env)?;
                 let idx = match property {
-                    Index::Int(i) => EvalValue::Int(*i),
-                    Index::String(s) => EvalValue::String(s.clone()),
+                    Index::Int(i) => Value::Int(*i),
+                    Index::String(s) => Value::String(s.clone()),
                 };
                 resolved_object
                     .get_member(&idx)
@@ -1044,8 +1044,8 @@ impl FormulaEngine {
                     match expr {
                         None => Ok(None),
                         Some(expr) => match self.evaluate_ast(expr, env)? {
-                            EvalValue::Null => Ok(None),
-                            EvalValue::Int(value) => Ok(Some(value)),
+                            Value::Null => Ok(None),
+                            Value::Int(value) => Ok(Some(value)),
                             other => bail!(Type, "A slice bound or step must be an integer or null, got {}", other.diagnostic()),
                         },
                     }
@@ -1060,12 +1060,12 @@ impl FormulaEngine {
     }
 
     /// Evaluates an expression in the given environment, using the engine's globals as the parent environment.
-    pub fn evalexpr(&mut self, expression: &Expr, env: &Env) -> Result<EvalValue> {
+    pub fn evalexpr(&mut self, expression: &Expr, env: &Env) -> Result<Value> {
         let globals = self.globals.clone();
         self.scoped(|engine| engine.evaluate_ast(expression, &env.clone().with_parent(&globals)))
     }
     /// Evaluates an expression in the given environment without allowing any allocations.
-    pub fn evalexpr_noalloc(&mut self, expression: &Expr, env: &Env) -> Result<EvalValue> {
+    pub fn evalexpr_noalloc(&mut self, expression: &Expr, env: &Env) -> Result<Value> {
         let old = self.allow_alloc;
         self.allow_alloc = false;
         let result = self.evalexpr(expression, env);
@@ -1076,11 +1076,11 @@ impl FormulaEngine {
     /// Calls a stored member or registered method with the correct receiver semantics.
     fn call_member(
         &mut self,
-        object: EvalValue,
-        member: EvalValue,
-        arguments: &[EvalValue],
+        object: Value,
+        member: Value,
+        arguments: &[Value],
         env: &Env,
-    ) -> Result<EvalValue> {
+    ) -> Result<Value> {
         if let Some(function) = object.direct_member(&member)? {
             return function.call(arguments, self, env);
         }
@@ -1104,11 +1104,11 @@ impl FormulaEngine {
     /// enforces the shared function-call depth limit.
     pub(crate) fn call_user_function(
         &mut self,
-        closure: &FormulaClosure,
-        arguments: &[EvalValue],
+        closure: &Closure,
+        arguments: &[Value],
         env: &Env,
         name: &CallName,
-    ) -> Result<EvalValue> {
+    ) -> Result<Value> {
         let function = &closure.definition;
         let parameters = function.parameters.as_deref().unwrap_or(&[]);
         if function.parameters.is_some() && arguments.len() < parameters.len() {
@@ -1135,7 +1135,7 @@ impl FormulaEngine {
                 )));
             }
             // can discard the result as we know "args" is a valid identifier.
-            let _ = local_env.insert("args", EvalValue::Array(arguments.to_vec().into()));
+            let _ = local_env.insert("args", Value::List(arguments.to_vec().into()));
         }
         // Each parameter binds in a frame of its own on top of `local_env`, so that calling a
         // function does not allocate.
@@ -1154,11 +1154,11 @@ impl FormulaEngine {
     fn bind_parameters(
         &mut self,
         patterns: &[BindingPattern],
-        values: &[EvalValue],
+        values: &[Value],
         env: &Env,
         name: &CallName,
-        body: &mut dyn FnMut(&mut Self, &Env) -> Result<EvalValue>,
-    ) -> Result<EvalValue> {
+        body: &mut dyn FnMut(&mut Self, &Env) -> Result<Value>,
+    ) -> Result<Value> {
         let Some((pattern, rest)) = patterns.split_first() else {
             return body(self, env);
         };
@@ -1176,7 +1176,7 @@ impl FormulaEngine {
 
     /// Evaluates `let bindings for body`. Each name binds in a frame of its own, held on the
     /// Rust stack, so that `let` does not allocate.
-    fn eval_let(&mut self, bindings: &[(BindingPattern, Expr)], body: &Expr, env: &Env) -> Result<EvalValue> {
+    fn eval_let(&mut self, bindings: &[(BindingPattern, Expr)], body: &Expr, env: &Env) -> Result<Value> {
         let Some(((pattern, value), rest)) = bindings.split_first() else {
             return self.evaluate_ast(body, env).context("Evaluating the let body");
         };
@@ -1203,10 +1203,10 @@ impl FormulaEngine {
     fn bind_then(
         &mut self,
         pattern: &BindingPattern,
-        value: EvalValue,
+        value: Value,
         env: &Env,
-        then: &mut dyn FnMut(&mut Self, &Env) -> Result<EvalValue>,
-    ) -> Result<EvalValue> {
+        then: &mut dyn FnMut(&mut Self, &Env) -> Result<Value>,
+    ) -> Result<Value> {
         match pattern {
             BindingPattern::Name(name) if name != "_" => {
                 let frame = Env::frame(env, name, value);
@@ -1215,7 +1215,7 @@ impl FormulaEngine {
             BindingPattern::Joker | BindingPattern::Name(_) => then(self, env),
             BindingPattern::List(patterns) => {
                 let extra = pattern.list_extra(patterns, &value)?;
-                let EvalValue::Array(values) = &value else {
+                let Value::List(values) = &value else {
                     unreachable!("list_extra accepts only lists")
                 };
                 self.bind_list_then(patterns, values, extra, env, then)
@@ -1234,11 +1234,11 @@ impl FormulaEngine {
     fn bind_list_then(
         &mut self,
         patterns: &[BindingPattern],
-        values: &[EvalValue],
+        values: &[Value],
         extra: usize,
         env: &Env,
-        then: &mut dyn FnMut(&mut Self, &Env) -> Result<EvalValue>,
-    ) -> Result<EvalValue> {
+        then: &mut dyn FnMut(&mut Self, &Env) -> Result<Value>,
+    ) -> Result<Value> {
         let Some((pattern, rest)) = patterns.split_first() else {
             return then(self, env);
         };
@@ -1253,7 +1253,7 @@ impl FormulaEngine {
                         "Attempted to capture `*rest` when allocations are not allowed",
                     )));
                 }
-                let frame = Env::frame(env, name, EvalValue::Array(values[..extra].into()));
+                let frame = Env::frame(env, name, Value::List(values[..extra].into()));
                 self.bind_list_then(rest, &values[extra..], extra, &frame, then)
             }
             _ => self.bind_then(pattern, values[0].clone(), env, &mut |engine, env| {
@@ -1263,26 +1263,26 @@ impl FormulaEngine {
     }
 
     /// Charges the result of `+` and `*` on strings, lists and dictionaries before it is built.
-    fn charge_binary(&mut self, operator: &BinaryOperator, left: &EvalValue, right: &EvalValue) -> Result<()> {
+    fn charge_binary(&mut self, operator: &BinaryOperator, left: &Value, right: &Value) -> Result<()> {
         match (operator, left, right) {
-            (BinaryOperator::Add, EvalValue::String(a), EvalValue::String(b)) => {
+            (BinaryOperator::Add, Value::String(a), Value::String(b)) => {
                 self.charge_alloc(a.len().saturating_add(b.len()))
             }
-            (BinaryOperator::Add, EvalValue::Array(a), EvalValue::Array(b)) => {
-                self.charge_items::<EvalValue>(a.len().saturating_add(b.len()))
+            (BinaryOperator::Add, Value::List(a), Value::List(b)) => {
+                self.charge_items::<Value>(a.len().saturating_add(b.len()))
             }
-            (BinaryOperator::Add, EvalValue::Object(a), EvalValue::Object(b)) => {
-                self.charge_items::<(EvalKey, EvalValue, u64)>(a.len().saturating_add(b.len()))
+            (BinaryOperator::Add, Value::Dict(a), Value::Dict(b)) => {
+                self.charge_items::<(Key, Value, u64)>(a.len().saturating_add(b.len()))
             }
-            (BinaryOperator::Multiply, EvalValue::String(text), EvalValue::Int(count))
-            | (BinaryOperator::Multiply, EvalValue::Int(count), EvalValue::String(text)) if *count > 1 => {
+            (BinaryOperator::Multiply, Value::String(text), Value::Int(count))
+            | (BinaryOperator::Multiply, Value::Int(count), Value::String(text)) if *count > 1 => {
                 let count = usize::try_from(*count).unwrap_or(usize::MAX);
                 self.charge_alloc(text.len().saturating_mul(count))
             },
-            (BinaryOperator::Multiply, EvalValue::Array(a), EvalValue::Int(count))
-            | (BinaryOperator::Multiply, EvalValue::Int(count), EvalValue::Array(a)) if *count > 1 => {
+            (BinaryOperator::Multiply, Value::List(a), Value::Int(count))
+            | (BinaryOperator::Multiply, Value::Int(count), Value::List(a)) if *count > 1 => {
                 let count = usize::try_from(*count).unwrap_or(usize::MAX);
-                self.charge_items::<EvalValue>(a.len().saturating_mul(count))
+                self.charge_items::<Value>(a.len().saturating_mul(count))
             },
             _ => Ok(()),
         }
@@ -1307,7 +1307,7 @@ impl FormulaEngine {
                 let value = if comprehension.targets.len() == 1 {
                     row[0].clone()
                 } else {
-                    EvalValue::Array(row.clone())
+                    Value::List(row.clone())
                 };
                 pattern.bind(value, &mut local_env)
                     .with_context(|| format!("Destructuring comprehension with {pattern}"))?;
@@ -1318,10 +1318,10 @@ impl FormulaEngine {
 
     /// Finds a builtin function by name in the global environment.
     /// Returns an error if the builtin is missing or not defined.
-    pub(crate) fn find_builtin(&self, name: &str) -> Result<Arc<dyn Fn(&[EvalValue], &mut FormulaEngine, &Env) -> Result<EvalValue>>> {
+    pub(crate) fn find_builtin(&self, name: &str) -> Result<Arc<dyn Fn(&[Value], &mut Engine, &Env) -> Result<Value>>> {
         for (_, builtin) in self.globals.iter() {
             match builtin {
-                EvalValue::Func(f) => {
+                Value::Func(f) => {
                     match f.as_ref() {
                         Function::Builtin(builtin_name, code) if builtin_name.as_ref() == name => {
                             return Ok(code.clone());
