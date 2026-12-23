@@ -6,7 +6,7 @@
 //!
 //! ```
 //! use formulas::{parse_next, Error};
-//! use formulas::err::SyntaxError;
+//! use formulas::SyntaxError;
 //!
 //! let error = parse_next("1 +").unwrap_err();
 //! assert!(matches!(error.without_context(), Error::Syntax {

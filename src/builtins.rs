@@ -49,10 +49,10 @@ pub static GLOBAL_ENV: Lazy<Env<'static>> = Lazy::new(|| {
     build_env(&mut env, "abs", number_abs);
     build_env(&mut env, "pow", number_pow);
     build_env(&mut env, "round", number_round);
-    for value_type in [Type::Bool, Type::Int, Type::Float, Type::Str,
+    /* for value_type in [Type::Bool, Type::Int, Type::Float, Type::Str,
         Type::List, Type::Dict, Type::Func, Type::Type] {
         env.insert(value_type.name(), Value::Type(value_type)).unwrap();
-    }
+    } */
     build_env(&mut env, "zip", zip);
     build_env(&mut env, "len", len);
     build_env(&mut env, "exists", exists);

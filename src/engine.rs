@@ -151,9 +151,9 @@ impl Engine {
     /// (128 MiB) is a reasonable one for formulas written by users.
     ///
     /// ```
-    /// # use formulas::FormulaEngine;
-    /// let limited = FormulaEngine::new(None).with_max_alloc(16 * 1024 * 1024);
-    /// let unlimited = FormulaEngine::new(None).with_max_alloc(None);
+    /// # use formulas::Engine;
+    /// let limited = Engine::new(None).with_max_alloc(16 * 1024 * 1024);
+    /// let unlimited = Engine::new(None).with_max_alloc(None);
     /// ```
     ///
     /// Every operation whose result can be larger than its inputs (literals, comprehensions,
@@ -203,9 +203,9 @@ impl Engine {
     /// reasonable one for formulas written by users.
     ///
     /// ```
-    /// # use formulas::FormulaEngine;
-    /// let limited = FormulaEngine::new(None).with_max_steps(1_000_000);
-    /// let unlimited = FormulaEngine::new(None).with_max_steps(None);
+    /// # use formulas::Engine;
+    /// let limited = Engine::new(None).with_max_steps(1_000_000);
+    /// let unlimited = Engine::new(None).with_max_steps(None);
     /// ```
     ///
     /// The memory limit cannot stop a formula that runs for a long time in little memory,

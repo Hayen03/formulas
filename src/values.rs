@@ -1811,11 +1811,11 @@ impl Value {
     /// into an environment or method registry.
     ///
     /// ```
-    /// # use formulas::{Env, EvalValue, FormulaEngine, Result};
-    /// fn double(arguments: &[EvalValue], _: &mut FormulaEngine, _: &Env) -> Result<EvalValue> {
-    ///     arguments[0].try_mul(&EvalValue::Int(2))
+    /// # use formulas::{Env, Value, Engine, Result};
+    /// fn double(arguments: &[Value], _: &mut Engine, _: &Env) -> Result<Value> {
+    ///     arguments[0].try_mul(&Value::Int(2))
     /// }
-    /// let (name, value) = EvalValue::func("double", double);
+    /// let (name, value) = Value::func("double", double);
     /// assert_eq!(name.as_ref(), "double");
     /// assert!(value.is_callable());
     /// ```

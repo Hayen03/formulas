@@ -2,17 +2,17 @@
 //! dictionaries, strings, functions and comprehensions.
 //!
 //! ```
-//! use formulas::{Env, EvalValue, FormulaEngine};
+//! use formulas::{Env, Value, Engine};
 //!
 //! // A seed makes dice rolls reproducible; `None` seeds from the OS.
-//! let mut engine = FormulaEngine::new(Some(42));
+//! let mut engine = Engine::new(Some(42));
 //!
 //! // Host values are passed in through an environment.
 //! let mut env = Env::new();
-//! env.insert("level", EvalValue::Int(3));
+//! env.insert("level", Value::Int(3));
 //!
 //! let value = engine.evaluate("level * 2 + max(1, 4)", &env).unwrap();
-//! assert_eq!(value, EvalValue::Int(10));
+//! assert_eq!(value, Value::Int(10));
 //!
 //! // `2d6` is dice notation for `dice(2, 6)`.
 //! let roll = engine.evaluate("2d6 + level", &env).unwrap().to_i64().unwrap();
