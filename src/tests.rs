@@ -2,9 +2,10 @@ use std::sync::Arc;
 
 use indexmap::IndexMap;
 
-use crate::builtins::GLOBAL_ENV;
+use crate::{builtins::GLOBAL_ENV, func::FunctionSerializer};
 
 use super::*;
+use crate::expr::ExprSerializer;
 
 #[test]
 fn type_names_are_literals_and_type_returns_types() {

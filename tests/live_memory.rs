@@ -13,7 +13,7 @@ const MIB: usize = 1024 * 1024;
 
 #[test]
 fn freed_memory_is_refunded() {
-    assert!(formulas::tracking::is_active());
+    assert!(formulas::tracking_active());
     let env = Env::new();
     let mut engine = FormulaEngine::new(Some(1)).with_max_alloc(4 * MIB);
     // Each `range(50000)` is well over a megabyte and is dropped as soon as `len` returns.

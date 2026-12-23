@@ -51,13 +51,28 @@
 //! allocation the system refuses returns [`Error::AllocationFailed`] instead of aborting
 //! the process.
 
-mod formula;
-pub mod err;
-pub mod tracking;
+pub(crate) mod builtins;
+pub(crate) mod engine;
+pub(crate) mod env;
+pub(crate) mod parser;
+pub(crate) mod utils;
+pub(crate) mod values;
+pub(crate) mod expr;
+pub(crate) mod func;
+pub(crate) mod err;
+pub(crate) mod tracking;
 
-pub use self::formula::*;
-pub use self::err::{Error, Result};
-pub use self::tracking::TrackingAllocator;
+pub use utils::{split_fmt_str, validate_formula_syntax, has_formula_substitution, parse_next, full_formula, fully_wrapped_formula, is_identifier};
+pub use func::{FormulaFunction, FormulaClosure, Function};
+pub use values::{EvalKey, EvalValue, EvalType};
+pub use parser::{UnaryOperator, BinaryOperator, Token, Tokenizer, Parser, is_reserved_binding, compile_expr, compile_fmt};
+pub use expr::{Index, Expr, Comprehension};
+pub use env::{BindingOrigin, BindingPattern, Env, EnvIterator};
+pub use engine::{FormulaEngine};
+pub use err::{Error, Result, Message, EvalError, LexError, SyntaxError, ArgumentCount, HostError};
+pub use builtins::{GLOBAL_ENV};
+pub use tracking::{TrackingAllocator, is_active as tracking_active};
+
 
 #[cfg(test)]
 mod tests;

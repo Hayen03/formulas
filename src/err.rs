@@ -16,7 +16,6 @@
 
 use indexmap::IndexMap;
 
-use crate::{EvalKey, EvalValue, Token};
 use std::{
     borrow::Cow, cell::Cell, error::Error as StdError, fmt, num::{ParseFloatError, ParseIntError}, sync::Arc,
 };
@@ -124,6 +123,24 @@ pub(crate) fn set_alloc_forbidden(forbidden: bool) -> bool {
 
 /// The result type used by formula parsing, evaluation, and builtin functions.
 pub type Result<T, E = Error> = std::result::Result<T, E>;
+
+/// Classifies formula evaluation and conversion failures.
+#[derive(Clone, Debug, PartialEq)]
+pub enum EvalError {
+    /// A value could not be read as a number.
+    InvalidNumber,
+    /// A value cannot be serialized.
+    NonSerializableValue,
+}
+impl std::fmt::Display for EvalError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            EvalError::InvalidNumber => write!(f, "Invalid number"),
+            EvalError::NonSerializableValue => write!(f, "Value cannot be serialized"),
+        }
+    }
+}
+impl std::error::Error for EvalError {}
 
 /// A failure to tokenize the source. Positions count Unicode scalar values.
 #[derive(Debug, Clone, PartialEq)]
@@ -901,5 +918,7 @@ macro_rules! bail {
         return Err($crate::err::error!($variant, $($arg)*))
     };
 }
+
+use crate::{parser::Token, values::{EvalKey, EvalValue}};
 
 pub(crate) use {bail, error};
