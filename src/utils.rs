@@ -1025,24 +1025,23 @@ pub(crate) fn contains_value(container: &Value, needle: &Value) -> Result<bool> 
     }
 }
 
-/*
 /// Returns the current value except in the case it is a formula string, in which case it is parsed and transformed into a no argument function.
 /// Only considers formulas strings that are fully wrapped in `${...}`.
-pub(crate) fn value_or_formula(
-    value: EvalValue,
-) -> Result<EvalValue> {
+pub fn value_or_formula(
+    value: Value,
+) -> Result<Value> {
     match value {
-        EvalValue::String(s) => {
+        Value::String(s) => {
             match fully_wrapped_formula(&s)  {
-                None => Ok(EvalValue::String(s)),
+                None => Ok(Value::String(s)),
                 Some(inner) => {
                     let expr = Arc::from(strip_formula_dollars(inner).as_str());
                     let tokens = Tokenizer::new(&expr)
                         .tokenize()
                         .with_context(|| format!("Lexical error in formula '{expr}'"))?;
                     let ast = Parser::new(tokens).parse().with_context(|| format!("Syntax error in formula '{expr}'"))?;
-                    Ok(EvalValue::Func(Arc::new(Function::User(FormulaClosure { 
-                        definition: FormulaFunction::new(None, Arc::from(ast)), 
+                    Ok(Value::Func(Arc::new(Function::User(Closure { 
+                        definition: UserFunction::new(None, Arc::from(ast)), 
                         captures: IndexMap::new().into(), 
                     }))))
                 },
@@ -1051,7 +1050,6 @@ pub(crate) fn value_or_formula(
         _ => Ok(value),
     }
 }
-*/
 
 /// Split a string into a vector of alternating literal and formula segments, preserving the original text.
 /// and returns a function that will evaluate the formula segments and concatenate the results with the literal segments.
