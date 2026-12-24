@@ -2127,7 +2127,7 @@ impl Value {
     /// assert_eq!(name.as_ref(), "double");
     /// assert!(value.is_callable());
     /// ```
-    pub fn func(name: &str, func: fn(&[Value], &mut Engine, &Env) -> Result<Value>) -> (Arc<str>, Self) {
+    pub fn func(name: &str, func: impl Fn(&[Value], &mut Engine, &Env) -> Result<Value> + 'static + Send + Sync) -> (Arc<str>, Self) {
         let key: Arc<str> = Arc::from(name);
         (key.clone(), Value::Func(Function::Builtin { namespace: crate::root(), ty: None, name: key, func: Arc::new(func) }.into()))
     }
