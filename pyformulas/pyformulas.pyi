@@ -135,7 +135,7 @@ class Engine:
 
         - `seed`: seed for dice and random functions; `None` seeds from the OS.
         - `globals`: variables visible to every evaluation, copied now.
-        - `builtins`: put the built-in functions behind `globals`.
+        - `builtins`: put the built-in functions behind `globals`. With `False`, the `time` namespace is left out too.
         - `max_steps`, `max_mem` (bytes): limits per evaluation; `None` or `0` means none.
         - `max_rec`: maximum depth of nested function calls (default 32).
         - `allow_alloc`: if `False`, every evaluation forbids allocations (default `True`).

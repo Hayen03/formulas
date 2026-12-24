@@ -580,7 +580,7 @@ The `time` namespace holds date and time functions. An instant is an integer: mi
   [`time::add_months(t, months)`, `time::add_years(t, years)`], [The instant that many calendar months or years later, or earlier for a negative count, at the same time of day. The day is clamped to the end of the month: `time::add_months(time::date(2026, 1, 31), 1)` is February 28th.],
   [`time::days_in_month(year, month)`], [The number of days in that month, 28 to 31.],
   [`time::is_leap_year(year)`], [Whether the year has a February 29th, in the proleptic Gregorian calendar.],
-  [`time::fmtdt(t, format)`], [The instant as text, following the directives below. Other text is copied as is.],
+  [`time::fmt(t, format)`], [The instant as text, following the directives below. Other text is copied as is.],
 )
 
 #reference(
@@ -592,13 +592,14 @@ The `time` namespace holds date and time functions. An instant is an integer: mi
   [`%j`, `%u`], [The day of the year, 3 digits, and the ISO weekday.],
   [`%a`, `%A`, `%b`, `%B`], [The weekday and month names, short and full: `Thu`, `Thursday`, `Dec`, `December`.],
   [`%F`, `%T`], [`%Y-%m-%d` and `%H:%M:%S`.],
+  [`%z`, `%:z`], [The UTC offset, `+0000` and `+00:00`: `time::fmt` always writes UTC.],
   [`%%`], [A literal `%`. Any other directive, or a `%` ending the format, is an error.],
 )
 
 ```text
 time::date(2026, 12, 24) + time::time(18, 30)
 time::hours(time::duration(1, 2, 30))
-time::fmtdt(time::date(2026, 12, 24, 18, 30), '%A %d %B, %H:%M')
+time::fmt(time::date(2026, 12, 24, 18, 30), '%A %d %B, %H:%M')
 ```
 
 These return `1798137000000`, `26`, and `'Thursday 24 December, 18:30'`.

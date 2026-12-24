@@ -200,8 +200,17 @@ class Namespaces(unittest.TestCase):
 
     def test_time_functions(self):
         e = Engine(1)
-        self.assertEqual(e.eval("time::fmtdt(time::date(2026, 12, 24, 18, 30), '%F %T')"), "2026-12-24 18:30:00")
+        self.assertEqual(e.eval("time::fmt(time::date(2026, 12, 24, 18, 30), '%F %T')"), "2026-12-24 18:30:00")
         self.assertEqual(e.eval("time::weekday(time::date(2026, 12, 24))"), 4)
+
+    def test_no_builtins_leaves_out_namespaces(self):
+        e = Engine(1, builtins=False, globals={"x": 1})
+        self.assertEqual(e.eval("x"), 1)
+        for formula in ("max(1, 2)", "time::year(0)"):
+            with self.assertRaises(FormulaError):
+                e.eval(formula)
+        e.add_global("geo::origin", 3)
+        self.assertEqual(e.eval("geo::origin"), 3)
 
 
 if __name__ == "__main__":

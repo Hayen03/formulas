@@ -50,7 +50,7 @@ pub(crate) fn functions() -> IndexMap<Arc<str>, Value> {
         ("add_years", add_years),
         ("days_in_month", days_in_month_of),
         ("is_leap_year", is_leap_year_of),
-        ("fmtdt", fmtdt),
+        ("fmt", fmt),
         ("now", now),
         ("parse", parse),
     ] {
@@ -483,7 +483,7 @@ const MONTHS: [&str; 12] = [
     "July", "August", "September", "October", "November", "December",
 ];
 
-/// `time::fmtdt(instant, format)`: the instant as text, in UTC, following `format`. Text is
+/// `time::fmt(instant, format)`: the instant as text, in UTC, following `format`. Text is
 /// copied as is, except for these directives:
 ///
 /// | Directive | Gives | Example |
@@ -504,22 +504,23 @@ const MONTHS: [&str; 12] = [
 /// | `%b`, `%B` | month name, short and full | `Dec`, `December` |
 /// | `%F` | `%Y-%m-%d` | `2026-12-24` |
 /// | `%T` | `%H:%M:%S` | `18:30:05` |
+/// | `%z`, `%:z` | UTC offset, always UTC | `+0000`, `+00:00` |
 /// | `%%` | `%` | `%` |
 ///
 /// # Errors
 ///
 /// Fails unless given an int and a string, for an unknown directive or a `%` ending the
 /// format, and when allocations are forbidden.
-pub fn fmtdt(
+pub fn fmt(
     arguments: &[Value],
     formula: &mut Engine,
     _env: &Env,
 ) -> Result<Value> {
     use std::fmt::Write;
-    expect_arity("time::fmtdt", arguments, 2)?;
+    expect_arity("time::fmt", arguments, 2)?;
     let instant = arguments[0].to_i64()?;
     let Value::String(format) = &arguments[1] else {
-        bail!(Type, "time::fmtdt requires a format string, got {}", arguments[1].diagnostic());
+        bail!(Type, "time::fmt requires a format string, got {}", arguments[1].diagnostic());
     };
     let [year, month, day, hour, minute, second, millisecond] = parts_of(instant);
     // A directive is 2 characters and writes at most 24 ("%F" of a 20-digit year).
@@ -549,9 +550,12 @@ pub fn fmtdt(
             Some('B') => output.write_str(MONTHS[month as usize - 1]),
             Some('F') => write!(output, "{year:04}-{month:02}-{day:02}"),
             Some('T') => write!(output, "{hour:02}:{minute:02}:{second:02}"),
+            Some('z') => output.write_str("+0000"),
+            Some(':') if characters.next() == Some('z') => output.write_str("+00:00"),
+            Some(':') => bail!(InvalidArgument, "time::fmt: unknown directive `%:`, expected `%:z`"),
             Some('%') => output.write_str("%"),
-            Some(other) => bail!(InvalidArgument, "time::fmtdt: unknown directive `%{other}`"),
-            None => bail!(InvalidArgument, "time::fmtdt: the format ends with a lone `%`"),
+            Some(other) => bail!(InvalidArgument, "time::fmt: unknown directive `%{other}`"),
+            None => bail!(InvalidArgument, "time::fmt: the format ends with a lone `%`"),
         };
         written.expect("writing to a String cannot fail");
     }
@@ -571,19 +575,48 @@ pub fn now(
     Ok(Value::Int(instant))
 }
 
+/// Parses a time instant from a string according to the given format.
+/// 
+/// # Arguments
+/// 
+/// * `input` - A string representing the time instant to parse.
+/// * `format` - An optional string specifying the format to use for parsing.
+///   Defaults to `%Y-%m-%d[ %H:%M:[%S[.%L]]]`, with brackets marking optional parts.
+/// 
+/// # Format
+/// 
+/// The `format` string should follow the same directives as used in `time::fmt`.
+///
+/// Square brackets mark an optional part, as in ISO 8601 notation: `%F[ %T[.%L]]` reads a
+/// date, with or without a time. When the input does not match an optional part, the parser
+/// goes back to where the part started, forgets the fields it read, and continues after the
+/// `]`. An optional part that matches is kept: the parser does not go back to try without it.
+/// Optional parts nest. `%[` and `%]` match literal brackets.
+///
+/// `%z` reads a UTC offset as `+HHMM` or `-HHMM`, and `%:z` as `+HH:MM` or `-HH:MM`; both also
+/// accept `Z` for UTC. The other fields are then read as local time at that offset:
+/// `1970-01-01T01:30:00+01:30` is the instant `0`. Offset hours go up to 23.
+/// 
+/// # Returns
+/// 
+/// Returns the parsed time instant as an `i64` value representing milliseconds since the UNIX epoch.
 pub fn parse(
     arguments: &[Value],
     _formula: &mut Engine,
     _env: &Env,
 ) -> Result<Value> {
-    expect_arity("time::parse", arguments, 2)?;
+    expect_arity_between("time::parse", arguments.len(), 1, 2)?;
     let Value::String(input) = &arguments[0] else {
         bail!(Type, "time::parse requires a string as the first argument, got {}", arguments[0].diagnostic());
     };
-    let Value::String(format) = &arguments[1] else {
-        bail!(Type, "time::parse requires a string as the second argument, got {}", arguments[1].diagnostic());
+    let format = match arguments.get(1) {
+        Some(Value::String(format)) => Some(format.as_bytes()),
+        Some(value) => bail!(Type, "time::parse requires a string as the second argument, got {}", value.diagnostic()),
+        None => None,
     };
     // Keep the cursor and fields on the stack; successful parsing needs no allocation.
+    // Copied to go back when an optional part does not match.
+    #[derive(Clone, Copy)]
     struct Parser<'a> {
         input: &'a [u8],
         parts: [Option<i64>; 7],
@@ -592,6 +625,8 @@ pub fn parse(
         hour12: Option<i64>,
         pm: Option<i64>,
         short_year: Option<i64>,
+        /// The UTC offset read by `%z` or `%:z`, in minutes.
+        offset: Option<i64>,
     }
 
     fn set(slot: &mut Option<i64>, value: i64) -> Result<()> {
@@ -600,6 +635,71 @@ pub fn parse(
         }
         *slot = Some(value);
         Ok(())
+    }
+
+    /// Checks the directives and brackets of `format` before parsing, so that a mistake in the
+    /// format is reported even inside an optional part.
+    fn check_format(format: &[u8]) -> Result<()> {
+        let mut depth = 0usize;
+        let mut cursor = 0;
+        while cursor < format.len() {
+            match format[cursor] {
+                b'[' => depth += 1,
+                b']' => {
+                    let Some(outer) = depth.checked_sub(1) else {
+                        bail!(InvalidArgument, "time::parse: `]` closes no optional part");
+                    };
+                    depth = outer;
+                }
+                b'%' => {
+                    let Some(&directive) = format.get(cursor + 1) else {
+                        bail!(InvalidArgument, "time::parse: the format ends with a lone `%`");
+                    };
+                    if directive == b':' && format.get(cursor + 2) == Some(&b'z') {
+                        cursor += 1;
+                    } else if !b"YymdHIpMSLjuaAbBFTz%[]".contains(&directive) {
+                        bail!(InvalidArgument, "time::parse: unknown directive `%{}`", directive as char);
+                    }
+                    cursor += 1;
+                }
+                _ => {}
+            }
+            cursor += 1;
+        }
+        if depth > 0 {
+            bail!(InvalidArgument, "time::parse: an optional part has no closing `]`");
+        }
+        Ok(())
+    }
+
+    /// Returns the position of the `]` closing the optional part opened at `open`, in a format
+    /// that passed [`check_format`].
+    fn part_end(format: &[u8], open: usize) -> usize {
+        let mut depth = 0;
+        let mut cursor = open;
+        loop {
+            match format[cursor] {
+                b'[' => depth += 1,
+                b']' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return cursor;
+                    }
+                }
+                b'%' => cursor += 1,
+                _ => {}
+            }
+            cursor += 1;
+        }
+    }
+
+    /// Whether a number comes right after the directive ending before `cursor`: a digit or a
+    /// numeric directive, also at the start of an optional part.
+    fn number_follows(format: &[u8], cursor: usize) -> bool {
+        let next = &format[cursor..];
+        let next = &next[next.iter().take_while(|&&b| b == b'[').count()..];
+        next.first().is_some_and(u8::is_ascii_digit)
+            || (next.first() == Some(&b'%') && next.get(1).is_some_and(|d| b"YymdHIMSLju".contains(d)))
     }
 
     impl Parser<'_> {
@@ -629,6 +729,30 @@ pub fn parse(
             Ok(value)
         }
 
+        /// Reads a UTC offset in minutes: `Z`, or a sign, two digits of hours, an optional
+        /// `:` (required when `colon`), and two digits of minutes.
+        fn offset(&mut self, colon: bool) -> Result<i64> {
+            if let Some(rest) = self.input.strip_prefix(b"Z") {
+                self.input = rest;
+                return Ok(0);
+            }
+            let sign = match self.input.first() {
+                Some(b'+') => 1,
+                Some(b'-') => -1,
+                _ => bail!(InvalidArgument, "time::parse: expected a UTC offset"),
+            };
+            self.input = &self.input[1..];
+            let hours = self.number(2)?;
+            if colon {
+                self.literal(b":")?;
+            }
+            let minutes = self.number(2)?;
+            if hours > 23 || minutes > 59 {
+                bail!(InvalidArgument, "time::parse: the UTC offset is out of range");
+            }
+            Ok(sign * (hours * 60 + minutes))
+        }
+
         fn name(&mut self, names: &[&str], short: bool) -> Result<i64> {
             for (index, name) in names.iter().enumerate() {
                 let bytes = name.as_bytes();
@@ -644,6 +768,15 @@ pub fn parse(
         fn format(&mut self, format: &[u8]) -> Result<()> {
             let mut cursor = 0;
             while cursor < format.len() {
+                if format[cursor] == b'[' {
+                    let end = part_end(format, cursor);
+                    let start = *self;
+                    if self.format(&format[cursor + 1..end]).is_err() {
+                        *self = start;
+                    }
+                    cursor = end + 1;
+                    continue;
+                }
                 if format[cursor] != b'%' {
                     self.literal(&format[cursor..cursor + 1])?;
                     cursor += 1;
@@ -660,11 +793,8 @@ pub fn parse(
                             self.input = &self.input[1..];
                         }
                         // Adjacent numeric fields use the formatter's minimum year width.
-                        let adjacent = format.get(cursor).is_some_and(u8::is_ascii_digit)
-                            || (format.get(cursor) == Some(&b'%')
-                                && format.get(cursor + 1).is_some_and(|d| b"YymdHIMSLju".contains(d)));
                         let minimum = if negative { 3 } else { 4 };
-                        let width = if adjacent { minimum } else {
+                        let width = if number_follows(format, cursor) { minimum } else {
                             self.input.iter().take_while(|b| b.is_ascii_digit()).count()
                         };
                         if width < minimum {
@@ -677,13 +807,25 @@ pub fn parse(
                         let value = self.number(2)?;
                         set(&mut self.short_year, value)?;
                     }
-                    b'm' | b'd' | b'H' | b'M' | b'S' | b'L' => {
+                    b'm' | b'd' | b'H' | b'M' | b'S' => {
                         let index = match directive {
                             b'm' => 1, b'd' => 2, b'H' => 3,
-                            b'M' => 4, b'S' => 5, _ => 6,
+                            b'M' => 4, _ => 5,
                         };
-                        let value = self.number(if directive == b'L' { 3 } else { 2 })?;
+                        let value = self.number(2)?;
                         set(&mut self.parts[index], value)?;
+                    }
+                    b'L' => {
+                        // A fraction of a second of any length, truncated to milliseconds:
+                        // `1` is 100 and `123456` is 123. Adjacent numeric fields use the
+                        // formatter's width of 3 digits.
+                        let digits = self.input.iter().take_while(|b| b.is_ascii_digit()).count();
+                        let width = if number_follows(format, cursor) { 3 } else { digits.max(1) };
+                        let first = width.min(3);
+                        let value = self.number(first)? * 10i64.pow(3 - first as u32);
+                        // Past the milliseconds, the digits counted above are only skipped.
+                        self.input = &self.input[width - first..];
+                        set(&mut self.parts[6], value)?;
                     }
                     b'I' => {
                         let value = self.number(2)?;
@@ -714,7 +856,17 @@ pub fn parse(
                     }
                     b'F' => self.format(b"%Y-%m-%d")?,
                     b'T' => self.format(b"%H:%M:%S")?,
-                    b'%' => self.literal(b"%")?,
+                    b'z' => {
+                        let value = self.offset(false)?;
+                        set(&mut self.offset, value)?;
+                    }
+                    b':' => {
+                        // `%:z`; `check_format` makes sure the `z` follows.
+                        cursor += 1;
+                        let value = self.offset(true)?;
+                        set(&mut self.offset, value)?;
+                    }
+                    b'%' | b'[' | b']' => self.literal(&[directive])?,
                     _ => bail!(InvalidArgument, "time::parse: unknown directive `%{}`", directive as char),
                 }
             }
@@ -724,9 +876,11 @@ pub fn parse(
 
     let mut parser = Parser {
         input: input.as_bytes(), parts: [None; 7], yearday: None,
-        weekday: None, hour12: None, pm: None, short_year: None,
+        weekday: None, hour12: None, pm: None, short_year: None, offset: None,
     };
-    parser.format(format.as_bytes())?;
+    let format = format.unwrap_or(b"%Y-%m-%d[ %H:%M:[%S[.%L]]]");
+    check_format(format)?;
+    parser.format(format)?;
     if !parser.input.is_empty() {
         bail!(InvalidArgument, "time::parse: trailing input");
     }
@@ -766,6 +920,13 @@ pub fn parse(
             bail!(InvalidArgument, "time::parse: weekday does not match the date");
         }
     }
+    // The fields are local time at the offset: subtract it to get the UTC instant.
+    if let (Some(offset), Value::Int(value)) = (parser.offset, &result) {
+        let Some(utc) = value.checked_sub(offset * MS_PER_MINUTE) else {
+            bail!(ArithmeticError::Overflow, "time::parse: the instant does not fit an int");
+        };
+        return Ok(Value::Int(utc));
+    }
     Ok(result)
 }
 
@@ -774,13 +935,38 @@ mod parse_tests {
     use super::*;
 
     #[test]
+    fn default_format_optional_parts() {
+        let mut engine = Engine::new(Some(1));
+        let env = Env::new();
+        for (input, expected) in [
+            ("1970-01-01", 0),
+            ("1970-01-01 01:02:", 3_720_000),
+            ("1970-01-01 01:02:03", 3_723_000),
+            ("1970-01-01 01:02:03.004", 3_723_004),
+            ("1969-12-31 23:59:59.999", -1),
+        ] {
+            assert_eq!(parse(&[Value::String(input.into())], &mut engine, &env).unwrap(), Value::Int(expected));
+        }
+        for input in [
+            "", "2023-02-29", "1970-01-01 ", "1970-01-01 01:02",
+            "1970-01-01 24:00:", "1970-01-01 01:02:.004",
+            "1970-01-01 01:02:03.", "1970-01-01 01:02:03.004x",
+        ] {
+            assert!(parse(&[Value::String(input.into())], &mut engine, &env).is_err(), "{input:?}");
+        }
+        assert!(parse(&[], &mut engine, &env).is_err());
+        assert!(parse(&[Value::Int(0)], &mut engine, &env).is_err());
+        assert!(parse(&[Value::String("1970-01-01".into()), Value::Int(0)], &mut engine, &env).is_err());
+    }
+
+    #[test]
     fn formatted_dates_round_trip_and_reject_invalid_input() {
         let mut engine = Engine::new(Some(1));
         let env = Env::new();
         for value in [0, -1, i64::MIN, i64::MAX, 1_704_067_200_123] {
             for format in ["%F %T.%L", "%Y %j %I:%M:%S.%L %p %A %B %u %y %%", "%Y年%m月%d日 %H:%M:%S.%L"] {
                 let format = Value::String(format.into());
-                let text = fmtdt(&[Value::Int(value), format.clone()], &mut engine, &env).unwrap();
+                let text = fmt(&[Value::Int(value), format.clone()], &mut engine, &env).unwrap();
                 assert_eq!(parse(&[text, format], &mut engine, &env).unwrap(), Value::Int(value));
             }
         }
@@ -805,5 +991,86 @@ mod parse_tests {
             let args = [Value::String(input.into()), Value::String(format.into())];
             assert!(parse(&args, &mut engine, &env).is_err(), "{input:?} {format:?}");
         }
+    }
+
+    #[test]
+    fn optional_parts_in_brackets() {
+        let mut engine = Engine::new(Some(1));
+        let env = Env::new();
+        for (input, format, expected) in [
+            ("1970-01-01", "%F[ %T[.%L]]", 0),
+            ("1970-01-01 00:00:01", "%F[ %T[.%L]]", 1_000),
+            ("1970-01-01 00:00:01.500", "%F[ %T[.%L]]", 1_500),
+            ("Thursday 1970-01-01", "[%A ]%F", 0),
+            ("1970-01-01", "[%A ]%F", 0),
+            ("1970", "%Y[-%m[-%d]]", 0),
+            ("1970-02", "%Y[-%m[-%d]]", 2_678_400_000),
+            ("1970-02-03", "%Y[-%m[-%d]]", 2_851_200_000),
+            ("19700203", "%Y[%m[%d]]", 2_851_200_000),
+            // The day read by the part that failed is forgotten: May 1st.
+            ("05", "[%d/]%m", 10_368_000_000),
+            ("[1970]", "%[%Y%]", 0),
+            ("1970", "%Y[]", 0),
+        ] {
+            let args = [Value::String(input.into()), Value::String(format.into())];
+            assert_eq!(parse(&args, &mut engine, &env).unwrap(), Value::Int(expected), "{input:?} {format:?}");
+        }
+        for (input, format) in [
+            // A part that matches is kept, so the second month finds no digits.
+            ("01", "[%m]%m"),
+            ("1970-01-01 00:00", "%F[ %T]"),
+            ("1970", "%Y["), ("1970", "%Y]"), ("1970", "%Y[%Q]"), ("1970", "%Y[%"),
+        ] {
+            let args = [Value::String(input.into()), Value::String(format.into())];
+            assert!(parse(&args, &mut engine, &env).is_err(), "{input:?} {format:?}");
+        }
+    }
+
+    #[test]
+    fn utc_offsets() {
+        let mut engine = Engine::new(Some(1));
+        let env = Env::new();
+        for (input, format, expected) in [
+            ("1970-01-01T01:30:00+01:30", "%FT%T%:z", 0),
+            ("1969-12-31T22:30:00-01:30", "%FT%T%:z", 0),
+            ("1970-01-01T01:30:00+0130", "%FT%T%z", 0),
+            ("1970-01-01T00:00:00Z", "%FT%T%:z", 0),
+            ("1970-01-01T00:00:00Z", "%FT%T%z", 0),
+            ("1970-01-01T00:00:00", "%FT%T[%:z]", 0),
+            ("1970-01-01T00:00:00.250-00:00", "%FT%T[.%L][%:z]", 250),
+            ("1970-01-01T00:00:00.1Z", "%FT%T.%L%:z", 100),
+            ("1970-01-01T00:00:00.12Z", "%FT%T.%L%:z", 120),
+            ("1970-01-01T00:00:00.123456789123456789123456789Z", "%FT%T.%L%:z", 123),
+            ("1970-01-01T00:00:00.999", "%FT%T.%L", 999),
+            // A number right after keeps the formatter's 3 digits.
+            ("00:00.12301", "%M:%S.%L%H", 3_600_123),
+            // The weekday belongs to the local date, before the offset.
+            ("Thursday 1970-01-01 00:30 +01:00", "%A %F %H:%M %:z", -1_800_000),
+        ] {
+            let args = [Value::String(input.into()), Value::String(format.into())];
+            assert_eq!(parse(&args, &mut engine, &env).unwrap(), Value::Int(expected), "{input:?} {format:?}");
+        }
+        for (input, format) in [
+            ("+24:00", "%:z"), ("+01:60", "%:z"), ("+0130", "%:z"), ("+01:30", "%z"),
+            ("01:30", "%:z"), ("+01:00 +02:00", "%:z %:z"), ("", "%:"), ("", "%:x"),
+            ("00:00:00.Z", "%T.%L%:z"), ("00:00.12", "%M:%S.%L%H"),
+        ] {
+            let args = [Value::String(input.into()), Value::String(format.into())];
+            assert!(parse(&args, &mut engine, &env).is_err(), "{input:?} {format:?}");
+        }
+        let format = Value::String("%z %:z".into());
+        assert_eq!(fmt(&[Value::Int(0), format], &mut engine, &env).unwrap(), Value::String("+0000 +00:00".into()));
+        let format = Value::String("%F %T.%L%:z".into());
+        for value in [0, -1, i64::MAX, 1_704_067_200_123] {
+            let text = fmt(&[Value::Int(value), format.clone()], &mut engine, &env).unwrap();
+            assert_eq!(parse(&[text, format.clone()], &mut engine, &env).unwrap(), Value::Int(value));
+        }
+        // Local fields at the very first instant, an hour ahead of UTC, are before any int.
+        let Value::String(text) = fmt(&[Value::Int(i64::MIN), Value::String("%F %T.%L".into())], &mut engine, &env).unwrap() else {
+            unreachable!()
+        };
+        let args = [Value::String(format!("{text}+01:00").into()), Value::String("%F %T.%L%:z".into())];
+        let error = parse(&args, &mut engine, &env).unwrap_err();
+        assert!(matches!(error, crate::Error::Arithmetic(_)), "{error:#}");
     }
 }

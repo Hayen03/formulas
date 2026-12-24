@@ -382,7 +382,7 @@ mod refused {
         changed_trim: "' a '.trim()",
         rest_capture: "let [a, *rest] = xs for a",
         args_capture: "get_args(1, 2)",
-        time_fmtdt: "time::fmtdt(n, '%F')",
+        time_fmt: "time::fmt(n, '%F')",
         time_to_parts: "time::to_parts(n)",
         stepped_slice: "xs[::2]",
     }

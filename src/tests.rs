@@ -2129,17 +2129,17 @@ fn time_moves_by_calendar_months_and_years() {
 #[test]
 fn time_parses_instants() {
     let mut engine = engine();
-    for (input, expected) in [
-        ("1970-01-01", 0),
-        ("1970-01-01T00:00:00Z", 0),
-        ("1970-01-01 00:00:00.1", 100),
-        ("1970-01-01T00:00:00.123456Z", 123),
-        ("1969-12-31T23:59:59.999Z", -1),
-        ("1970-01-01T01:30:00+01:30", 0),
-        ("1969-12-31T22:30:00-01:30", 0),
-        ("2024-02-29", 1_709_164_800_000),
+    for (input, format, expected) in [
+        ("1970-01-01", "%Y-%m-%d", 0),
+        ("1970-01-01T00:00:00Z", "%Y-%m-%dT%H:%M:%SZ", 0),
+        ("1970-01-01 00:00:00.1", "%Y-%m-%d %H:%M:%S.%L", 100),
+        ("1970-01-01T00:00:00.123456Z", "%Y-%m-%dT%H:%M:%S.%LZ", 123),
+        ("1969-12-31T23:59:59.999Z", "%Y-%m-%dT%H:%M:%S.%LZ", -1),
+        ("1970-01-01T01:30:00+01:30", "%Y-%m-%dT%H:%M:%S%:z", 0),
+        ("1969-12-31T22:30:00-01:30", "%Y-%m-%dT%H:%M:%S%:z", 0),
+        ("2024-02-29", "%Y-%m-%d", 1_709_164_800_000),
     ] {
-        let source = format!("time::parse('{input}')");
+        let source = format!("time::parse('{input}', '{format}')");
         assert_eq!(engine.evaluate(&source, &Env::new()).unwrap(), Value::Int(expected), "{input}");
     }
     for input in ["", "é", "1970-1-01", "2023-02-29", "2024-13-01",
@@ -2165,10 +2165,10 @@ fn time_formats_instants() {
         (-1, "1969|69|12|31|23|11|PM|59|59|999|365|3|Wed|Wednesday|Dec|December|1969-12-31|23:59:59|%"),
         (-62_135_596_800_000, "0001|01|01|01|00|12|AM|00|00|000|001|1|Mon|Monday|Jan|January|0001-01-01|00:00:00|%"),
     ] {
-        assert_eq!(eval(&format!("time::fmtdt({instant}, '{all}')")), Value::String(expected.into()));
+        assert_eq!(eval(&format!("time::fmt({instant}, '{all}')")), Value::String(expected.into()));
     }
-    assert_eq!(eval("time::fmtdt(0, 'on %A, %d %B %Y at %H:%M')"), Value::String("on Thursday, 01 January 1970 at 00:00".into()));
-    for source in ["time::fmtdt(0, '%Q')", "time::fmtdt(0, 'ends with %')"] {
+    assert_eq!(eval("time::fmt(0, 'on %A, %d %B %Y at %H:%M')"), Value::String("on Thursday, 01 January 1970 at 00:00".into()));
+    for source in ["time::fmt(0, '%Q')", "time::fmt(0, 'ends with %')"] {
         let error = engine.evaluate(source, &Env::new()).unwrap_err();
         assert!(matches!(error.without_context(), Error::InvalidArgument(_)), "{source}: {error:#}");
     }

@@ -86,7 +86,7 @@ The `time` namespace works with ints: an instant is milliseconds since 1970-01-0
 | `date_of`, `time_of`, `to_parts` | The midnight, the time of day, or every part of an instant. |
 | `add_months`, `add_years` | Move by calendar months, clamping the day to the end of the month. |
 | `days_in_month(y, m)`, `is_leap_year(y)` | Calendar facts. |
-| `fmtdt(t, format)` | Format with `strftime`-like directives: `%Y-%m-%d %H:%M:%S`, `%L` for milliseconds, `%F`, `%T`, `%a`, `%B`, ... |
+| `fmt(t, format)` | Format with `strftime`-like directives: `%Y-%m-%d %H:%M:%S`, `%L` for milliseconds, `%F`, `%T`, `%a`, `%B`, ... |
 
 ## Custom types
 

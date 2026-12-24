@@ -27,6 +27,9 @@ impl Engine {
         allow_alloc: Option<bool>,
     ) -> PyResult<Self> {
         let mut inner = formulas::Engine::new(seed);
+        if !builtins {
+            inner = inner.without_namespaces();
+        }
         if globals.is_some() || !builtins {
             let user = Env::coerce(py, globals)?;
             let globals = if builtins {

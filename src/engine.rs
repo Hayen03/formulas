@@ -155,6 +155,19 @@ impl Engine {
         }
         self
     }
+    /// Removes every global outside the root namespace, the built-in `time` functions included.
+    /// Custom types stay registered. With [`with_globals`](Self::with_globals) and no
+    /// [`GLOBAL_ENV`](crate::GLOBAL_ENV) parent, it gives an engine without any built-in:
+    ///
+    /// ```
+    /// # use formulas::{Engine, Env};
+    /// let mut engine = Engine::new(None).without_namespaces().with_globals(Env::new());
+    /// assert!(engine.evaluate("time::year(0)", &Env::new()).is_err());
+    /// ```
+    pub fn without_namespaces(mut self) -> Self {
+        self.namespaces.clear();
+        self
+    }
     /// Sets the maximum depth of nested function calls, shared by built-in and user-defined
     /// functions. Past it, a call fails with [`LimitError::Recursion`](crate::LimitError::Recursion). The default is
     /// [`DEFAULT_MAX_REC`](Self::DEFAULT_MAX_REC).

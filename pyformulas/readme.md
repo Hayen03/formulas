@@ -81,14 +81,14 @@ Engine(seed=None, *, globals=None, builtins=True, max_steps=None, max_mem=None, 
 | --- | --- |
 | `seed` | Seed for dice and other random functions. Engines with the same seed roll the same results. `None` seeds from the OS. |
 | `globals` | An `Env` or `dict` visible to every evaluation, searched after the evaluation's own `env`. |
-| `builtins` | Put the built-in functions behind `globals`. With `False`, only `globals` is available, so even `max` is unknown. |
+| `builtins` | Put the built-in functions behind `globals`. With `False`, only `globals` is available, so even `max` and `time::date` are unknown. |
 | `max_steps` | Maximum work per evaluation. One step is one expression node, one function call or one die rolled. |
 | `max_mem` | Maximum memory per evaluation, in bytes. |
 | `max_rec` | Maximum depth of nested function calls. The default is 32. |
 
 `globals` is copied when the engine is created: later changes to that `Env` aren't seen by the engine. To change globals, create a new engine, or pass the variables through `env` instead.
 
-`engine.add_global(path, value)` binds a global in a namespace, creating it if needed: after `engine.add_global("geo::origin", 0)`, formulas read `geo::origin`. The date and time functions live in the `time` namespace: `time::date(2026, 12, 24)`, `time::fmtdt(t, "%F %T")`.
+`engine.add_global(path, value)` binds a global in a namespace, creating it if needed: after `engine.add_global("geo::origin", 0)`, formulas read `geo::origin`. The date and time functions live in the `time` namespace: `time::date(2026, 12, 24)`, `time::fmt(t, "%F %T")`.
 
 ### Resource limits
 
