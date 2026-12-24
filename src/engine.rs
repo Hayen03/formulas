@@ -1383,7 +1383,7 @@ impl Engine {
             Value::Type(Type::Obj(type_path)) => self
                 .registered_method(type_path, member, true)
                 .ok_or_else(|| Error::unknown_member(member, &object))?,
-            Value::Dict { dict: entries, .. } => {
+            Value::Dict(entries) => {
                 if let Some(function) = entries.get(&Key(member.clone().into())) {
                     let function = function.clone();
                     return self.call_value(function, arguments, env, cache);
@@ -1540,7 +1540,7 @@ impl Engine {
             BindingPattern::Joker | BindingPattern::Name(_) => then(self, env),
             BindingPattern::List(patterns) => {
                 let extra = pattern.list_extra(patterns, &value)?;
-                let Value::List { list: values, .. } = &value else {
+                let Value::List(values) = &value else {
                     unreachable!("list_extra accepts only lists")
                 };
                 self.bind_list_then(patterns, values, extra, env, then)
@@ -1596,10 +1596,10 @@ impl Engine {
                 let right = right.as_text(&mut right_buffer).map_or(0, str::len);
                 self.charge_alloc(left.saturating_add(right))
             }
-            (BinaryOperator::Add, Value::List { list: a, .. }, Value::List { list: b, .. }) => {
+            (BinaryOperator::Add, Value::List(a), Value::List(b)) => {
                 self.charge_items::<Value>(a.len().saturating_add(b.len()))
             }
-            (BinaryOperator::Add, Value::Dict { dict: a, .. }, Value::Dict { dict: b, .. }) => {
+            (BinaryOperator::Add, Value::Dict(a), Value::Dict(b)) => {
                 self.charge_items::<(Key, Value, u64)>(a.len().saturating_add(b.len()))
             }
             (BinaryOperator::Multiply, Value::String(text), Value::Int(count))
@@ -1612,8 +1612,8 @@ impl Engine {
                 let count = usize::try_from(*count).unwrap_or(0);
                 self.charge_alloc(character.len_utf8().saturating_mul(count))
             },
-            (BinaryOperator::Multiply, Value::List { list: a, .. }, Value::Int(count))
-            | (BinaryOperator::Multiply, Value::Int(count), Value::List { list: a, .. }) if *count > 1 => {
+            (BinaryOperator::Multiply, Value::List(a), Value::Int(count))
+            | (BinaryOperator::Multiply, Value::Int(count), Value::List(a)) if *count > 1 => {
                 let count = usize::try_from(*count).unwrap_or(usize::MAX);
                 self.charge_items::<Value>(a.len().saturating_mul(count))
             },

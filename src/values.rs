@@ -31,8 +31,149 @@ pub static FUNCTION: Lazy<Arc<str>> = Lazy::new(|| Arc::from("func"));
 /// Interned name of the `type` type (the type of type values such as `int`).
 pub static TYPE: Lazy<Arc<str>> = Lazy::new(|| Arc::from("type"));
 
-pub type List = Arc<[Value]>;
-pub type Dict = Arc<IndexMap<Key, Value>>;
+/// The shared items of a [`List`].
+pub type ListInner = Arc<[Value]>;
+/// The shared entries of a [`Dict`].
+pub type DictInner = Arc<IndexMap<Key, Value>>;
+
+/// The contents of a list value: shared items, and whether one of them is unresolved.
+///
+/// The flag is computed when the list is built, so [`Value::is_resolved`] is O(1). Read the
+/// items through [`Deref`](std::ops::Deref), which gives the shared [`ListInner`].
+#[derive(Clone, Debug)]
+pub struct List {
+    list: ListInner,
+    unresolved: bool,
+}
+impl List {
+    /// Wraps shared items, recording whether one of them is unresolved.
+    pub fn new(list: ListInner) -> Self {
+        let unresolved = list.iter().any(|value| !value.is_resolved());
+        Self { list, unresolved }
+    }
+    /// Wraps shared items whose flag is already known.
+    pub(crate) fn with_flag(list: ListInner, unresolved: bool) -> Self {
+        Self { list, unresolved }
+    }
+    /// Returns `false` when one of the items is unresolved (see [`Value::is_resolved`]). O(1).
+    pub fn is_resolved(&self) -> bool {
+        !self.unresolved
+    }
+    /// Returns the shared items.
+    pub fn into_inner(self) -> ListInner {
+        self.list
+    }
+}
+impl std::ops::Deref for List {
+    type Target = ListInner;
+    fn deref(&self) -> &ListInner {
+        &self.list
+    }
+}
+/// Compares the items; the flag follows from them.
+impl PartialEq for List {
+    fn eq(&self, other: &Self) -> bool {
+        self.list == other.list
+    }
+}
+/// Orders the items lexicographically.
+impl PartialOrd for List {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        self.list.partial_cmp(&other.list)
+    }
+}
+impl From<ListInner> for List {
+    fn from(list: ListInner) -> Self {
+        Self::new(list)
+    }
+}
+impl From<Vec<Value>> for List {
+    fn from(list: Vec<Value>) -> Self {
+        Self::new(list.into())
+    }
+}
+impl From<&[Value]> for List {
+    fn from(list: &[Value]) -> Self {
+        Self::new(list.into())
+    }
+}
+impl<const N: usize> From<[Value; N]> for List {
+    fn from(list: [Value; N]) -> Self {
+        Self::new(Arc::from(list))
+    }
+}
+impl FromIterator<Value> for List {
+    fn from_iter<I: IntoIterator<Item = Value>>(iter: I) -> Self {
+        Self::new(iter.into_iter().collect())
+    }
+}
+impl From<List> for ListInner {
+    fn from(list: List) -> Self {
+        list.list
+    }
+}
+
+/// The contents of a dictionary value: shared entries, and whether one of their keys or
+/// values is unresolved.
+///
+/// The flag is computed when the dictionary is built, so [`Value::is_resolved`] is O(1). Read
+/// the entries through [`Deref`](std::ops::Deref), which gives the shared [`DictInner`].
+#[derive(Clone, Debug)]
+pub struct Dict {
+    dict: DictInner,
+    unresolved: bool,
+}
+impl Dict {
+    /// Wraps shared entries, recording whether one of their keys or values is unresolved.
+    pub fn new(dict: DictInner) -> Self {
+        let unresolved = dict.iter().any(|(key, value)| !(key.0.is_resolved() && value.is_resolved()));
+        Self { dict, unresolved }
+    }
+    /// Wraps shared entries whose flag is already known.
+    pub(crate) fn with_flag(dict: DictInner, unresolved: bool) -> Self {
+        Self { dict, unresolved }
+    }
+    /// Returns `false` when a key or value is unresolved (see [`Value::is_resolved`]). O(1).
+    pub fn is_resolved(&self) -> bool {
+        !self.unresolved
+    }
+    /// Returns the shared entries.
+    pub fn into_inner(self) -> DictInner {
+        self.dict
+    }
+}
+impl std::ops::Deref for Dict {
+    type Target = DictInner;
+    fn deref(&self) -> &DictInner {
+        &self.dict
+    }
+}
+/// Compares the entries; the flag follows from them.
+impl PartialEq for Dict {
+    fn eq(&self, other: &Self) -> bool {
+        self.dict == other.dict
+    }
+}
+impl From<DictInner> for Dict {
+    fn from(dict: DictInner) -> Self {
+        Self::new(dict)
+    }
+}
+impl From<IndexMap<Key, Value>> for Dict {
+    fn from(dict: IndexMap<Key, Value>) -> Self {
+        Self::new(Arc::new(dict))
+    }
+}
+impl FromIterator<(Key, Value)> for Dict {
+    fn from_iter<I: IntoIterator<Item = (Key, Value)>>(iter: I) -> Self {
+        Self::new(Arc::new(iter.into_iter().collect()))
+    }
+}
+impl From<Dict> for DictInner {
+    fn from(dict: Dict) -> Self {
+        dict.dict
+    }
+}
 
 /// A formula type. Types are values: calling one converts its argument to that type.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -153,21 +294,21 @@ impl Type {
             (Self::Float, _) => Ok(Value::Float(value.to_f64()?)),
             (Self::Str, _) => Ok(Value::String(value.to_string().into())),
             (Self::Null, Value::Null)
-            | (Self::List, Value::List { .. })
-            | (Self::Dict, Value::Dict { .. })
+            | (Self::List, Value::List(_))
+            | (Self::Dict, Value::Dict(_))
             | (Self::Func, Value::Func(_)) => Ok(value.clone()),
-            (Self::List, Value::String(text)) => Ok(Value::List {
-                list: text.chars().map(Value::Char).collect(),
-                unresolved: false,
-            }),
-            (Self::List, Value::Dict { dict: entries, unresolved }) => Ok(Value::List{
-                list: entries.keys().cloned().map(|key| key.0).collect(),
-                unresolved: *unresolved,
-            }),
-            (Self::Dict, Value::List { list: entries, unresolved}) => {
+            (Self::List, Value::String(text)) => Ok(Value::List(List::with_flag(
+                text.chars().map(Value::Char).collect(),
+                false,
+            ))),
+            (Self::List, Value::Dict(entries)) => Ok(Value::List(List::with_flag(
+                entries.keys().cloned().map(|key| key.0).collect(),
+                entries.unresolved,
+            ))),
+            (Self::Dict, Value::List(entries)) => {
                 let mut result = IndexMap::new();
                 for entry in entries.iter() {
-                    let Value::List {list: pair, .. } = entry else {
+                    let Value::List(pair) = entry else {
                         bail!(Type, "dict requires a list of [key, value] pairs");
                     };
                     let [key, value] = pair.as_ref() else {
@@ -175,7 +316,7 @@ impl Type {
                     };
                     result.insert(Key(key.clone()), value.clone());
                 }
-                Ok(Value::Dict { dict: Dict::from(result), unresolved: *unresolved })
+                Ok(Value::Dict(Dict::with_flag(Arc::new(result), entries.unresolved)))
             }
             _ => bail!(Type, "Cannot convert {} to {}", value.diagnostic(), self.name()),
         }
@@ -186,8 +327,8 @@ impl Type {
         match (self, value) {
             (Self::Str, _) if !engine.allow_alloc => Err(Error::Limit(LimitError::ForbiddenAllocation(Some("Attempted to convert to a str when allocation are not allowed")))),
             (Self::List, Value::String(_)) if !engine.allow_alloc => Err(Error::Limit(LimitError::ForbiddenAllocation(Some("Attempted to convert a str to a list when allocation are not allowed")))),
-            (Self::List, Value::Dict { .. }) if !engine.allow_alloc => Err(Error::Limit(LimitError::ForbiddenAllocation(Some("Attempted to convert a dict to a list when allocation are not allowed")))),
-            (Self::Dict, Value::List { .. }) if !engine.allow_alloc => Err(Error::Limit(LimitError::ForbiddenAllocation(Some("Attempted to convert a list to a dict when allocation are not allowed")))),
+            (Self::List, Value::Dict(_)) if !engine.allow_alloc => Err(Error::Limit(LimitError::ForbiddenAllocation(Some("Attempted to convert a dict to a list when allocation are not allowed")))),
+            (Self::Dict, Value::List(_)) if !engine.allow_alloc => Err(Error::Limit(LimitError::ForbiddenAllocation(Some("Attempted to convert a list to a dict when allocation are not allowed")))),
             _ => Ok(()),
         }
     }
@@ -308,13 +449,13 @@ impl Value {
                 state.write_u8(4);
                 s.hash(state);
             }
-            Value::List { list: arr, .. } => {
+            Value::List(arr) => {
                 state.write_u8(5);
                 for item in arr.iter() {
                     item.hash(state);
                 }
             }
-            Value::Dict { dict: obj, .. } => {
+            Value::Dict(obj) => {
                 state.write_u8(6);
                 // Hash each key-value pair in the object.
                 let mut pairs: Vec<_> = obj.iter().collect(); 
@@ -418,15 +559,9 @@ pub enum Value {
     /// A single Unicode character, written `c'a'`. Indexing or iterating a string gives its characters.
     Char(char),
     /// An immutable list. Operations that "modify" a list build a new one.
-    List {
-        list: List,
-        unresolved: bool,
-    },
+    List(List),
     /// An immutable dictionary that remembers insertion order.
-    Dict {
-        dict: Dict,
-        unresolved: bool,
-    },
+    Dict(Dict),
     /// A callable: a built-in or a user closure.
     Func(Arc<Function>),
     /// A type value such as `int`, which converts its argument when called.
@@ -460,8 +595,8 @@ impl PartialEq for Value {
             (Value::String(a), Value::String(b)) => a == b,
             (Value::Char(a), Value::Char(b)) => a == b,
             (Value::Char(a), Value::String(b)) | (Value::String(b), Value::Char(a)) => is_single_char(b, *a),
-            (Value::List { list: a, .. }, Value::List { list: b, .. }) => a == b,
-            (Value::Dict { dict: a, .. }, Value::Dict { dict: b, .. }) => a == b,
+            (Value::List(a), Value::List(b)) => a == b,
+            (Value::Dict(a), Value::Dict(b)) => a == b,
             (Value::Obj(a), Value::Obj(b)) => a.total_cmp(b) == Ordering::Equal,
             (Value::Func(a), Value::Func(b)) => a == b,
             (Value::Type(a), Value::Type(b)) => a == b,
@@ -488,7 +623,7 @@ impl PartialOrd for Value {
             (Value::Bool(a), Value::Bool(b)) => a.partial_cmp(b),
             (Value::Null, Value::Null) => Some(Ordering::Equal),
             (Value::Type(a), Value::Type(b)) => a.partial_cmp(b),
-            (Value::List { list: a, .. }, Value::List { list: b, .. }) => a.partial_cmp(b),
+            (Value::List(a), Value::List(b)) => a.partial_cmp(b),
             (Value::Int(a), Value::Bool(true)) => (*a).partial_cmp(&1),
             (Value::Int(a), Value::Bool(false)) => (*a).partial_cmp(&0),
             (Value::Bool(true), Value::Int(b)) => (1).partial_cmp(b),
@@ -673,11 +808,11 @@ impl std::fmt::Display for Value {
             },
             Value::String(value) => write!(f, "\"{}\"", value),
             Value::Char(value) => write!(f, "c'{}'", value),
-            Value::List { list: values, .. } => {
+            Value::List(values) => {
                 let strings: Vec<String> = values.iter().map(|v| v.to_string()).collect();
                 write!(f, "[{}]", strings.join(", "))
             }
-            Value::Dict { dict: values, .. } => {
+            Value::Dict(values) => {
                 let strings: Vec<String> = values
                     .iter()
                     .map(|(k, v)| format!("\"{}\": {}", k.0, v))
@@ -798,12 +933,12 @@ impl TryFrom<&Value> for ValueSerializer {
             },
             Value::String(s) => ValueSerializer::String(s.to_string()),
             Value::Char(c) => ValueSerializer::Char(*c),
-            Value::List { list: arr, .. } => {
+            Value::List(arr) => {
                 let serialized_arr: Box<[ValueSerializer]> =
                     arr.iter().map(ValueSerializer::try_from).collect::<Result<Box<[ValueSerializer]>>>()?;
                 ValueSerializer::List(serialized_arr)
             }
-            Value::Dict { dict: obj, .. } => {
+            Value::Dict(obj) => {
                 let serialized_obj: Box<[DictSerializer]> =
                     obj.iter()
                         .map(|(k, v)| Ok(DictSerializer { key: ValueSerializer::try_from(&k.0)?, value: ValueSerializer::try_from(v)? }))
@@ -839,16 +974,14 @@ impl TryFrom<ValueSerializer> for Value {
             ValueSerializer::List(arr) => {
                 let deserialized_arr: List =
                     arr.into_vec().into_iter().map(Value::try_from).collect::<Result<Vec<Value>, crate::err::Error>>()?.into();
-                let unresolved = deserialized_arr.iter().any(|v| !v.is_resolved());
-                Value::List { list: deserialized_arr, unresolved }
+                Value::List(deserialized_arr)
             }
             ValueSerializer::Dict(obj) => {
                 let deserialized_obj: Dict =
                     obj.into_iter()
                         .map(|DictSerializer { key, value }| Ok((Key(Value::try_from(key)?), Value::try_from(value)?)))
                         .collect::<Result<IndexMap<Key, Value>, crate::err::Error>>()?.into();
-                let unresolved = deserialized_obj.iter().any(|(k, v)| !(v.is_resolved() && k.0.is_resolved()));
-                Value::Dict { dict: deserialized_obj, unresolved }
+                Value::Dict(deserialized_obj)
             }
             ValueSerializer::Func(func) => {
                 let func = Function::try_from(*func)?;
@@ -1056,8 +1189,8 @@ impl Value {
             Self::Float(value) => *value != 0.0,
             Self::String(value) => !value.is_empty(),
             Self::Char(_) => true,
-            Self::List { list: value, .. } => !value.is_empty(),
-            Self::Dict { dict: value, .. } => !value.is_empty(),
+            Self::List(value) => !value.is_empty(),
+            Self::Dict(value) => !value.is_empty(),
             Self::Func(_) | Self::Type(_) => true,
             Self::Obj(obj) => obj.truthy()?,
         })
@@ -1168,7 +1301,7 @@ impl Value {
             }
             Self::String(value) => format!("{:?}", value).into(),
             Self::Char(value) => format!("c{:?}", value).into(),
-            Self::List { list: values, .. } => format!(
+            Self::List(values) => format!(
                 "[{}]",
                 values
                     .iter()
@@ -1180,7 +1313,7 @@ impl Value {
                     .join(", ")
             )
             .into(),
-            Self::Dict { dict: values, .. } => format!(
+            Self::Dict(values) => format!(
                 "{{{}}}",
                 values
                     .iter()
@@ -1206,7 +1339,7 @@ impl Value {
         }
         match self {
             Self::String(text) => quoted(out, text, limit),
-            Self::List { list: values, .. } => {
+            Self::List(values) => {
                 out.push('[');
                 for (index, value) in values.iter().enumerate() {
                     if index > 0 {
@@ -1227,7 +1360,7 @@ impl Value {
                 }
                 out.push(']');
             }
-            Self::Dict { dict: entries, .. } => {
+            Self::Dict(entries) => {
                 out.push('{');
                 for (index, (key, value)) in entries.iter().enumerate() {
                     if index > 0 {
@@ -1266,8 +1399,8 @@ impl Value {
             Self::Float(_) => FLOAT.clone(),
             Self::String(_) => STR.clone(),
             Self::Char(_) => CHAR.clone(),
-            Self::List { .. } => LIST.clone(),
-            Self::Dict { .. } => DICT.clone(),
+            Self::List(_) => LIST.clone(),
+            Self::Dict(_) => DICT.clone(),
             Self::Func(_) => FUNCTION.clone(),
             Self::Type(_) => TYPE.clone(),
             Self::Obj(obj) => obj.type_name().clone(),
@@ -1283,8 +1416,8 @@ impl Value {
             Self::Float(_) => Type::Float,
             Self::String(_) => Type::Str,
             Self::Char(_) => Type::Char,
-            Self::List { .. } => Type::List,
-            Self::Dict { .. } => Type::Dict,
+            Self::List(_) => Type::List,
+            Self::Dict(_) => Type::Dict,
             Self::Func(_) => Type::Func,
             Self::Type(_) => Type::Type,
             Self::Obj(obj) => Type::Obj(obj.type_path().clone())
@@ -1304,8 +1437,8 @@ impl Value {
     /// Returns the methods of the value's type, or `None` for a type without methods.
     pub fn method_registry(&self) -> Option<&'static IndexMap<Arc<str>, Value>> {
         match self {
-            Self::List { .. } => Some(&*builtins::LIST_METHODS),
-            Self::Dict { .. } => Some(&*builtins::DICT_METHODS),
+            Self::List(_) => Some(&*builtins::LIST_METHODS),
+            Self::Dict(_) => Some(&*builtins::DICT_METHODS),
             Self::String(_) => Some(&*builtins::STR_METHODS),
             Self::Char(_) => Some(&*builtins::CHAR_METHODS),
             Self::Int(_) => Some(&*builtins::INT_METHODS),
@@ -1327,8 +1460,8 @@ impl Value {
     /// and [`Error::InvalidOperation`] for a value that cannot be indexed.
     pub fn index(&self, member: &Value) -> Result<Value> {
         match (self, member) {
-            (Self::Dict { dict: map, .. }, key) => map.get(&Key(key.clone())).cloned().ok_or_else(|| Error::unknown_key(key)),
-            (Self::List { list, .. }, Self::Int(index)) => Ok(list[normalize_index(*index, list.len())?].clone()),
+            (Self::Dict(map), key) => map.get(&Key(key.clone())).cloned().ok_or_else(|| Error::unknown_key(key)),
+            (Self::List(list), Self::Int(index)) => Ok(list[normalize_index(*index, list.len())?].clone()),
             // ASCII text has one byte per character, which saves counting them.
             (Self::String(text), Self::Int(index)) if text.is_ascii() => {
                 Ok(Self::Char(text.as_bytes()[normalize_index(*index, text.len())?] as char))
@@ -1356,16 +1489,16 @@ impl Value {
     pub fn get_member(&self, member: &Index) -> Result<Value> {
         let method = |name: &Arc<str>| self.method_registry().and_then(|registry| registry.get(name)).cloned();
         match (self, member) {
-            (Self::Dict { dict: map, .. }, Index::String(name)) => map
+            (Self::Dict(map), Index::String(name)) => map
                 .get(&Key(Value::String(name.clone())))
                 .cloned()
                 .or_else(|| method(name))
                 .ok_or_else(|| Error::unknown_member(member, self)),
-            (Self::Dict { dict: map, .. }, Index::Int(index)) => map
+            (Self::Dict(map), Index::Int(index)) => map
                 .get(&Key(Value::Int(*index)))
                 .cloned()
                 .ok_or_else(|| Error::unknown_member(member, self)),
-            (Self::List { .. } | Self::String(_), Index::Int(index)) => self.index(&Value::Int(*index)),
+            (Self::List(_) | Self::String(_), Index::Int(index)) => self.index(&Value::Int(*index)),
             (Self::Obj(obj), _) => obj.get_member(member.clone()),
             (_, Index::String(name)) => method(name).ok_or_else(|| Error::unknown_member(member, self)),
             (_, Index::Int(_)) => Err(Error::unknown_member(member, self)),
@@ -1384,7 +1517,7 @@ impl Value {
     /// [`Error::InvalidOperation`](crate::Error::InvalidOperation) if slicing with incorrect values.
     pub fn slice(&self, start: Option<Value>, end: Option<Value>, step: Option<Value>) -> Result<Value> {
         match self {
-            Self::List { .. } | Self::String(_) => {
+            Self::List(_) | Self::String(_) => {
                 let start = start.map(|v| if let Value::Int(i) = v {Ok(i)} else { Err(Error::InvalidOperation("Start must be an integer".into())) }).transpose()?;
                 let end = end.map(|v| if let Value::Int(i) = v {Ok(i)} else { Err(Error::InvalidOperation("End must be an integer".into())) }).transpose()?;
                 let step = step.map(|v| if let Value::Int(i) = v {Ok(i)} else { Err(Error::InvalidOperation("Step must be an integer".into())) }).transpose()?;
@@ -1429,10 +1562,10 @@ impl Value {
                     (Type::List, Value::String(text)) => {
                         formula.charge_items::<Value>(text.len())?;
                     }
-                    (Type::List, Value::Dict { dict: entries, .. }) => {
+                    (Type::List, Value::Dict(entries)) => {
                         formula.charge_items::<Value>(entries.len())?;
                     }
-                    (Type::Dict, Value::List { list: entries, .. }) => {
+                    (Type::Dict, Value::List(entries)) => {
                         formula.charge_items::<(Key, Value, u64)>(entries.len())?;
                     }
                     _ => {}
@@ -1484,7 +1617,8 @@ impl Value {
     /// its own as they enter it.
     pub fn is_resolved(&self) -> bool {
         match self {
-            Self::List { unresolved, .. } | Self::Dict { unresolved, .. } => !unresolved,
+            Self::List(list) => list.is_resolved(),
+            Self::Dict(dict) => dict.is_resolved(),
             Self::Obj(obj) => obj.is_resolved(),
             Self::Func(function) => function.is_resolved(),
             Self::Null | Self::Bool(_) | Self::Int(_) | Self::Float(_) | Self::String(_) | Self::Char(_) | Self::Type(_) => true,
@@ -1503,22 +1637,20 @@ impl Value {
 
     /// Builds a list value, recording whether one of its items is unresolved.
     pub fn list(list: List) -> Self {
-        let unresolved = list.iter().any(|value| !value.is_resolved());
-        Self::List { list, unresolved }
+        Self::List(list)
     }
 
     /// Builds a dictionary value, recording whether one of its keys or values is unresolved.
     pub fn dict(dict: Dict) -> Self {
-        let unresolved = dict.iter().any(|(key, value)| !(key.0.is_resolved() && value.is_resolved()));
-        Self::Dict { dict, unresolved }
+        Self::Dict(dict)
     }
 
     /// Address of the shared contents of an unresolved list, dictionary, function or object,
     /// identifying it in the restore cache. `None` for values that are never unresolved.
     pub(crate) fn restore_addr(&self) -> Option<usize> {
         match self {
-            Self::List { list, .. } => Some(Arc::as_ptr(list) as *const () as usize),
-            Self::Dict { dict, .. } => Some(Arc::as_ptr(dict) as *const () as usize),
+            Self::List(list) => Some(Arc::as_ptr(list) as *const () as usize),
+            Self::Dict(dict) => Some(Arc::as_ptr(dict) as *const () as usize),
             Self::Func(function) => Some(Arc::as_ptr(function) as *const () as usize),
             Self::Obj(obj) => obj.addr(),
             _ => None,
@@ -1566,13 +1698,13 @@ impl Value {
                 };
                 Ok(Self::String(format!("{a}{b}").into()))
             }
-            (Self::List { list: a, .. }, Self::List { list: b, .. }) => {
+            (Self::List(a), Self::List(b)) => {
                 Ok(Self::list(a.iter().chain(b.iter()).cloned().collect()))
             }
-            (Self::Dict { dict: a, unresolved: a_unresolved }, Self::Dict { dict: b, unresolved: b_unresolved }) => {
-                let mut merged = a.clone();
+            (Self::Dict(a), Self::Dict(b)) => {
+                let mut merged = DictInner::clone(a);
                 Arc::make_mut(&mut merged).extend(b.iter().map(|(key, value)| (key.clone(), value.clone())));
-                Ok(Self::Dict { dict: merged, unresolved: *a_unresolved || *b_unresolved })
+                Ok(Self::Dict(Dict::with_flag(merged, a.unresolved || b.unresolved)))
             }
             _ => bail!(Type,
                 "Cannot add {} and {}: both values must be compatible numbers, two strings, two lists, or two dictionaries",
@@ -1585,9 +1717,9 @@ impl Value {
     /// dictionaries when the engine forbids allocations.
     pub fn checked_try_add(&self, other: &Self, engine: &Engine) -> Result<Self> {
         match (self, other) {
-            (Self::List { .. }, Self::List { .. }) if !engine.allow_alloc => Err(Error::Limit(LimitError::ForbiddenAllocation(Some("Attempted to concatenate lists when allocations are not allowed")))),
+            (Self::List(_), Self::List(_)) if !engine.allow_alloc => Err(Error::Limit(LimitError::ForbiddenAllocation(Some("Attempted to concatenate lists when allocations are not allowed")))),
             (Self::String(_) | Self::Char(_), Self::String(_) | Self::Char(_)) if !engine.allow_alloc => Err(Error::Limit(LimitError::ForbiddenAllocation(Some("Attempted to concatenate strs when allocations are not allowed")))),
-            (Self::Dict { .. }, Self::Dict { .. }) if !engine.allow_alloc => Err(Error::Limit(LimitError::ForbiddenAllocation(Some("Attempted to concatenate dicts when allocations are not allowed")))),
+            (Self::Dict(_), Self::Dict(_)) if !engine.allow_alloc => Err(Error::Limit(LimitError::ForbiddenAllocation(Some("Attempted to concatenate dicts when allocations are not allowed")))),
             _ => self.try_add(other),
         }
     }
@@ -1673,8 +1805,8 @@ impl Value {
                 }
                 Ok(Self::String(std::iter::repeat_n(*character, *b as usize).collect::<String>().into()))
             }
-            (Self::List { list: arr, unresolved }, Self::Int(b))
-            | (Self::Int(b), Self::List { list: arr, unresolved }) => {
+            (Self::List(arr), Self::Int(b))
+            | (Self::Int(b), Self::List(arr)) => {
                 if *b < 0 {
                     bail!(InvalidArgument,
                         "Cannot multiply {} by {}: an array repetition count cannot be negative",
@@ -1683,7 +1815,7 @@ impl Value {
                     );
                 }
                 if *b == 1 {
-                    Ok(Self::List { list: arr.clone(), unresolved: *unresolved })
+                    Ok(Self::List(arr.clone()))
                 } else {
                     let n = arr.len() as u128 * (*b as u128);
                     if n > usize::MAX as u128 {
@@ -1710,8 +1842,8 @@ impl Value {
             (Self::String(_), Self::Int(count)) if *count != 1 && !engine.allow_alloc => {Err(Error::Limit(LimitError::ForbiddenAllocation(Some("Attempted to repeat a str when allocations are not allowed"))))},
             (Self::Int(count), Self::String(_)) if *count != 1 && !engine.allow_alloc => {Err(Error::Limit(LimitError::ForbiddenAllocation(Some("Attempted to repeat a str when allocations are not allowed"))))},
             (Self::Char(_), Self::Int(_)) | (Self::Int(_), Self::Char(_)) if !engine.allow_alloc => {Err(Error::Limit(LimitError::ForbiddenAllocation(Some("Attempted to repeat a char when allocations are not allowed"))))},
-            (Self::List { .. }, Self::Int(count)) if *count != 1 && !engine.allow_alloc => {Err(Error::Limit(LimitError::ForbiddenAllocation(Some("Attempted to repeat a list when allocations are not allowed"))))},
-            (Self::Int(count), Self::List { .. }) if *count != 1 && !engine.allow_alloc => {Err(Error::Limit(LimitError::ForbiddenAllocation(Some("Attempted to repeat a list when allocations are not allowed"))))},
+            (Self::List(_), Self::Int(count)) if *count != 1 && !engine.allow_alloc => {Err(Error::Limit(LimitError::ForbiddenAllocation(Some("Attempted to repeat a list when allocations are not allowed"))))},
+            (Self::Int(count), Self::List(_)) if *count != 1 && !engine.allow_alloc => {Err(Error::Limit(LimitError::ForbiddenAllocation(Some("Attempted to repeat a list when allocations are not allowed"))))},
             _ => self.try_mul(other),
         }
     }
@@ -1876,7 +2008,7 @@ impl Value {
             (Value::String(a), Value::Char(b)) => cmp_char_str(*b, a).reverse(),
             (Value::Bool(a), Value::Bool(b)) => a.cmp(b),
             (Value::Null, Value::Null) => Ordering::Equal,
-            (Value::List { list: a, .. }, Value::List { list: b, .. }) => {
+            (Value::List(a), Value::List(b)) => {
                 let len_cmp = a.len().cmp(&b.len());
                 if len_cmp != Ordering::Equal {
                     return len_cmp;
@@ -1889,7 +2021,7 @@ impl Value {
                 }
                 Ordering::Equal
             },
-            (Value::Dict { dict: a, .. }, Value::Dict { dict: b, .. }) => {
+            (Value::Dict(a), Value::Dict(b)) => {
                 let mut entries_a: Vec<_> = a.iter().collect();
                 let mut entries_b: Vec<_> = b.iter().collect();
                 entries_a.sort_by(|(k1, _), (k2, _)| k1.0.total_cmp(&k2.0));
@@ -1927,10 +2059,10 @@ impl Value {
             (_, Value::Float(_)) => Ordering::Greater,
             (Value::String(_) | Value::Char(_), _) => Ordering::Less,
             (_, Value::String(_) | Value::Char(_)) => Ordering::Greater,
-            (Value::List { .. }, _) => Ordering::Less,
-            (_, Value::List { .. }) => Ordering::Greater,
-            (Value::Dict { .. }, _) => Ordering::Less,
-            (_, Value::Dict { .. }) => Ordering::Greater,
+            (Value::List(_), _) => Ordering::Less,
+            (_, Value::List(_)) => Ordering::Greater,
+            (Value::Dict(_), _) => Ordering::Less,
+            (_, Value::Dict(_)) => Ordering::Greater,
             (Value::Func(_), Value::Func(_)) => Ordering::Equal,
             (Value::Func(_), Value::Type(_)) => Ordering::Less,
             (Value::Type(_), Value::Func(_)) => Ordering::Greater,
@@ -1957,7 +2089,7 @@ impl Value {
             (Value::Char(a), Value::Char(b)) => a.cmp(b),
             (Value::Bool(a), Value::Bool(b)) => a.cmp(b),
             (Value::Null, Value::Null) => Ordering::Equal,
-            (Value::List { list: a, .. }, Value::List { list: b, .. }) => {
+            (Value::List(a), Value::List(b)) => {
                 let len_cmp = a.len().cmp(&b.len());
                 if len_cmp != Ordering::Equal {
                     return len_cmp;
@@ -1970,7 +2102,7 @@ impl Value {
                 }
                 Ordering::Equal
             },
-            (Value::Dict { dict: a, .. }, Value::Dict { dict: b, .. }) => {
+            (Value::Dict(a), Value::Dict(b)) => {
                 let mut entries_a: Vec<_> = a.iter().collect();
                 let mut entries_b: Vec<_> = b.iter().collect();
                 entries_a.sort_by(|(k1, _), (k2, _)| k1.0.total_strict_cmp(&k2.0));
@@ -2002,10 +2134,10 @@ impl Value {
             (_, Value::String(_)) => Ordering::Greater,
             (Value::Char(_), _) => Ordering::Less,
             (_, Value::Char(_)) => Ordering::Greater,
-            (Value::List { .. }, _) => Ordering::Less,
-            (_, Value::List { .. }) => Ordering::Greater,
-            (Value::Dict { .. }, _) => Ordering::Less,
-            (_, Value::Dict { .. }) => Ordering::Greater,
+            (Value::List(_), _) => Ordering::Less,
+            (_, Value::List(_)) => Ordering::Greater,
+            (Value::Dict(_), _) => Ordering::Less,
+            (_, Value::Dict(_)) => Ordering::Greater,
             (Value::Func(_), Value::Func(_)) => Ordering::Equal,
             (Value::Func(_), Value::Type(_)) => Ordering::Less,
             (Value::Type(_), Value::Func(_)) => Ordering::Greater,
@@ -2030,7 +2162,7 @@ impl Value {
             (Value::Bool(a), Value::Bool(b)) => a == b,
             (Value::String(a), Value::String(b)) => a == b,
             (Value::Char(a), Value::Char(b)) => a == b,
-            (Value::List { list: a, .. }, Value::List { list: b, .. }) => {
+            (Value::List(a), Value::List(b)) => {
                 if a.len() != b.len() {
                     return false;
                 }
@@ -2041,7 +2173,7 @@ impl Value {
                 }
                 true
             },
-            (Value::Dict { dict: a, .. }, Value::Dict { dict: b, .. }) => {
+            (Value::Dict(a), Value::Dict(b)) => {
                 if a.len() != b.len() {
                     return false;
                 }
@@ -2082,7 +2214,7 @@ impl Value {
             (Value::Bool(a), Value::Bool(b)) => a == b,
             (Value::String(a), Value::String(b)) => a == b,
             (Value::Char(a), Value::Char(b)) => a == b,
-            (Value::List { list: a, .. }, Value::List { list: b, .. }) => {
+            (Value::List(a), Value::List(b)) => {
                 if a.len() != b.len() {
                     return false;
                 }
@@ -2093,7 +2225,7 @@ impl Value {
                 }
                 true
             },
-            (Value::Dict { dict: a, .. }, Value::Dict { dict: b, .. }) => {
+            (Value::Dict(a), Value::Dict(b)) => {
                 if a.len() != b.len() {
                     return false;
                 }
@@ -2158,7 +2290,7 @@ impl Value {
             },
             Value::String(value) => format!("{indent}\"{value}\""),
             Value::Char(value) => format!("{indent}c'{value}'"),
-            Value::List { list: values, .. } => {
+            Value::List(values) => {
                 let strings: Vec<String> = values.iter().map(|v| v.pretty_print_inner(idt + 1, true)).collect();
                 if strings.is_empty() {
                     format!("{indent}[]")
@@ -2166,7 +2298,7 @@ impl Value {
                     format!("{indent}[\n{}\n{indent}]", strings.join(",\n"))
                 }
             }
-            Value::Dict { dict: values, .. } => {
+            Value::Dict(values) => {
                 let indentp1 = "\t".repeat(idt + 1);
                 let strings: Vec<String> = values
                     .iter()
@@ -2198,11 +2330,11 @@ impl Value {
             Value::Float(value) => format!("{:.?}", value),
             Value::String(value) => value.to_string(),
             Value::Char(value) => value.to_string(),
-            Value::List { list: values, .. } => {
+            Value::List(values) => {
                 let strings: Vec<String> = values.iter().map(|v| v.display()).collect();
                 format!("[{}]", strings.join(", "))
             }
-            Value::Dict { dict: values, .. } => {
+            Value::Dict(values) => {
                 let strings: Vec<String> = values.iter().map(|(k, v)| format!("{}: {}", k.0.display(), v.display())).collect();
                 format!("{{{}}}", strings.join(", "))
             }
@@ -2215,11 +2347,11 @@ impl Value {
     /// inside a list or dictionary keep their quotes. Backs `list.fmt`.
     pub fn display_raw(&self) -> String {
         match self {
-            Value::List { list: arr, .. } => {
+            Value::List(arr) => {
                 let strings: Vec<String> = arr.iter().map(|v| v.repr().to_string()).collect();
                 format!("[{}]", strings.join(", "))
             },
-            Value::Dict { dict: values, .. } => {
+            Value::Dict(values) => {
                 let strings: Vec<String> = values.iter().map(|(k, v)| format!("{}: {}", k.0.repr(), v.repr())).collect();
                 format!("{{{}}}", strings.join(", "))
             }

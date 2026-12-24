@@ -217,14 +217,14 @@ pub fn ev_to_py(py: Python<'_>, value: formulas::Value) -> PyResult<Py<PyAny>> {
         formulas::Value::Char(c) => Ok(Py::new(py, Char { inner: c })?.into()),
         formulas::Value::Bool(b) => b.into_py_any(py),
         formulas::Value::Null => Ok(py.None()),
-        formulas::Value::List { list: l, .. } => {
+        formulas::Value::List(l) => {
             let py_list = PyList::empty(py);
             for item in l.iter() {
                 py_list.append(ev_to_py(py, item.clone())?)?;
             }
             Ok(py_list.into())
         }
-        formulas::Value::Dict { dict: d, .. } => {
+        formulas::Value::Dict(d) => {
             let py_dict = PyDict::new(py);
             for (k, v) in d.iter() {
                 let k = ev_to_py(py, k.0.clone())?;

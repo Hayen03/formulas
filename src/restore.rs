@@ -115,14 +115,14 @@ impl Engine {
         // Restoring is work done for the formula: bound it like the rest.
         self.charge_steps(1)?;
         let restored = match value {
-            Value::List { list, .. } => {
+            Value::List(list) => {
                 let mut items = self.try_vec(list.len())?;
                 for item in list.iter() {
                     items.push(self.restore_cached(item, cache)?);
                 }
                 Value::list(items.into())
             }
-            Value::Dict { dict, .. } => {
+            Value::Dict(dict) => {
                 let mut entries = self.try_map(dict.len())?;
                 for (key, item) in dict.iter() {
                     let restored_key = self.restore_cached(&key.0, cache)?;

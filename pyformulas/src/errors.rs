@@ -84,7 +84,7 @@ fn build(py: Python<'_>, error: &formulas::Error) -> PyResult<PyErr> {
     let value = exception.value(py);
 
     // `to_dict` already describes the error the way formulas see it in `try`.
-    let formulas::Value::Dict { dict, .. } = error.to_dict() else {
+    let formulas::Value::Dict(dict) = error.to_dict() else {
         unreachable!("Error::to_dict returns a dictionary");
     };
     let field = |name: &str| {

@@ -7,7 +7,7 @@ use crate::env::Env;
 use crate::err::{ArgumentCount, Error, Message, Result, ResultContext, bail, error};
 use crate::func::Function;
 use crate::utils::{compare_values, expect_arity, expect_arity_between, full_formula, get_path, has_path, indexof_object, indexof_str, minmax, mul_values, normalize_index, pop_values, power_values, python_round, range_values, shuffle, sum_values, try_i64_to_f64, zip_arrays};
-use crate::values::{Dict, Key, List, Type, Value};
+use crate::values::{Dict, DictInner, Key, List, Type, Value};
 use indexmap::IndexMap;
 use rand::RngExt;
 use std::sync::LazyLock as Lazy;
@@ -218,7 +218,7 @@ pub fn zip(
     let mut args = Vec::new();
     for argument in arguments.iter() {
         match argument {
-            Value::List { list: values, .. } => args.push(values.clone()),
+            Value::List(values) => args.push(values.clone()),
             _ => bail!(Type, "zip requires lists as arguments"),
         }
     }
@@ -243,8 +243,8 @@ pub fn len(
 ) -> Result<Value> {
     expect_arity("len", arguments, 1)?;
     match &arguments[0] {
-        Value::List { list: values, .. } => Ok(Value::Int(values.len() as i64)),
-        Value::Dict { dict: entries, .. } => Ok(Value::Int(entries.len() as i64)),
+        Value::List(values) => Ok(Value::Int(values.len() as i64)),
+        Value::Dict(entries) => Ok(Value::Int(entries.len() as i64)),
         Value::String(value) => Ok(Value::Int(value.chars().count() as i64)),
         Value::Char(_) => Ok(Value::Int(1)),
         _ => bail!(Type, "len requires a list, dictionary, string, or character"),
@@ -280,14 +280,14 @@ pub fn fromentries(
 ) -> Result<Value> {
     expect_arity("fromentries", arguments, 1)?;
     match &arguments[0] {
-        Value::List { list: entries, .. } => {
+        Value::List(entries) => {
             if !formula.allow_alloc {
                 return Err(Error::Limit(LimitError::ForbiddenAllocation(Some("Attempted to use `fromentries` when allocations are not allowed"))));
             }
             let mut obj = IndexMap::new();
             for entry in entries.iter() {
                 match entry {
-                    Value::List { list: pair, .. } if pair.len() == 2 => {
+                    Value::List(pair) if pair.len() == 2 => {
                         let key = Key(pair[0].clone());
                         obj.insert(key, pair[1].clone());
                     }
@@ -348,7 +348,7 @@ pub fn eval(
     };
     let local_env = if arguments.len() == 2 {
         let mut map = IndexMap::new();
-        let Value::Dict { dict: obj, .. } = &arguments[1] else {
+        let Value::Dict(obj) = &arguments[1] else {
             bail!(Type, "eval requires a dictionary as its second argument")
         };
         for (key, value) in obj.iter() {
@@ -402,7 +402,7 @@ pub fn indexof(
 ) -> Result<Value> {
     expect_arity("indexof", arguments, 2)?;
     match &arguments[0] {
-        Value::List { .. } => array_indexof(arguments, formula, env),
+        Value::List(_) => array_indexof(arguments, formula, env),
         Value::String(haystack) => {
             let mut buffer = [0; 4];
             let Some(needle) = arguments[1].as_text(&mut buffer) else {
@@ -410,7 +410,7 @@ pub fn indexof(
             };
             Ok(indexof_str(haystack, needle))
         }
-        Value::Dict { dict: values, .. } => Ok(indexof_object(values, &arguments[1])),
+        Value::Dict(values) => Ok(indexof_object(values, &arguments[1])),
         value => bail!(Type,
             "indexof cannot search in {}: a list, string, or dictionary is required",
             value.diagnostic()
@@ -425,7 +425,7 @@ pub fn apply(
     env: &Env,
 ) -> Result<Value> {
     expect_arity("apply", arguments, 2)?;
-    let Value::List { list: values, .. } = &arguments[1] else {
+    let Value::List(values) = &arguments[1] else {
         bail!(Type, "apply requires a list as its second argument")
     };
     arguments[0].clone().call(values, formula, env)
@@ -1214,7 +1214,7 @@ pub fn array_sum(
 ) -> Result<Value> {
     expect_arity("sum", arguments, 1)?;
     match &arguments[0] {
-        Value::List { list: values, .. } => sum_values(values),
+        Value::List(values) => sum_values(values),
         _ => bail!(Type, "sum requires a list"),
     }
 }
@@ -1227,7 +1227,7 @@ pub fn array_mul(
 ) -> Result<Value> {
     expect_arity("mul", arguments, 1)?;
     match &arguments[0] {
-        Value::List { list: values, .. } => mul_values(values),
+        Value::List(values) => mul_values(values),
         _ => bail!(Type, "mul requires a list"),
     }
 }
@@ -1240,7 +1240,7 @@ pub fn array_indexof(
 ) -> Result<Value> {
     expect_arity("indexof", arguments, 2)?;
     match &arguments[0] {
-        Value::List { list: values, .. } => {
+        Value::List(values) => {
             let target = &arguments[1];
             for (i, value) in values.iter().enumerate() {
                 if value == target {
@@ -1261,7 +1261,7 @@ pub fn array_enum(
 ) -> Result<Value> {
     expect_arity("enum", arguments, 1)?;
     match &arguments[0] {
-        Value::List { list: values, .. } => {
+        Value::List(values) => {
             if !formula.allow_alloc {
                 return Err(Error::Limit(LimitError::ForbiddenAllocation(Some("Attempted to use `enum` when allocations are not allowed"))));
             }
@@ -1287,18 +1287,18 @@ pub fn array_flatten(
 ) -> Result<Value> {
     expect_arity("flatten", arguments, 1)?;
     match &arguments[0] {
-        Value::List { list: values, .. } => {
+        Value::List(values) => {
             if !formula.allow_alloc {
                 return Err(Error::Limit(LimitError::ForbiddenAllocation(Some("Attempted to use `flatten` when allocations are not allowed"))));
             }
             let size = values.iter().fold(0_usize, |size, value| match value {
-                Value::List { list: inner, .. } => size.saturating_add(inner.len()),
+                Value::List(inner) => size.saturating_add(inner.len()),
                 _ => size.saturating_add(1),
             });
             let mut flattened = formula.try_vec(size)?;
             for value in values.iter() {
                 match value {
-                    Value::List { list: inner, .. } => {
+                    Value::List(inner) => {
                         flattened.extend(inner.iter().cloned());
                     }
                     _ => flattened.push(value.clone()),
@@ -1317,7 +1317,7 @@ pub fn array_flat(
     _env: &Env,
 ) -> Result<Value> {
     expect_arity("flat", arguments, 1)?;
-    let Value::List { list: values, .. } = &arguments[0] else {
+    let Value::List(values) = &arguments[0] else {
         bail!(Type, "flat requires a list");
     };
     if !formula.allow_alloc {
@@ -1329,7 +1329,7 @@ pub fn array_flat(
     // every visited element, so the walk stops once the budget runs out.
     while let Some(items) = stack.last_mut() {
         match items.next() {
-            Some(Value::List { list: inner, .. }) => {
+            Some(Value::List(inner)) => {
                 formula.charge_items::<Value>(1)?;
                 stack.push(inner.iter());
             }
@@ -1353,7 +1353,7 @@ pub fn array_len(
 ) -> Result<Value> {
     expect_arity("len", arguments, 1)?;
     match &arguments[0] {
-        Value::List { list: values, .. } => Ok(Value::Int(values.len() as i64)),
+        Value::List(values) => Ok(Value::Int(values.len() as i64)),
         _ => bail!(Type, "len requires a list"),
     }
 }
@@ -1367,7 +1367,7 @@ pub fn array_unique(
 ) -> Result<Value> {
     expect_arity("unique", arguments, 1)?;
     match &arguments[0] {
-        Value::List { list: values, .. } => {
+        Value::List(values) => {
             if !formula.allow_alloc {
                 return Err(Error::Limit(LimitError::ForbiddenAllocation(Some("Attempted to use `unique` when allocations are not allowed"))));
             }
@@ -1391,7 +1391,7 @@ pub fn array_sort(
 ) -> Result<Value> {
     expect_arity("sort", arguments, 1)?;
     match &arguments[0] {
-        Value::List { list: values, .. } => {
+        Value::List(values) => {
             if !formula.allow_alloc {
                 return Err(Error::Limit(LimitError::ForbiddenAllocation(Some("Attempted to use `sort` when allocations are not allowed"))));
             }
@@ -1411,7 +1411,7 @@ fn keyed_values(
     env: &Env,
 ) -> Result<Vec<(Value, Value)>> {
     expect_arity(name, arguments, 2)?;
-    let Value::List { list: values, .. } = &arguments[0] else {
+    let Value::List(values) = &arguments[0] else {
         bail!(Type, "{name} requires a list");
     };
     if !arguments[1].is_callable() {
@@ -1578,7 +1578,7 @@ pub fn array_reverse(
 ) -> Result<Value> {
     expect_arity("reverse", arguments, 1)?;
     match &arguments[0] {
-        Value::List { list: values, .. } => {
+        Value::List(values) => {
             if !formula.allow_alloc {
                 return Err(Error::Limit(LimitError::ForbiddenAllocation(Some("Attempted to use `reverse` when allocations are not allowed"))));
             }
@@ -1601,7 +1601,7 @@ pub fn array_take(
 ) -> Result<Value> {
     expect_arity("take", arguments, 2)?;
     let values = match &arguments[0] {
-        Value::List { list: values, .. } => values,
+        Value::List(values) => values,
         _ => bail!(Type, "take requires a list as its first argument"),
     };
     let count = match &arguments[1] {
@@ -1630,7 +1630,7 @@ pub fn array_skip(
 ) -> Result<Value> {
     expect_arity("skip", arguments, 2)?;
     let values = match &arguments[0] {
-        Value::List { list: values, .. } => values,
+        Value::List(values) => values,
         _ => bail!(Type, "skip requires a list as its first argument"),
     };
     let count = match &arguments[1] {
@@ -1661,7 +1661,7 @@ pub fn array_slice(
 ) -> Result<Value> {
     expect_arity("slice", arguments, 3)?;
     let values = match &arguments[0] {
-        Value::List { list: values, .. } => values,
+        Value::List(values) => values,
         _ => bail!(Type, "slice requires a list as its first argument"),
     };
     let start = arguments[1].to_i64()?;
@@ -1702,7 +1702,7 @@ pub fn array_chunks(
 ) -> Result<Value> {
     expect_arity("chunks", arguments, 2)?;
     let values = match &arguments[0] {
-        Value::List { list: values, .. } => values,
+        Value::List(values) => values,
         _ => bail!(Type, "chunks requires a list as its first argument"),
     };
     let size = match &arguments[1] {
@@ -1736,7 +1736,7 @@ pub fn array_windows(
 ) -> Result<Value> {
     expect_arity("windows", arguments, 2)?;
     let values = match &arguments[0] {
-        Value::List { list: values, .. } => values,
+        Value::List(values) => values,
         _ => bail!(Type, "windows requires a list as its first argument"),
     };
     let size = match &arguments[1] {
@@ -1789,7 +1789,7 @@ fn array_quantify(
     env: &Env,
 ) -> Result<Value> {
     expect_arity_between(name, arguments.len(), 1, 2)?;
-    let Value::List { list: values, .. } = &arguments[0] else {
+    let Value::List(values) = &arguments[0] else {
         bail!(Type, "{name} requires a list");
     };
     let predicate = arguments.get(1);
@@ -1824,7 +1824,7 @@ pub fn array_join(
 ) -> Result<Value> {
     expect_arity("join", arguments, 2)?;
     let values = match &arguments[0] {
-        Value::List { list: values, .. } => values,
+        Value::List(values) => values,
         _ => bail!(Type, "join requires a list as its first argument"),
     };
     let mut buffer = [0; 4];
@@ -1861,7 +1861,7 @@ pub fn array_choice(
 ) -> Result<Value> {
     expect_arity("choice", arguments, 1)?;
     match &arguments[0] {
-        Value::List { list: values, .. } => {
+        Value::List(values) => {
             if values.is_empty() {
                 bail!(InvalidArgument, "choice requires a nonempty list")
             }
@@ -1885,7 +1885,7 @@ pub fn array_weighted(
 ) -> Result<Value> {
     expect_arity("weighted", arguments, 1)?;
     match &arguments[0] {
-        Value::List { list: values, .. } => {
+        Value::List(values) => {
             if values.is_empty() {
                 bail!(InvalidArgument, "weighted requires a nonempty list")
             }
@@ -1893,7 +1893,7 @@ pub fn array_weighted(
             let mut weighted_values = Vec::new();
             for value in values.iter() {
                 match value {
-                    Value::List { list: pair, .. } if pair.len() == 2 => {
+                    Value::List(pair) if pair.len() == 2 => {
                         let weight = pair[1].to_f64()?;
                         if weight.is_nan() || weight.is_infinite() {
                             bail!(InvalidArgument, "weighted requires finite weights")
@@ -1933,7 +1933,7 @@ pub fn array_shuffle(
 ) -> Result<Value> {
     expect_arity("shuffle", arguments, 1)?;
     let values = match &arguments[0] {
-        Value::List { list: values, .. } => values,
+        Value::List(values) => values,
         _ => bail!(Type, "shuffle requires a list as its first argument"),
     };
     if !formula.allow_alloc {
@@ -1951,7 +1951,7 @@ pub fn array_coalesce(
 ) -> Result<Value> {
     expect_arity("coalesce", arguments, 1)?;
     let values = match &arguments[0] {
-        Value::List { list: values, .. } => values,
+        Value::List(values) => values,
         _ => bail!(Type, "coalesce requires a list as its first argument"),
     };
     for value in values.iter() {
@@ -1971,7 +1971,7 @@ pub fn array_tryget(
 ) -> Result<Value> {
     expect_arity_between("tryget", arguments.len(), 2, 3)?;
     let values = match &arguments[0] {
-        Value::List { list: values, .. } => values,
+        Value::List(values) => values,
         _ => bail!(Type, "tryget requires a list as its first argument"),
     };
     let arguments = &arguments[1..];
@@ -2002,7 +2002,7 @@ pub fn array_pop(
 ) -> Result<Value> {
     expect_arity_between("pop", arguments.len(), 1, 2)?;
     let values = match &arguments[0] {
-        Value::List { list: values, .. } => values,
+        Value::List(values) => values,
         _ => bail!(Type, "pop requires a list as its first argument"),
     };
     let arguments = &arguments[1..];
@@ -2029,7 +2029,7 @@ pub fn array_remove(
 ) -> Result<Value> {
     expect_arity("remove", arguments, 2)?;
     let values = match &arguments[0] {
-        Value::List { list: values, .. } => values,
+        Value::List(values) => values,
         _ => bail!(Type, "remove requires a list as its first argument"),
     };
     let target = &arguments[1];
@@ -2059,7 +2059,7 @@ pub fn array_map(
     env: &Env,
 ) -> Result<Value> {
     expect_arity("map", arguments, 2)?;
-    let Value::List { list: values, .. } = &arguments[0] else {
+    let Value::List(values) = &arguments[0] else {
         bail!(Type, "map requires a list as its first argument")
     };
     let function = arguments[1].clone();
@@ -2085,7 +2085,7 @@ pub fn array_filter(
     env: &Env,
 ) -> Result<Value> {
     expect_arity("filter", arguments, 2)?;
-    let Value::List { list: values, .. } = &arguments[0] else {
+    let Value::List(values) = &arguments[0] else {
         bail!(Type, "filter requires a list as its first argument")
     };
     let function = arguments[1].clone();
@@ -2118,7 +2118,7 @@ pub fn array_drop(
 ) -> Result<Value> {
     expect_arity("drop", arguments, 2)?;
     let values = match &arguments[0] {
-        Value::List { list: values, .. } => values,
+        Value::List(values) => values,
         _ => bail!(Type, "drop requires a list as its first argument"),
     };
     let count = match &arguments[1] {
@@ -2152,7 +2152,7 @@ pub fn array_cumul(
     env: &Env,
 ) -> Result<Value> {
     expect_arity_between("cumul", arguments.len(), 2, 3)?;
-    let Value::List { list: values, .. } = &arguments[0] else {
+    let Value::List(values) = &arguments[0] else {
         bail!(Type, "cumul requires a list as its first argument")
     };
     let function = arguments[1].clone();
@@ -2189,7 +2189,7 @@ pub fn array_reduce(
     env: &Env,
 ) -> Result<Value> {
     expect_arity_between("reduce", arguments.len(), 2, 3)?;
-    let Value::List { list: values, .. } = &arguments[0] else {
+    let Value::List(values) = &arguments[0] else {
         bail!(Type, "reduce requires a list as its first argument")
     };
     let function = arguments[1].clone();
@@ -2219,7 +2219,7 @@ pub fn array_apply(
     env: &Env,
 ) -> Result<Value> {
     expect_arity("apply", arguments, 2)?;
-    let Value::List { list: values, .. } = &arguments[0] else {
+    let Value::List(values) = &arguments[0] else {
         bail!(Type, "apply requires a list as its receiver")
     };
     arguments[1].clone().call(values, formula, env)
@@ -2233,7 +2233,7 @@ pub fn array_find(
     env: &Env,
 ) -> Result<Value> {
     expect_arity_between("find", arguments.len(), 2, 3)?;
-    let Value::List { list: values, .. } = &arguments[0] else {
+    let Value::List(values) = &arguments[0] else {
         bail!(Type, "find requires a list as its first argument")
     };
     let function = arguments[1].clone();
@@ -2262,11 +2262,11 @@ pub fn array_fmt(
     env: &Env,
 ) -> Result<Value> {
     expect_arity_between("fmt", arguments.len(), 1, 2)?;
-    let Value::List { list: values, .. } = &arguments[0] else {
+    let Value::List(values) = &arguments[0] else {
         bail!(Type, "fmt requires a list as its first argument")
     };
     let env_dict = match arguments.get(1) {
-        Some(Value::Dict { dict: d, .. }) => {
+        Some(Value::Dict(d)) => {
             let mut dict = IndexMap::new();
             for (k, v) in d.iter() {
                 match &k.0 {
@@ -2316,7 +2316,7 @@ pub fn array_max(
     _env: &Env,
 ) -> Result<Value> {
     expect_arity("max", arguments, 1)?;
-    let Value::List { list: values, .. } = &arguments[0] else {
+    let Value::List(values) = &arguments[0] else {
         bail!(Type, "max requires a list as its first argument")
     };
     if values.is_empty() {
@@ -2340,7 +2340,7 @@ pub fn array_min(
     _env: &Env,
 ) -> Result<Value> {
     expect_arity("min", arguments, 1)?;
-    let Value::List { list: values, .. } = &arguments[0] else {
+    let Value::List(values) = &arguments[0] else {
         bail!(Type, "min requires a list as its first argument")
     };
     if values.is_empty() {
@@ -2383,7 +2383,7 @@ fn object_argument<'a>(
     arguments: &'a [Value],
 ) -> Result<&'a Dict> {
     match arguments.first() {
-        Some(Value::Dict { dict: values, .. }) => Ok(values),
+        Some(Value::Dict(values)) => Ok(values),
         _ => bail!(Type, "{name} requires a dictionary as its first argument"),
     }
 }
@@ -2554,9 +2554,9 @@ pub fn object_remove(
     if !_formula.allow_alloc {
         return Err(Error::Limit(LimitError::ForbiddenAllocation(Some("Attempted to use `remove` when allocations are not allowed"))));
     }
-    let mut result = values.clone();
+    let mut result = DictInner::clone(values);
     Arc::make_mut(&mut result).shift_remove(&key);
-    Ok(Value::dict(result))
+    Ok(Value::dict(result.into()))
 }
 
 /// `dict.map(f)`: a dictionary with the same keys, each value `v` of key `k` replaced by
@@ -3039,7 +3039,7 @@ pub fn string_fmt(arguments: &[Value], formula: &mut Engine, env: &Env) -> Resul
     };
     let local_env = match arguments.get(1) {
         None => Env::new().with_parent(env),
-        Some(Value::Dict { dict: obj, .. }) => {
+        Some(Value::Dict(obj)) => {
             let mut map = IndexMap::new();
             for (k, v) in obj.iter() {
                 match &k.0 {

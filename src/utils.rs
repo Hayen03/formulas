@@ -4,7 +4,7 @@ use rand::{Rng, RngExt};
 use std::cmp::Ordering;
 use std::sync::Arc;
 
-use crate::{engine::Engine, err::{ArgumentCount, Error, Result, ResultContext, bail, error}, expr::Expr, func::{Closure, UserFunction, Function}, parser::{BinaryOperator, Parser, Tokenizer, compile_expr, is_reserved_binding}, values::{Key, List, Type, Value}};
+use crate::{engine::Engine, err::{ArgumentCount, Error, Result, ResultContext, bail, error}, expr::Expr, func::{Closure, UserFunction, Function}, parser::{BinaryOperator, Parser, Tokenizer, compile_expr, is_reserved_binding}, values::{Key, List, ListInner, Type, Value}};
 
 /// Returns whether `s` is a valid variable name: non-empty, made of letters, digits and
 /// `_`, starting with a non-digit, and outside the reserved words
@@ -42,11 +42,11 @@ pub(crate) fn text_size_bound(value: &Value, limit: usize) -> usize {
         };
         let own = match value {
             Value::String(text) => text.len().saturating_add(2),
-            Value::List { list: values, .. } => {
+            Value::List(values) => {
                 stack.push(Box::new(values.iter()));
                 values.len().saturating_mul(2).saturating_add(2)
             }
-            Value::Dict { dict: entries, .. } => {
+            Value::Dict(entries) => {
                 stack.push(Box::new(entries.iter().flat_map(|(key, value)| [&key.0, value])));
                 entries.len().saturating_mul(4).saturating_add(2)
             }
@@ -331,14 +331,14 @@ pub(crate) fn get_path(obj: &Value, path: &[&str], default: Option<Value>) -> Re
         return Ok(obj.clone());
     }
     match (obj, path[0].parse::<usize>()) {
-        (Value::List { list: values, .. }, Ok(index)) => {
+        (Value::List(values), Ok(index)) => {
             if let Some(value) = values.get(index) {
                 get_path(value, &path[1..], default)
             } else {
                 default.ok_or_else(|| Error::Lookup(LookupError::IndexOutOfBounds { index: index as i128, length: values.len() }))
             }
         }
-        (Value::Dict { dict: values, .. }, Err(_)) => {
+        (Value::Dict(values), Err(_)) => {
             let key = Key(Value::String(path[0].into())); 
             if let Some(value) = values.get(&key) {
                 get_path(value, &path[1..], default)
@@ -359,10 +359,10 @@ pub(crate) fn has_path(obj: &Value, path: &[&str]) -> bool {
         return true;
     }
     match (obj, path[0].parse::<usize>()) {
-        (Value::List { list: values, .. }, Ok(index)) => values
+        (Value::List(values), Ok(index)) => values
             .get(index)
             .is_some_and(|value| has_path(value, &path[1..])),
-        (Value::Dict { dict: values, .. }, Err(_)) => values
+        (Value::Dict(values), Err(_)) => values
             .get(&Key(Value::String(path[0].into())))
             .is_some_and(|value| has_path(value, &path[1..])),
         _ => false,
@@ -667,23 +667,23 @@ pub(crate) fn fmt_call(parts: Vec<Value>) -> Expr {
 /// Turns an iterable value into the rows bound to a comprehension's targets.
 pub(crate) fn comprehension_rows(iterable: Value, target_count: usize) -> Result<Vec<List>> {
     match (iterable, target_count) {
-        (Value::List { list: values, .. }, 1) => Ok(values.iter().map(|value| List::from([value.clone()])).collect::<Vec<List>>()),
-        (Value::List { list: values, .. }, _) => values
+        (Value::List(values), 1) => Ok(values.iter().map(|value| List::from([value.clone()])).collect::<Vec<List>>()),
+        (Value::List(values), _) => values
             .iter()
             .map(|value| match value {
-                Value::List { list: row, .. } => Ok(row.clone()),
+                Value::List(row) => Ok(row.clone()),
                 _ => bail!(Type, "List unpacking requires nested lists"),
             })
             .collect(),
-        (Value::Dict { dict: values, .. }, 1) => Ok(values
+        (Value::Dict(values), 1) => Ok(values
             .keys()
             .map(|key| List::from([key.0.clone()]))
             .collect::<Vec<List>>()),
-        (Value::Dict { dict: values, .. }, 2) => Ok(values
+        (Value::Dict(values), 2) => Ok(values
             .iter()
             .map(|(key, value)| List::from([key.0.clone(), value.clone()]))
             .collect::<Vec<List>>()),
-        (Value::Dict { .. }, expected) => bail!(InvalidArgument,
+        (Value::Dict(_), expected) => bail!(InvalidArgument,
             "A dictionary can be iterated with one variable (key) or two variables (key, value), not {expected}"
         ),
         (Value::String(value), 1) => Ok(value
@@ -783,7 +783,7 @@ pub(crate) fn slice_value(
         bail!(InvalidArgument, "A slice step cannot be zero");
     }
     let length = match value {
-        Value::List { list, .. } => list.len(),
+        Value::List(list) => list.len(),
         // ASCII text has one byte per character, which saves counting them.
         Value::String(text) if text.is_ascii() => text.len(),
         Value::String(text) => text.chars().count(),
@@ -821,7 +821,7 @@ pub(crate) fn slice_value(
     }
     if count == 0 {
         return Ok(match value {
-            Value::List { .. } => Value::List { list: List::from([]), unresolved: false },
+            Value::List(_) => Value::List(List::with_flag(ListInner::from([]), false)),
             _ => Value::String("".into()),
         });
     }
@@ -830,8 +830,8 @@ pub(crate) fn slice_value(
     let stride = stride.min(usize::MAX as u128) as usize;
 
     Ok(match value {
-        Value::List { list, unresolved } => {
-            let items: List = if step == 1 {
+        Value::List(list) => {
+            let items: ListInner = if step == 1 {
                 list[first..first + count].into()
             } else if reverse {
                 list[..=first].iter().rev().step_by(stride).take(count).cloned().collect()
@@ -839,7 +839,7 @@ pub(crate) fn slice_value(
                 list[first..].iter().step_by(stride).take(count).cloned().collect()
             };
             // A part of a resolved list is resolved.
-            if *unresolved { Value::list(items) } else { Value::List { list: items, unresolved: false } }
+            if list.is_resolved() { Value::List(List::with_flag(items, false)) } else { Value::list(items.into()) }
         }
         Value::String(text) if text.is_ascii() => {
             let bytes = text.as_bytes();
@@ -1210,7 +1210,7 @@ pub(crate) fn compare_values(left: &Value, right: &Value) -> Result<Ordering> {
 /// Formula membership, `in`.
 pub(crate) fn contains_value(container: &Value, needle: &Value) -> Result<bool> {
     match container {
-        Value::List { list: values, .. } => Ok(values.iter().any(|value| values_equal(value, needle))),
+        Value::List(values) => Ok(values.iter().any(|value| values_equal(value, needle))),
         Value::String(value) => match needle {
             Value::String(needle) => Ok(value.contains(needle.as_ref())),
             Value::Char(needle) => Ok(value.contains(*needle)),
@@ -1220,7 +1220,7 @@ pub(crate) fn contains_value(container: &Value, needle: &Value) -> Result<bool> 
                 container.diagnostic()
             ),
         },
-        Value::Dict { dict: values, .. } => {
+        Value::Dict(values) => {
             Ok(values.contains_key(&Key(needle.clone())))
         },
         _ => bail!(Type,

@@ -173,7 +173,7 @@ pub fn from_parts(
     _env: &Env,
 ) -> Result<Value> {
     expect_arity("time::from_parts", arguments, 1)?;
-    let Value::Dict { dict: entries, .. } = &arguments[0] else {
+    let Value::Dict(entries) = &arguments[0] else {
         bail!(Type, "time::from_parts requires a dictionary, got {}", arguments[0].diagnostic());
     };
     let mut parts = PARTS.map(|(_, default)| default);

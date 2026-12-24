@@ -120,7 +120,7 @@ pub(crate) mod tracking;
 
 pub use utils::{split_fmt_str, validate_formula_syntax, has_formula_substitution, parse_next, full_formula, fully_wrapped_formula, is_identifier, value_or_formula};
 pub use func::{UserFunction, Closure, Function, FunctionSerializer, BuiltinFn};
-pub use values::{Key, Value, Type, List, Dict, ValueSerializer, DictSerializer};
+pub use values::{Key, Value, Type, List, ListInner, Dict, DictInner, ValueSerializer, DictSerializer};
 pub use parser::{UnaryOperator, BinaryOperator, Token, Tokenizer, Parser, is_reserved_binding, compile_expr, compile_fmt};
 pub use expr::{Index, Expr, Comprehension, ExprSerializer};
 pub use env::{BindingPattern, Env, EnvIterator};

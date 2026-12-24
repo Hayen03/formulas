@@ -368,7 +368,7 @@ fn serialized_objects_restore_as_they_enter_evaluation() {
     let json = serde_json::to_string(&value).unwrap();
     let loaded: Value = serde_json::from_str(&json).unwrap();
     assert!(!loaded.is_resolved());
-    let Value::List { list: items, .. } = &loaded else { panic!("expected a list") };
+    let Value::List(items) = &loaded else { panic!("expected a list") };
     let Value::Obj(first) = &items[0] else { panic!("expected an object") };
     assert!(!first.is_resolved());
     assert!(first.cast::<Point>().is_err());

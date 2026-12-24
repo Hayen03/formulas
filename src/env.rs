@@ -769,7 +769,7 @@ impl BindingPattern {
     /// A type error when `value` is not a list. [`Error::InvalidArgument`] when the pattern has
     /// more than one rest capture, or the list has the wrong length.
     pub(crate) fn list_extra(&self, patterns: &[BindingPattern], value: &Value) -> Result<usize> {
-        let Value::List { list: values, .. } = value else {
+        let Value::List(values) = value else {
             bail!(Type,
                 "Pattern {self} requires a list, got {}",
                 value.diagnostic()
@@ -811,7 +811,7 @@ impl BindingPattern {
             }
             Self::List(patterns) => {
                 let extra = self.list_extra(patterns, &value)?;
-                let Value::List { list: values, .. } = &value else {
+                let Value::List(values) = &value else {
                     unreachable!("list_extra accepts only lists")
                 };
                 let required = values.len() - extra;
