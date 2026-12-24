@@ -133,6 +133,38 @@ engine.eval("advantage(3, max(1, 7))")
 - An exception raised by the function ends the evaluation, and `eval` or `fmt` raises that same exception again: a `ZeroDivisionError` stays a `ZeroDivisionError`. On Python 3.11 and later, a note on the exception says where in the formula it happened. A formula's `try` catches it, with the kind `"Host"`.
 - Wrapped functions don't count against `max_steps` or `max_mem`.
 
+## Python classes
+
+To make a Python class a formula type, register it with `engine.register(cls, name=None)`. Formulas call it to construct instances, and its instances pass through formulas whole:
+
+```python
+from dataclasses import dataclass
+
+@dataclass(frozen=True)
+class Point:
+    x: int
+    y: int
+
+    def __add__(self, other):
+        return Point(self.x + other.x, self.y + other.y)
+
+    @classmethod
+    def origin(cls):
+        return cls(0, 0)
+
+engine = Engine()
+engine.register(Point)
+engine.eval("Point(1, 2) + Point.origin()")  # Point(x=1, y=2)
+```
+
+- `name` defaults to `cls.__name__`. It must be an identifier, and not a keyword or a built-in type name.
+- Operators call the dunder methods: `+` calls `__add__`, then the other operand's `__radd__` when that returns `NotImplemented`. `x in obj` calls `__contains__`, `obj[i]` and slices call `__getitem__`, and `if obj` calls `__bool__`.
+- `obj.name` reads a public attribute; a method becomes a function. Attributes starting with `_` stay hidden from formulas. Public classmethods and staticmethods are members of the type: `Point.origin()`.
+- `int(obj)`, `str(obj)` and the other built-in types call the Python type of the same name.
+- Equality, dictionary keys and sorting use `__eq__`, `__hash__` and `__lt__`. Objects Python can't hash are compared by identity.
+- Every engine recognizes the instances of a registered class, but only the engines that registered it can construct them.
+- Instances run Python code, so they allocate even when `allow_alloc` is `False`.
+
 ## Errors
 
 Formula errors raise `FormulaError`, or one of its subclasses:
@@ -173,8 +205,11 @@ except FormulaError as error:
 | dictionary | `dict` |
 | function | `Function` |
 | type (`int`, `str`, ...) | `Type` |
+| object of a registered class | that object |
+| object of a Rust type | `Object` |
 
 - **Results are copies.** Changing a returned list or dict doesn't affect the engine.
 - **`Function`** values returned by a formula (`engine.eval("max")`) can't be called from Python, but they can be passed back into a formula: `engine.eval("f(1, 2)", f=f)`.
 - **`Type`** values compare equal to the matching `Type` constant (`Type.INT`, `Type.FLOAT`, `Type.STRING`, `Type.BOOL`, `Type.NULL`, `Type.LIST`, `Type.DICT`, `Type.FUNC`, `Type.TYPE`) and to the matching Python type: `engine.eval("int") == int` is `True`.
+- **Instances of a registered class** (see [Python classes](#python-classes)) come back as the same objects.
 - **Other Python objects** raise `TypeError: Unsupported type`.

@@ -1,4 +1,6 @@
-use pyo3::{prelude::*, types::PyDict};
+use std::sync::Arc;
+
+use pyo3::{exceptions::PyValueError, prelude::*, types::{PyDict, PyType}};
 use typed_arena::Arena;
 
 use crate::{env::Env, errors::to_py_err, expr::Expr, values::ev_to_py};
@@ -49,6 +51,34 @@ impl Engine {
             inner = inner.with_allow_alloc(allow_alloc);
         }
         Ok(Self { inner })
+    }
+
+    /// `register(cls, name=None)`: makes the Python class `cls` a formula type, named `name`
+    /// or `cls.__name__`. Formulas call it to construct instances, and its public
+    /// classmethods and staticmethods are members of the type.
+    #[pyo3(signature = (cls, name=None))]
+    pub fn register(&mut self, py: Python<'_>, cls: &Bound<'_, PyType>, name: Option<String>) -> PyResult<()> {
+        let name: Arc<str> = match name {
+            Some(name) => name.into(),
+            None => cls.name()?.to_string().into(),
+        };
+        if !formulas::is_identifier(&name) || name.as_ref() == "args" {
+            return Err(PyValueError::new_err(format!("`{name}` cannot name a formula type: it must be an identifier, and not a keyword or a built-in type")));
+        }
+        let (constructor, resolver, static_methods) = crate::objects::class_type(py, cls, &name)?;
+        // `register_runtime` takes the engine by value: lend it a placeholder meanwhile.
+        let engine = std::mem::replace(&mut self.inner, formulas::Engine::new(None));
+        match engine.register_runtime(name.clone(), constructor, resolver, Arc::default(), static_methods) {
+            Ok(engine) => {
+                self.inner = engine;
+                crate::objects::remember(cls, name);
+                Ok(())
+            }
+            Err(engine) => {
+                self.inner = engine;
+                Err(PyValueError::new_err(format!("A type named `{name}` is already registered")))
+            }
+        }
     }
 
     /// `eval(expr, env=None, **vars)`: `expr` is a `str` or a compiled `Expr`;

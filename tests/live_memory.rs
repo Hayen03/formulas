@@ -4,7 +4,7 @@
 //! affects the whole test binary: the unit tests check the cumulative accounting used
 //! when no tracker is installed.
 
-use formulas::{Env, Error, Value, Engine, TrackingAllocator};
+use formulas::{LimitError, Env, Error, Value, Engine, TrackingAllocator};
 
 #[global_allocator]
 static ALLOCATOR: TrackingAllocator = TrackingAllocator::system();
@@ -29,11 +29,11 @@ fn live_values_still_count() {
     let mut engine = Engine::new(Some(1)).with_max_alloc(4 * MIB);
     // One list that is too large on its own is refused before it is allocated...
     let error = engine.evaluate("range(1000000)", &env).unwrap_err();
-    assert!(matches!(error.without_context(), Error::AllocationLimit { .. }), "{error:#}");
+    assert!(matches!(error.without_context(), Error::Limit(LimitError::Memory { .. })), "{error:#}");
     // ...and so are lists that fit one by one (about 2.4 MB each) but are all kept
     // alive together.
     let error = engine
         .evaluate("[range(100000), range(100000), range(100000), range(100000)]", &env)
         .unwrap_err();
-    assert!(matches!(error.without_context(), Error::AllocationLimit { .. }), "{error:#}");
+    assert!(matches!(error.without_context(), Error::Limit(LimitError::Memory { .. })), "{error:#}");
 }

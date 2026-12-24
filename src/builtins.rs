@@ -1,3 +1,4 @@
+use crate::err::{ArithmeticError, LimitError};
 use std::{cmp::Ordering, sync::Arc};
 
 use crate::engine::Engine;
@@ -5,7 +6,7 @@ use crate::env::Env;
 use crate::err::{ArgumentCount, Error, Message, Result, ResultContext, bail, error};
 use crate::func::Function;
 use crate::utils::{compare_values, expect_arity, expect_arity_between, full_formula, get_path, has_path, indexof_object, indexof_str, minmax, mul_values, normalize_index, pop_values, power_values, python_round, range_values, shuffle, sum_values, try_i64_to_f64, zip_arrays};
-use crate::values::{Key, Type, Value};
+use crate::values::{Dict, Key, List, Type, Value};
 use indexmap::IndexMap;
 use rand::RngExt;
 use std::sync::LazyLock as Lazy;
@@ -135,7 +136,7 @@ pub fn dice(
     for _ in 0..number {
         total = total
             .checked_add(formula.rng.random_range(1..=sides))
-            .ok_or_else(|| error!(Overflow, "Numeric overflow while rolling dice"))?;
+            .ok_or_else(|| error!(ArithmeticError::Overflow, "Numeric overflow while rolling dice"))?;
     }
     Ok(Value::Int(total))
 }
@@ -161,7 +162,7 @@ fn approximate_dice_sum(number: i64, sides: i64, formula: &mut Engine) -> Result
     let total = (mean + deviation * normal).round().clamp(n, n * s);
     // i64::MAX as f64 rounds up to 2^63, which no i64 can hold.
     if !(total < i64::MAX as f64) {
-        bail!(Overflow, "Numeric overflow while rolling dice");
+        bail!(ArithmeticError::Overflow, "Numeric overflow while rolling dice");
     }
     Ok(total as i64)
 }
@@ -208,7 +209,7 @@ pub fn zip(
     let mut args = Vec::new();
     for argument in arguments.iter() {
         match argument {
-            Value::List(values) => args.push(values.clone()),
+            Value::List { list: values, .. } => args.push(values.clone()),
             _ => bail!(Type, "zip requires lists as arguments"),
         }
     }
@@ -216,7 +217,7 @@ pub fn zip(
         bail!(Type, "zip requires at least one list");
     }
     if !formula.allow_alloc {
-        return Err(Error::ForbiddenAllocation(Some("Attempted to use `zip` when allocations are not allowed")));
+        return Err(Error::Limit(LimitError::ForbiddenAllocation(Some("Attempted to use `zip` when allocations are not allowed"))));
     }
     Ok(zip_arrays(&args))
 }
@@ -233,8 +234,8 @@ pub fn len(
 ) -> Result<Value> {
     expect_arity("len", arguments, 1)?;
     match &arguments[0] {
-        Value::List(values) => Ok(Value::Int(values.len() as i64)),
-        Value::Dict(entries) => Ok(Value::Int(entries.len() as i64)),
+        Value::List { list: values, .. } => Ok(Value::Int(values.len() as i64)),
+        Value::Dict { dict: entries, .. } => Ok(Value::Int(entries.len() as i64)),
         Value::String(value) => Ok(Value::Int(value.chars().count() as i64)),
         _ => bail!(Type, "len requires a list, dictionary, or string"),
     }
@@ -269,21 +270,21 @@ pub fn fromentries(
 ) -> Result<Value> {
     expect_arity("fromentries", arguments, 1)?;
     match &arguments[0] {
-        Value::List(entries) => {
+        Value::List { list: entries, .. } => {
             if !formula.allow_alloc {
-                return Err(Error::ForbiddenAllocation(Some("Attempted to use `fromentries` when allocations are not allowed")));
+                return Err(Error::Limit(LimitError::ForbiddenAllocation(Some("Attempted to use `fromentries` when allocations are not allowed"))));
             }
             let mut obj = IndexMap::new();
             for entry in entries.iter() {
                 match entry {
-                    Value::List(pair) if pair.len() == 2 => {
+                    Value::List { list: pair, .. } if pair.len() == 2 => {
                         let key = Key(pair[0].clone());
                         obj.insert(key, pair[1].clone());
                     }
                     _ => bail!(Type, "fromentries requires a list of pairs"),
                 }
             }
-            Ok(Value::Dict(Arc::from(obj)))
+            Ok(Value::dict(Dict::from(obj)))
         }
         _ => bail!(Type, "fromentries requires a list"),
     }
@@ -306,7 +307,7 @@ pub fn range(
     _env: &Env,
 ) -> Result<Value> {
     if !formula.allow_alloc {
-        return Err(Error::ForbiddenAllocation(Some("Attempted to use `range` when allocations are not allowed")));
+        return Err(Error::Limit(LimitError::ForbiddenAllocation(Some("Attempted to use `range` when allocations are not allowed"))));
     }
     range_values(&arguments.iter().collect::<Vec<_>>(), formula)
 }
@@ -328,7 +329,7 @@ pub fn eval(
 ) -> Result<Value> {
     expect_arity_between("eval", arguments.len(), 1, 2)?;
     if !formula.allow_alloc {
-        return Err(Error::ForbiddenAllocation(Some("Attempted to use `eval` when allocations are not allowed")));
+        return Err(Error::Limit(LimitError::ForbiddenAllocation(Some("Attempted to use `eval` when allocations are not allowed"))));
     }
     let expr = &arguments[0];
     let expression = match expr {
@@ -337,7 +338,7 @@ pub fn eval(
     };
     let local_env = if arguments.len() == 2 {
         let mut map = IndexMap::new();
-        let Value::Dict(obj) = &arguments[1] else {
+        let Value::Dict { dict: obj, .. } = &arguments[1] else {
             bail!(Type, "eval requires a dictionary as its second argument")
         };
         for (key, value) in obj.iter() {
@@ -391,14 +392,14 @@ pub fn indexof(
 ) -> Result<Value> {
     expect_arity("indexof", arguments, 2)?;
     match &arguments[0] {
-        Value::List(_) => array_indexof(arguments, formula, env),
+        Value::List { .. } => array_indexof(arguments, formula, env),
         Value::String(haystack) => {
             let Value::String(needle) = &arguments[1] else {
                 bail!(Type, "indexof requires a string to search for in a string")
             };
             Ok(indexof_str(haystack, needle))
         }
-        Value::Dict(values) => Ok(indexof_object(values, &arguments[1])),
+        Value::Dict { dict: values, .. } => Ok(indexof_object(values, &arguments[1])),
         value => bail!(Type,
             "indexof cannot search in {}: a list, string, or dictionary is required",
             value.diagnostic()
@@ -413,7 +414,7 @@ pub fn apply(
     env: &Env,
 ) -> Result<Value> {
     expect_arity("apply", arguments, 2)?;
-    let Value::List(values) = &arguments[1] else {
+    let Value::List { list: values, .. } = &arguments[1] else {
         bail!(Type, "apply requires a list as its second argument")
     };
     arguments[0].clone().call(values, formula, env)
@@ -543,7 +544,7 @@ pub fn genlist(
     for i in 0..n {
         list.push(f.clone().call(&[Value::Int(i as i64)], formula, env)?);
     }
-    Ok(Value::List(list.into()))
+    Ok(Value::list(list.into()))
 }
 
 /// `sin(x)`, or `x.sin()`: the sine of `x` radians, as a float.
@@ -1202,7 +1203,7 @@ pub fn array_sum(
 ) -> Result<Value> {
     expect_arity("sum", arguments, 1)?;
     match &arguments[0] {
-        Value::List(values) => sum_values(values),
+        Value::List { list: values, .. } => sum_values(values),
         _ => bail!(Type, "sum requires a list"),
     }
 }
@@ -1215,7 +1216,7 @@ pub fn array_mul(
 ) -> Result<Value> {
     expect_arity("mul", arguments, 1)?;
     match &arguments[0] {
-        Value::List(values) => mul_values(values),
+        Value::List { list: values, .. } => mul_values(values),
         _ => bail!(Type, "mul requires a list"),
     }
 }
@@ -1228,7 +1229,7 @@ pub fn array_indexof(
 ) -> Result<Value> {
     expect_arity("indexof", arguments, 2)?;
     match &arguments[0] {
-        Value::List(values) => {
+        Value::List { list: values, .. } => {
             let target = &arguments[1];
             for (i, value) in values.iter().enumerate() {
                 if value == target {
@@ -1249,18 +1250,18 @@ pub fn array_enum(
 ) -> Result<Value> {
     expect_arity("enum", arguments, 1)?;
     match &arguments[0] {
-        Value::List(values) => {
+        Value::List { list: values, .. } => {
             if !formula.allow_alloc {
-                return Err(Error::ForbiddenAllocation(Some("Attempted to use `enum` when allocations are not allowed")));
+                return Err(Error::Limit(LimitError::ForbiddenAllocation(Some("Attempted to use `enum` when allocations are not allowed"))));
             }
             let mut enumerated = Vec::new();
             for (i, value) in values.iter().enumerate() {
-                enumerated.push(Value::List(Arc::from(vec![
+                enumerated.push(Value::list(List::from(vec![
                     Value::Int(i as i64),
                     value.clone(),
                 ])));
             }
-            Ok(Value::List(Arc::from(enumerated)))
+            Ok(Value::list(List::from(enumerated)))
         }
         _ => bail!(Type, "enum requires a list"),
     }
@@ -1275,24 +1276,24 @@ pub fn array_flatten(
 ) -> Result<Value> {
     expect_arity("flatten", arguments, 1)?;
     match &arguments[0] {
-        Value::List(values) => {
+        Value::List { list: values, .. } => {
             if !formula.allow_alloc {
-                return Err(Error::ForbiddenAllocation(Some("Attempted to use `flatten` when allocations are not allowed")));
+                return Err(Error::Limit(LimitError::ForbiddenAllocation(Some("Attempted to use `flatten` when allocations are not allowed"))));
             }
             let size = values.iter().fold(0_usize, |size, value| match value {
-                Value::List(inner) => size.saturating_add(inner.len()),
+                Value::List { list: inner, .. } => size.saturating_add(inner.len()),
                 _ => size.saturating_add(1),
             });
             let mut flattened = formula.try_vec(size)?;
             for value in values.iter() {
                 match value {
-                    Value::List(inner) => {
+                    Value::List { list: inner, .. } => {
                         flattened.extend(inner.iter().cloned());
                     }
                     _ => flattened.push(value.clone()),
                 }
             }
-            Ok(Value::List(Arc::from(flattened)))
+            Ok(Value::list(List::from(flattened)))
         }
         _ => bail!(Type, "flatten requires a list"),
     }
@@ -1305,11 +1306,11 @@ pub fn array_flat(
     _env: &Env,
 ) -> Result<Value> {
     expect_arity("flat", arguments, 1)?;
-    let Value::List(values) = &arguments[0] else {
+    let Value::List { list: values, .. } = &arguments[0] else {
         bail!(Type, "flat requires a list");
     };
     if !formula.allow_alloc {
-        return Err(Error::ForbiddenAllocation(Some("Attempted to use `flat` when allocations are not allowed")));
+        return Err(Error::Limit(LimitError::ForbiddenAllocation(Some("Attempted to use `flat` when allocations are not allowed"))));
     }
     let mut flattened = Vec::new();
     let mut stack = vec![values.iter()];
@@ -1317,7 +1318,7 @@ pub fn array_flat(
     // every visited element, so the walk stops once the budget runs out.
     while let Some(items) = stack.last_mut() {
         match items.next() {
-            Some(Value::List(inner)) => {
+            Some(Value::List { list: inner, .. }) => {
                 formula.charge_items::<Value>(1)?;
                 stack.push(inner.iter());
             }
@@ -1330,7 +1331,7 @@ pub fn array_flat(
             }
         }
     }
-    Ok(Value::List(flattened.into()))
+    Ok(Value::list(flattened.into()))
 }
 
 /// `list.len()`: the number of elements.
@@ -1341,7 +1342,7 @@ pub fn array_len(
 ) -> Result<Value> {
     expect_arity("len", arguments, 1)?;
     match &arguments[0] {
-        Value::List(values) => Ok(Value::Int(values.len() as i64)),
+        Value::List { list: values, .. } => Ok(Value::Int(values.len() as i64)),
         _ => bail!(Type, "len requires a list"),
     }
 }
@@ -1355,9 +1356,9 @@ pub fn array_unique(
 ) -> Result<Value> {
     expect_arity("unique", arguments, 1)?;
     match &arguments[0] {
-        Value::List(values) => {
+        Value::List { list: values, .. } => {
             if !formula.allow_alloc {
-                return Err(Error::ForbiddenAllocation(Some("Attempted to use `unique` when allocations are not allowed")));
+                return Err(Error::Limit(LimitError::ForbiddenAllocation(Some("Attempted to use `unique` when allocations are not allowed"))));
             }
             let mut seen = Vec::new();
             for value in values.iter() {
@@ -1365,7 +1366,7 @@ pub fn array_unique(
                     seen.push(value.clone());
                 }
             }
-            Ok(Value::List(Arc::from(seen)))
+            Ok(Value::list(List::from(seen)))
         }
         _ => bail!(Type, "unique requires a list"),
     }
@@ -1379,13 +1380,13 @@ pub fn array_sort(
 ) -> Result<Value> {
     expect_arity("sort", arguments, 1)?;
     match &arguments[0] {
-        Value::List(values) => {
+        Value::List { list: values, .. } => {
             if !formula.allow_alloc {
-                return Err(Error::ForbiddenAllocation(Some("Attempted to use `sort` when allocations are not allowed")));
+                return Err(Error::Limit(LimitError::ForbiddenAllocation(Some("Attempted to use `sort` when allocations are not allowed"))));
             }
             let mut sorted = values.to_vec();
             sorted.sort_by(Value::total_cmp);
-            Ok(Value::List(Arc::from(sorted)))
+            Ok(Value::list(List::from(sorted)))
         }
         _ => bail!(Type, "sort requires a list"),
     }
@@ -1399,14 +1400,14 @@ fn keyed_values(
     env: &Env,
 ) -> Result<Vec<(Value, Value)>> {
     expect_arity(name, arguments, 2)?;
-    let Value::List(values) = &arguments[0] else {
+    let Value::List { list: values, .. } = &arguments[0] else {
         bail!(Type, "{name} requires a list");
     };
     if !arguments[1].is_callable() {
         bail!(Type, "{name} requires a key function");
     }
     if !formula.allow_alloc {
-        return Err(Error::ForbiddenAllocation(Some("Attempted to use `keyed_values` when allocations are not allowed")));
+        return Err(Error::Limit(LimitError::ForbiddenAllocation(Some("Attempted to use `keyed_values` when allocations are not allowed"))));
     }
     values
         .iter()
@@ -1454,14 +1455,14 @@ pub fn array_sort_by(
     env: &Env,
 ) -> Result<Value> {
     if !formula.allow_alloc {
-        return Err(Error::ForbiddenAllocation(Some("Attempted to use `sort_by` when allocations are not allowed")));
+        return Err(Error::Limit(LimitError::ForbiddenAllocation(Some("Attempted to use `sort_by` when allocations are not allowed"))));
     }
     let values = keyed_values("sortby", arguments, formula, env)?;
     for (key, _) in &values {
         compare_values(key, key)?;
     }
     let sorted = sort_keyed(values).context("Comparing sortby keys")?;
-    Ok(Value::List(
+    Ok(Value::list(
         sorted.into_iter().map(|(_, value)| value).collect(),
     ))
 }
@@ -1513,7 +1514,7 @@ pub fn array_extreme_by(
             mx = candidate;
         }
     }
-    Ok(Value::List(Arc::from(vec![mn.1, mx.1])))
+    Ok(Value::list(List::from(vec![mn.1, mx.1])))
 }
 
 /// `list.minby(key)`: the element with the smallest `key(element)`.
@@ -1542,7 +1543,7 @@ pub fn array_group_by(
     env: &Env,
 ) -> Result<Value> {
     if !formula.allow_alloc {
-        return Err(Error::ForbiddenAllocation(Some("Attempted to use `groupby` when allocations are not allowed")));
+        return Err(Error::Limit(LimitError::ForbiddenAllocation(Some("Attempted to use `groupby` when allocations are not allowed"))));
     }
     let values = keyed_values("groupby", arguments, formula, env)?;
     let mut groups: IndexMap<Key, Vec<Value>> = IndexMap::new();
@@ -1550,11 +1551,11 @@ pub fn array_group_by(
         let key = Key(key);
         groups.entry(key).or_default().push(value);
     }
-    Ok(Value::Dict(Arc::new(
+    Ok(Value::dict(Dict::from(
         groups
             .into_iter()
-            .map(|(key, values)| (key, Value::List(values.into())))
-            .collect(),
+            .map(|(key, values)| (key, Value::list(values.into())))
+            .collect::<IndexMap<_, _>>(),
     )))
 }
 
@@ -1566,13 +1567,13 @@ pub fn array_reverse(
 ) -> Result<Value> {
     expect_arity("reverse", arguments, 1)?;
     match &arguments[0] {
-        Value::List(values) => {
+        Value::List { list: values, .. } => {
             if !formula.allow_alloc {
-                return Err(Error::ForbiddenAllocation(Some("Attempted to use `reverse` when allocations are not allowed")));
+                return Err(Error::Limit(LimitError::ForbiddenAllocation(Some("Attempted to use `reverse` when allocations are not allowed"))));
             }
             let mut reversed = values.to_vec();
             reversed.reverse();
-            Ok(Value::List(Arc::from(reversed)))
+            Ok(Value::list(List::from(reversed)))
         }
         _ => bail!(Type, "reverse requires a list"),
     }
@@ -1589,7 +1590,7 @@ pub fn array_take(
 ) -> Result<Value> {
     expect_arity("take", arguments, 2)?;
     let values = match &arguments[0] {
-        Value::List(values) => values,
+        Value::List { list: values, .. } => values,
         _ => bail!(Type, "take requires a list as its first argument"),
     };
     let count = match &arguments[1] {
@@ -1600,9 +1601,9 @@ pub fn array_take(
         bail!(InvalidArgument, "take requires a nonnegative integer as its second argument")
     }
     if !formula.allow_alloc {
-        return Err(Error::ForbiddenAllocation(Some("Attempted to use `take` when allocations are not allowed")));
+        return Err(Error::Limit(LimitError::ForbiddenAllocation(Some("Attempted to use `take` when allocations are not allowed"))));
     }
-    Ok(Value::List(
+    Ok(Value::list(
         values.iter().take(count as usize).cloned().collect(),
     ))
 }
@@ -1618,7 +1619,7 @@ pub fn array_skip(
 ) -> Result<Value> {
     expect_arity("skip", arguments, 2)?;
     let values = match &arguments[0] {
-        Value::List(values) => values,
+        Value::List { list: values, .. } => values,
         _ => bail!(Type, "skip requires a list as its first argument"),
     };
     let count = match &arguments[1] {
@@ -1629,9 +1630,9 @@ pub fn array_skip(
         bail!(InvalidArgument, "skip requires a nonnegative integer as its second argument")
     }
     if !formula.allow_alloc {
-        return Err(Error::ForbiddenAllocation(Some("Attempted to use `skip` when allocations are not allowed")));
+        return Err(Error::Limit(LimitError::ForbiddenAllocation(Some("Attempted to use `skip` when allocations are not allowed"))));
     }
-    Ok(Value::List(
+    Ok(Value::list(
         values.iter().skip(count as usize).cloned().collect(),
     ))
 }
@@ -1649,7 +1650,7 @@ pub fn array_slice(
 ) -> Result<Value> {
     expect_arity("slice", arguments, 3)?;
     let values = match &arguments[0] {
-        Value::List(values) => values,
+        Value::List { list: values, .. } => values,
         _ => bail!(Type, "slice requires a list as its first argument"),
     };
     let start = arguments[1].to_i64()?;
@@ -1666,9 +1667,9 @@ pub fn array_slice(
         bail!(InvalidArgument, "slice requires a first argument less than or equal to the second")
     }
     if !formula.allow_alloc {
-        return Err(Error::ForbiddenAllocation(Some("Attempted to use `slice` when allocations are not allowed")));
+        return Err(Error::Limit(LimitError::ForbiddenAllocation(Some("Attempted to use `slice` when allocations are not allowed"))));
     }
-    Ok(Value::List(
+    Ok(Value::list(
         values
             .iter()
             .skip(start as usize)
@@ -1690,7 +1691,7 @@ pub fn array_chunks(
 ) -> Result<Value> {
     expect_arity("chunks", arguments, 2)?;
     let values = match &arguments[0] {
-        Value::List(values) => values,
+        Value::List { list: values, .. } => values,
         _ => bail!(Type, "chunks requires a list as its first argument"),
     };
     let size = match &arguments[1] {
@@ -1701,12 +1702,12 @@ pub fn array_chunks(
         bail!(InvalidArgument, "chunks requires a positive integer as its second argument")
     }
     if !formula.allow_alloc {
-        return Err(Error::ForbiddenAllocation(Some("Attempted to use `chunks` when allocations are not allowed")));
+        return Err(Error::Limit(LimitError::ForbiddenAllocation(Some("Attempted to use `chunks` when allocations are not allowed"))));
     }
-    Ok(Value::List(
+    Ok(Value::list(
         values
             .chunks(size as usize)
-            .map(|chunk| Value::List(Arc::from(chunk.to_vec())))
+            .map(|chunk| Value::list(List::from(chunk.to_vec())))
             .collect(),
     ))
 }
@@ -1724,7 +1725,7 @@ pub fn array_windows(
 ) -> Result<Value> {
     expect_arity("windows", arguments, 2)?;
     let values = match &arguments[0] {
-        Value::List(values) => values,
+        Value::List { list: values, .. } => values,
         _ => bail!(Type, "windows requires a list as its first argument"),
     };
     let size = match &arguments[1] {
@@ -1736,15 +1737,15 @@ pub fn array_windows(
     }
     let size = usize::try_from(size).unwrap_or(usize::MAX);
     if !formula.allow_alloc {
-        return Err(Error::ForbiddenAllocation(Some("Attempted to use `windows` when allocations are not allowed")));
+        return Err(Error::Limit(LimitError::ForbiddenAllocation(Some("Attempted to use `windows` when allocations are not allowed"))));
     }
     // Every window copies `size` values: the result grows with len × size.
     let count = (values.len() + 1).saturating_sub(size);
     formula.charge_items::<Value>(count.saturating_mul(size.saturating_add(1)))?;
-    Ok(Value::List(
+    Ok(Value::list(
         values
             .windows(size)
-            .map(|window| Value::List(Arc::from(window.to_vec())))
+            .map(|window| Value::list(List::from(window.to_vec())))
             .collect(),
     ))
 }
@@ -1777,7 +1778,7 @@ fn array_quantify(
     env: &Env,
 ) -> Result<Value> {
     expect_arity_between(name, arguments.len(), 1, 2)?;
-    let Value::List(values) = &arguments[0] else {
+    let Value::List { list: values, .. } = &arguments[0] else {
         bail!(Type, "{name} requires a list");
     };
     let predicate = arguments.get(1);
@@ -1812,7 +1813,7 @@ pub fn array_join(
 ) -> Result<Value> {
     expect_arity("join", arguments, 2)?;
     let values = match &arguments[0] {
-        Value::List(values) => values,
+        Value::List { list: values, .. } => values,
         _ => bail!(Type, "join requires a list as its first argument"),
     };
     let separator = match &arguments[1] {
@@ -1821,14 +1822,14 @@ pub fn array_join(
     };
     let mut size = separator.len().saturating_mul(values.len().saturating_sub(1));
     if !formula.allow_alloc {
-        return Err(Error::ForbiddenAllocation(Some("Attempted to use `join` when allocations are not allowed")));
+        return Err(Error::Limit(LimitError::ForbiddenAllocation(Some("Attempted to use `join` when allocations are not allowed"))));
     }
     for value in values.iter() {
         size = size.saturating_add(formula.charge_text(value)?);
     }
     formula.charge_alloc(separator.len().saturating_mul(values.len().saturating_sub(1)))?;
     let mut joined = String::new();
-    joined.try_reserve(size).map_err(|_| Error::AllocationFailed { requested: size })?;
+    joined.try_reserve(size).map_err(|_| Error::Limit(LimitError::AllocationFailed { requested: size }))?;
     for (index, value) in values.iter().enumerate() {
         if index > 0 {
             joined.push_str(separator);
@@ -1849,7 +1850,7 @@ pub fn array_choice(
 ) -> Result<Value> {
     expect_arity("choice", arguments, 1)?;
     match &arguments[0] {
-        Value::List(values) => {
+        Value::List { list: values, .. } => {
             if values.is_empty() {
                 bail!(InvalidArgument, "choice requires a nonempty list")
             }
@@ -1873,7 +1874,7 @@ pub fn array_weighted(
 ) -> Result<Value> {
     expect_arity("weighted", arguments, 1)?;
     match &arguments[0] {
-        Value::List(values) => {
+        Value::List { list: values, .. } => {
             if values.is_empty() {
                 bail!(InvalidArgument, "weighted requires a nonempty list")
             }
@@ -1881,7 +1882,7 @@ pub fn array_weighted(
             let mut weighted_values = Vec::new();
             for value in values.iter() {
                 match value {
-                    Value::List(pair) if pair.len() == 2 => {
+                    Value::List { list: pair, .. } if pair.len() == 2 => {
                         let weight = pair[1].to_f64()?;
                         if weight.is_nan() || weight.is_infinite() {
                             bail!(InvalidArgument, "weighted requires finite weights")
@@ -1921,15 +1922,15 @@ pub fn array_shuffle(
 ) -> Result<Value> {
     expect_arity("shuffle", arguments, 1)?;
     let values = match &arguments[0] {
-        Value::List(values) => values,
+        Value::List { list: values, .. } => values,
         _ => bail!(Type, "shuffle requires a list as its first argument"),
     };
     if !formula.allow_alloc {
-        return Err(Error::ForbiddenAllocation(Some("Attempted to use `shuffle` when allocations are not allowed")));
+        return Err(Error::Limit(LimitError::ForbiddenAllocation(Some("Attempted to use `shuffle` when allocations are not allowed"))));
     }
-    let mut shuffled = values.clone();
-    shuffle(Arc::make_mut(&mut shuffled), &mut formula.rng);
-    Ok(Value::List(shuffled))
+    let mut shuffled = values.to_vec();
+    shuffle(&mut shuffled, &mut formula.rng);
+    Ok(Value::list(shuffled.into()))
 }
 /// `list.coalesce()`: the first element that is not `null`, or `null` if there is none.
 pub fn array_coalesce(
@@ -1939,7 +1940,7 @@ pub fn array_coalesce(
 ) -> Result<Value> {
     expect_arity("coalesce", arguments, 1)?;
     let values = match &arguments[0] {
-        Value::List(values) => values,
+        Value::List { list: values, .. } => values,
         _ => bail!(Type, "coalesce requires a list as its first argument"),
     };
     for value in values.iter() {
@@ -1959,7 +1960,7 @@ pub fn array_tryget(
 ) -> Result<Value> {
     expect_arity_between("tryget", arguments.len(), 2, 3)?;
     let values = match &arguments[0] {
-        Value::List(values) => values,
+        Value::List { list: values, .. } => values,
         _ => bail!(Type, "tryget requires a list as its first argument"),
     };
     let arguments = &arguments[1..];
@@ -1990,7 +1991,7 @@ pub fn array_pop(
 ) -> Result<Value> {
     expect_arity_between("pop", arguments.len(), 1, 2)?;
     let values = match &arguments[0] {
-        Value::List(values) => values,
+        Value::List { list: values, .. } => values,
         _ => bail!(Type, "pop requires a list as its first argument"),
     };
     let arguments = &arguments[1..];
@@ -2003,7 +2004,7 @@ pub fn array_pop(
         .map(|index| normalize_index(index, values.len()))
         .transpose()?;
     if !formula.allow_alloc {
-        return Err(Error::ForbiddenAllocation(Some("Attempted to use `pop` when allocations are not allowed")));
+        return Err(Error::Limit(LimitError::ForbiddenAllocation(Some("Attempted to use `pop` when allocations are not allowed"))));
     }
     pop_values(&values.iter().collect::<Vec<_>>(), index)
 }
@@ -2017,12 +2018,12 @@ pub fn array_remove(
 ) -> Result<Value> {
     expect_arity("remove", arguments, 2)?;
     let values = match &arguments[0] {
-        Value::List(values) => values,
+        Value::List { list: values, .. } => values,
         _ => bail!(Type, "remove requires a list as its first argument"),
     };
     let target = &arguments[1];
     if !formula.allow_alloc {
-        return Err(Error::ForbiddenAllocation(Some("Attempted to use `remove` when allocations are not allowed")));
+        return Err(Error::Limit(LimitError::ForbiddenAllocation(Some("Attempted to use `remove` when allocations are not allowed"))));
     }
     let mut found = false;
     let result: Vec<_> = values.iter().filter(|v| {
@@ -2034,9 +2035,9 @@ pub fn array_remove(
         }
     }).cloned().collect();
     if found {
-        Ok(Value::List(vec![Value::List(result.into()), target.clone()].into()))
+        Ok(Value::list(vec![Value::list(result.into()), target.clone()].into()))
     } else {
-        Ok(Value::List(vec![Value::List(result.into())].into()))
+        Ok(Value::list(vec![Value::list(result.into())].into()))
     }
 }
 
@@ -2047,12 +2048,12 @@ pub fn array_map(
     env: &Env,
 ) -> Result<Value> {
     expect_arity("map", arguments, 2)?;
-    let Value::List(values) = &arguments[0] else {
+    let Value::List { list: values, .. } = &arguments[0] else {
         bail!(Type, "map requires a list as its first argument")
     };
     let function = arguments[1].clone();
     if !formula.allow_alloc {
-        return Err(Error::ForbiddenAllocation(Some("Attempted to use `map` when allocations are not allowed")));
+        return Err(Error::Limit(LimitError::ForbiddenAllocation(Some("Attempted to use `map` when allocations are not allowed"))));
     }
     let mut mapped = Vec::with_capacity(values.len());
     for (index, value) in values.iter().enumerate() {
@@ -2062,7 +2063,7 @@ pub fn array_map(
             env,
         )?);
     }
-    Ok(Value::List(mapped.into()))
+    Ok(Value::list(mapped.into()))
 }
 
 /// `filter(list, f)`, or `list.filter(f)`: the elements `x` at index `i` for which
@@ -2073,12 +2074,12 @@ pub fn array_filter(
     env: &Env,
 ) -> Result<Value> {
     expect_arity("filter", arguments, 2)?;
-    let Value::List(values) = &arguments[0] else {
+    let Value::List { list: values, .. } = &arguments[0] else {
         bail!(Type, "filter requires a list as its first argument")
     };
     let function = arguments[1].clone();
     if !formula.allow_alloc {
-        return Err(Error::ForbiddenAllocation(Some("Attempted to use `filter` when allocations are not allowed")));
+        return Err(Error::Limit(LimitError::ForbiddenAllocation(Some("Attempted to use `filter` when allocations are not allowed"))));
     }
     let mut filtered = Vec::new();
     for (index, value) in values.iter().enumerate() {
@@ -2090,7 +2091,7 @@ pub fn array_filter(
             filtered.push(value.clone());
         }
     }
-    Ok(Value::List(filtered.into()))
+    Ok(Value::list(filtered.into()))
 }
 
 /// `drop(list, count)`, or `list.drop(count)`: the list without its last `count`
@@ -2106,7 +2107,7 @@ pub fn array_drop(
 ) -> Result<Value> {
     expect_arity("drop", arguments, 2)?;
     let values = match &arguments[0] {
-        Value::List(values) => values,
+        Value::List { list: values, .. } => values,
         _ => bail!(Type, "drop requires a list as its first argument"),
     };
     let count = match &arguments[1] {
@@ -2118,12 +2119,12 @@ pub fn array_drop(
     }
     let rev_count = values.len() as i64 - count;
     if !formula.allow_alloc {
-        return Err(Error::ForbiddenAllocation(Some("Attempted to use `drop` when allocations are not allowed")));
+        return Err(Error::Limit(LimitError::ForbiddenAllocation(Some("Attempted to use `drop` when allocations are not allowed"))));
     }
     if rev_count < 0 {
-        return Ok(Value::List(Vec::new().into()));
+        return Ok(Value::list(Vec::new().into()));
     }
-    Ok(Value::List(
+    Ok(Value::list(
         values.iter().take(rev_count as usize).cloned().collect(),
     ))
 }
@@ -2140,7 +2141,7 @@ pub fn array_cumul(
     env: &Env,
 ) -> Result<Value> {
     expect_arity_between("cumul", arguments.len(), 2, 3)?;
-    let Value::List(values) = &arguments[0] else {
+    let Value::List { list: values, .. } = &arguments[0] else {
         bail!(Type, "cumul requires a list as its first argument")
     };
     let function = arguments[1].clone();
@@ -2148,7 +2149,7 @@ pub fn array_cumul(
         Some(initial) => (initial.clone(), 0, Vec::with_capacity(values.len())),
         None => {
             let Some(first) = values.first() else {
-                return Ok(Value::List(Vec::new().into()));
+                return Ok(Value::list(Vec::new().into()));
             };
             (first.clone(), 1, vec![first.clone()])
         }
@@ -2161,7 +2162,7 @@ pub fn array_cumul(
         )?;
         output.push(accumulator.clone());
     }
-    Ok(Value::List(output.into()))
+    Ok(Value::list(output.into()))
 }
 
 /// `list.reduce(f)` or `list.reduce(f, initial)`: folds the list into one value. `f`
@@ -2177,7 +2178,7 @@ pub fn array_reduce(
     env: &Env,
 ) -> Result<Value> {
     expect_arity_between("reduce", arguments.len(), 2, 3)?;
-    let Value::List(values) = &arguments[0] else {
+    let Value::List { list: values, .. } = &arguments[0] else {
         bail!(Type, "reduce requires a list as its first argument")
     };
     let function = arguments[1].clone();
@@ -2207,7 +2208,7 @@ pub fn array_apply(
     env: &Env,
 ) -> Result<Value> {
     expect_arity("apply", arguments, 2)?;
-    let Value::List(values) = &arguments[0] else {
+    let Value::List { list: values, .. } = &arguments[0] else {
         bail!(Type, "apply requires a list as its receiver")
     };
     arguments[1].clone().call(values, formula, env)
@@ -2221,7 +2222,7 @@ pub fn array_find(
     env: &Env,
 ) -> Result<Value> {
     expect_arity_between("find", arguments.len(), 2, 3)?;
-    let Value::List(values) = &arguments[0] else {
+    let Value::List { list: values, .. } = &arguments[0] else {
         bail!(Type, "find requires a list as its first argument")
     };
     let function = arguments[1].clone();
@@ -2250,11 +2251,11 @@ pub fn array_fmt(
     env: &Env,
 ) -> Result<Value> {
     expect_arity_between("fmt", arguments.len(), 1, 2)?;
-    let Value::List(values) = &arguments[0] else {
+    let Value::List { list: values, .. } = &arguments[0] else {
         bail!(Type, "fmt requires a list as its first argument")
     };
     let env_dict = match arguments.get(1) {
-        Some(Value::Dict(d)) => {
+        Some(Value::Dict { dict: d, .. }) => {
             let mut dict = IndexMap::new();
             for (k, v) in d.iter() {
                 match &k.0 {
@@ -2304,7 +2305,7 @@ pub fn array_max(
     _env: &Env,
 ) -> Result<Value> {
     expect_arity("max", arguments, 1)?;
-    let Value::List(values) = &arguments[0] else {
+    let Value::List { list: values, .. } = &arguments[0] else {
         bail!(Type, "max requires a list as its first argument")
     };
     if values.is_empty() {
@@ -2328,7 +2329,7 @@ pub fn array_min(
     _env: &Env,
 ) -> Result<Value> {
     expect_arity("min", arguments, 1)?;
-    let Value::List(values) = &arguments[0] else {
+    let Value::List { list: values, .. } = &arguments[0] else {
         bail!(Type, "min requires a list as its first argument")
     };
     if values.is_empty() {
@@ -2369,9 +2370,9 @@ pub static DICT_METHODS: Lazy<IndexMap<Arc<str>, Value>> = Lazy::new(|| {
 fn object_argument<'a>(
     name: &str,
     arguments: &'a [Value],
-) -> Result<&'a Arc<IndexMap<Key, Value>>> {
+) -> Result<&'a Dict> {
     match arguments.first() {
-        Some(Value::Dict(values)) => Ok(values),
+        Some(Value::Dict { dict: values, .. }) => Ok(values),
         _ => bail!(Type, "{name} requires a dictionary as its first argument"),
     }
 }
@@ -2409,9 +2410,9 @@ pub fn object_keys(
 ) -> Result<Value> {
     expect_arity("keys", arguments, 1)?;
     if !_formula.allow_alloc {
-        return Err(Error::ForbiddenAllocation(Some("Attempted to use `keys` when allocations are not allowed")));
+        return Err(Error::Limit(LimitError::ForbiddenAllocation(Some("Attempted to use `keys` when allocations are not allowed"))));
     }
-    Ok(Value::List(
+    Ok(Value::list(
         object_argument("keys", arguments)?
             .keys()
             .cloned()
@@ -2428,9 +2429,9 @@ pub fn object_values(
 ) -> Result<Value> {
     expect_arity("values", arguments, 1)?;
     if !_formula.allow_alloc {
-        return Err(Error::ForbiddenAllocation(Some("Attempted to use `values` when allocations are not allowed")));
+        return Err(Error::Limit(LimitError::ForbiddenAllocation(Some("Attempted to use `values` when allocations are not allowed"))));
     }
-    Ok(Value::List(
+    Ok(Value::list(
         object_argument("values", arguments)?
             .values()
             .cloned()
@@ -2447,13 +2448,13 @@ pub fn object_entries(
 ) -> Result<Value> {
     expect_arity("entries", arguments, 1)?;
     if !_formula.allow_alloc {
-        return Err(Error::ForbiddenAllocation(Some("Attempted to use `entries` when allocations are not allowed")));
+        return Err(Error::Limit(LimitError::ForbiddenAllocation(Some("Attempted to use `entries` when allocations are not allowed"))));
     }
-    Ok(Value::List(
+    Ok(Value::list(
         object_argument("entries", arguments)?
             .iter()
             .map(|(key, value)| {
-                Value::List(vec![key.0.clone(), value.clone()].into())
+                Value::list(vec![key.0.clone(), value.clone()].into())
             })
             .collect(),
     ))
@@ -2481,7 +2482,7 @@ pub fn object_haspath(
     expect_arity("haspath", arguments, 2)?;
     object_argument("haspath", arguments)?;
     if !_formula.allow_alloc {
-        return Err(Error::ForbiddenAllocation(Some("Attempted to use `haspath` when allocations are not allowed")));
+        return Err(Error::Limit(LimitError::ForbiddenAllocation(Some("Attempted to use `haspath` when allocations are not allowed"))));
     }
     Ok(Value::Bool(has_path(
         &arguments[0],
@@ -2504,7 +2505,7 @@ pub fn object_getpath(
     expect_arity_between("getpath", arguments.len(), 2, 3)?;
     object_argument("getpath", arguments)?;
     if !_formula.allow_alloc {
-        return Err(Error::ForbiddenAllocation(Some("Attempted to use `getpath` when allocations are not allowed")));
+        return Err(Error::Limit(LimitError::ForbiddenAllocation(Some("Attempted to use `getpath` when allocations are not allowed"))));
     }
     get_path(
         &arguments[0],
@@ -2540,11 +2541,11 @@ pub fn object_remove(
     let values = object_argument("remove", arguments)?;
     let key = Key(arguments[1].clone());
     if !_formula.allow_alloc {
-        return Err(Error::ForbiddenAllocation(Some("Attempted to use `remove` when allocations are not allowed")));
+        return Err(Error::Limit(LimitError::ForbiddenAllocation(Some("Attempted to use `remove` when allocations are not allowed"))));
     }
     let mut result = values.clone();
     Arc::make_mut(&mut result).shift_remove(&key);
-    Ok(Value::Dict(result))
+    Ok(Value::dict(result))
 }
 
 /// `dict.map(f)`: a dictionary with the same keys, each value `v` of key `k` replaced by
@@ -2558,7 +2559,7 @@ pub fn object_map(
     let values = object_argument("map", arguments)?;
     let function = arguments[1].clone();
     if !formula.allow_alloc {
-        return Err(Error::ForbiddenAllocation(Some("Attempted to use `map` when allocations are not allowed")));
+        return Err(Error::Limit(LimitError::ForbiddenAllocation(Some("Attempted to use `map` when allocations are not allowed"))));
     }
     let mut result = IndexMap::with_capacity(values.len());
     for (key, value) in values.iter() {
@@ -2571,7 +2572,7 @@ pub fn object_map(
             )?,
         );
     }
-    Ok(Value::Dict(result.into()))
+    Ok(Value::dict(result.into()))
 }
 
 /// `dict.filter(f)`: the entries for which `f(value, key)` is truthy, in order.
@@ -2584,7 +2585,7 @@ pub fn object_filter(
     let values = object_argument("filter", arguments)?;
     let function = arguments[1].clone();
     if !formula.allow_alloc {
-        return Err(Error::ForbiddenAllocation(Some("Attempted to use `filter` when allocations are not allowed")));
+        return Err(Error::Limit(LimitError::ForbiddenAllocation(Some("Attempted to use `filter` when allocations are not allowed"))));
     }
     let mut result = IndexMap::new();
     for (key, value) in values.iter() {
@@ -2600,7 +2601,7 @@ pub fn object_filter(
             result.insert(key.clone(), value.clone());
         }
     }
-    Ok(Value::Dict(result.into()))
+    Ok(Value::dict(result.into()))
 }
 
 // ---- String Methods ----
@@ -2671,7 +2672,7 @@ pub fn string_lower(
 ) -> Result<Value> {
     expect_arity("lower", arguments, 1)?;
     if !_formula.allow_alloc {
-        return Err(Error::ForbiddenAllocation(Some("Attempted to use `lower` when allocations are not allowed")));
+        return Err(Error::Limit(LimitError::ForbiddenAllocation(Some("Attempted to use `lower` when allocations are not allowed"))));
     }
     Ok(Value::String(
         string_argument("lower", arguments)?.to_lowercase().into(),
@@ -2686,7 +2687,7 @@ pub fn string_upper(
 ) -> Result<Value> {
     expect_arity("upper", arguments, 1)?;
     if !_formula.allow_alloc {
-        return Err(Error::ForbiddenAllocation(Some("Attempted to use `upper` when allocations are not allowed")));
+        return Err(Error::Limit(LimitError::ForbiddenAllocation(Some("Attempted to use `upper` when allocations are not allowed"))));
     }
     Ok(Value::String(
         string_argument("upper", arguments)?.to_uppercase().into(),
@@ -2707,7 +2708,7 @@ pub fn string_trim(
         return Ok(Value::String(value.clone()));
     }
     if !_formula.allow_alloc {
-        return Err(Error::ForbiddenAllocation(Some("Attempted to use `trim` when allocations are not allowed")));
+        return Err(Error::Limit(LimitError::ForbiddenAllocation(Some("Attempted to use `trim` when allocations are not allowed"))));
     }
     Ok(Value::String(trimmed.into()))
 }
@@ -2723,7 +2724,7 @@ pub fn string_replace(
     expect_arity("replace", arguments, 3)?;
     let value = string_argument("replace", arguments)?;
     if !formula.allow_alloc {
-        return Err(Error::ForbiddenAllocation(Some("Attempted to use `replace` when allocations are not allowed")));
+        return Err(Error::Limit(LimitError::ForbiddenAllocation(Some("Attempted to use `replace` when allocations are not allowed"))));
     }
     let (Value::String(from), Value::String(to)) = (&arguments[1], &arguments[2])
     else {
@@ -2755,12 +2756,12 @@ pub fn string_split(
     expect_arity("split", arguments, 2)?;
     let value = string_argument("split", arguments)?;
     if !_formula.allow_alloc {
-        return Err(Error::ForbiddenAllocation(Some("Attempted to use `split` when allocations are not allowed")));
+        return Err(Error::Limit(LimitError::ForbiddenAllocation(Some("Attempted to use `split` when allocations are not allowed"))));
     }
     let Value::String(separator) = &arguments[1] else {
         bail!(Type, "split requires a string separator")
     };
-    Ok(Value::List(
+    Ok(Value::list(
         value
             .split(separator.as_ref())
             .map(|part| Value::String(part.into()))
@@ -2806,7 +2807,7 @@ pub fn string_capitalize(
     expect_arity("capitalize", arguments, 1)?;
     let value = string_argument("capitalize", arguments)?;
     if !_formula.allow_alloc {
-        return Err(Error::ForbiddenAllocation(Some("Attempted to use `capitalize` when allocations are not allowed")));
+        return Err(Error::Limit(LimitError::ForbiddenAllocation(Some("Attempted to use `capitalize` when allocations are not allowed"))));
     }
     let mut characters = value.chars();
     let result = characters.next().map_or_else(String::new, |first| {
@@ -2824,7 +2825,7 @@ pub fn string_title(
 ) -> Result<Value> {
     expect_arity("title", arguments, 1)?;
     if !_formula.allow_alloc {
-        return Err(Error::ForbiddenAllocation(Some("Attempted to use `title` when allocations are not allowed")));
+        return Err(Error::Limit(LimitError::ForbiddenAllocation(Some("Attempted to use `title` when allocations are not allowed"))));
     }
     let value = string_argument("title", arguments)?;
     let result = value
@@ -2850,7 +2851,7 @@ pub fn string_slug(
 ) -> Result<Value> {
     expect_arity("slug", arguments, 1)?;
     if !_formula.allow_alloc {
-        return Err(Error::ForbiddenAllocation(Some("Attempted to use `slug` when allocations are not allowed")));
+        return Err(Error::Limit(LimitError::ForbiddenAllocation(Some("Attempted to use `slug` when allocations are not allowed"))));
     }
     let result = string_argument("slug", arguments)?
         .to_lowercase()
@@ -2879,7 +2880,7 @@ pub fn string_zfill(
 ) -> Result<Value> {
     expect_arity_between("zfill", arguments.len(), 2, 3)?;
     if !formula.allow_alloc {
-        return Err(Error::ForbiddenAllocation(Some("Attempted to use `zfill` when allocations are not allowed")));
+        return Err(Error::Limit(LimitError::ForbiddenAllocation(Some("Attempted to use `zfill` when allocations are not allowed"))));
     }
     let value = string_argument("zfill", arguments)?;
     let width = arguments[1].to_i64()?;
@@ -2916,14 +2917,14 @@ pub fn string_zfill(
 pub fn string_fmt(arguments: &[Value], formula: &mut Engine, env: &Env) -> Result<Value> {
     expect_arity_between("fmt", arguments.len(), 1, 2)?;
     if !formula.allow_alloc {
-        return Err(Error::ForbiddenAllocation(Some("Attempted to use `fmt` when allocations are not allowed")));
+        return Err(Error::Limit(LimitError::ForbiddenAllocation(Some("Attempted to use `fmt` when allocations are not allowed"))));
     }
     let Some(Value::String(fmtstr)) = arguments.first() else {
         bail!(Type, "The first argument to fmt must be a string.");
     };
     let local_env = match arguments.get(1) {
         None => Env::new().with_parent(env),
-        Some(Value::Dict(obj)) => {
+        Some(Value::Dict { dict: obj, .. }) => {
             let mut map = IndexMap::new();
             for (k, v) in obj.iter() {
                 match &k.0 {
@@ -2951,7 +2952,7 @@ pub fn string_fmt(arguments: &[Value], formula: &mut Engine, env: &Env) -> Resul
 pub fn string_slice(arguments: &[Value], formula: &mut Engine, _env: &Env) -> Result<Value> {
     expect_arity("slice", arguments, 3)?;
     if !formula.allow_alloc {
-        return Err(Error::ForbiddenAllocation(Some("Attempted to use `slice` when allocations are not allowed")));
+        return Err(Error::Limit(LimitError::ForbiddenAllocation(Some("Attempted to use `slice` when allocations are not allowed"))));
     }
     let value = string_argument("slice", arguments)?;
     let start = arguments[1].to_i64()?;
@@ -3090,7 +3091,7 @@ pub fn number_abs(
 ) -> Result<Value> {
     expect_arity("abs", arguments, 1)?;
     match &arguments[0] {
-        Value::Int(value) => Ok(Value::Int(value.checked_abs().ok_or_else(|| Error::Overflow("Integer absolute value overflow".into()))?)),
+        Value::Int(value) => Ok(Value::Int(value.checked_abs().ok_or_else(|| Error::Arithmetic(ArithmeticError::Overflow("Integer absolute value overflow".into())))?)),
         Value::Float(value) => Ok(Value::Float(value.abs())),
         _ => bail!(Type, "abs requires a number as its first argument"),
     }
@@ -3251,15 +3252,15 @@ pub fn int_divmod(
     let value = int_argument("divmod", arguments)?;
     let divisor = arguments[1].to_i64()?;
     if divisor == 0 {
-        bail!(DivisionByZero, "divmod cannot divide by zero")
+        bail!(ArithmeticError::DivisionByZero, "divmod cannot divide by zero")
     }
-    let mut quo = value.checked_div(divisor).ok_or_else(|| Error::Overflow("Overflow in integer divmod operation".into()))?;
-    let mut rem = value.checked_rem(divisor).ok_or_else(|| Error::Overflow("Overflow in integer divmod operation".into()))?;
+    let mut quo = value.checked_div(divisor).ok_or_else(|| Error::Arithmetic(ArithmeticError::Overflow("Overflow in integer divmod operation".into())))?;
+    let mut rem = value.checked_rem(divisor).ok_or_else(|| Error::Arithmetic(ArithmeticError::Overflow("Overflow in integer divmod operation".into())))?;
     if rem != 0 && (value < 0) != (divisor < 0) {
         quo -= 1;
         rem += divisor;
     }
-    Ok(Value::List(
+    Ok(Value::list(
         vec![
             Value::Int(quo),
             Value::Int(rem),
@@ -3283,11 +3284,11 @@ pub fn int_tdivmod(
     let value = int_argument("tdivmod", arguments)?;
     let divisor = arguments[1].to_i64()?;
     if divisor == 0 {
-        bail!(DivisionByZero, "tdivmod cannot divide by zero")
+        bail!(ArithmeticError::DivisionByZero, "tdivmod cannot divide by zero")
     }
-    let quo = value.checked_div(divisor).ok_or_else(|| Error::Overflow("Overflow in integer tdivmod operation".into()))?;
-    let rem = value.checked_rem(divisor).ok_or_else(|| Error::Overflow("Overflow in integer tdivmod operation".into()))?;
-    Ok(Value::List(
+    let quo = value.checked_div(divisor).ok_or_else(|| Error::Arithmetic(ArithmeticError::Overflow("Overflow in integer tdivmod operation".into())))?;
+    let rem = value.checked_rem(divisor).ok_or_else(|| Error::Arithmetic(ArithmeticError::Overflow("Overflow in integer tdivmod operation".into())))?;
+    Ok(Value::list(
         vec![
             Value::Int(quo),
             Value::Int(rem),

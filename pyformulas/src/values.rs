@@ -25,7 +25,7 @@ impl Type {
         if let Ok(ty) = bind.cast::<PyType>() {
             if let Ok(name) = ty.name() {
                 use formulas::Type;
-                return match self.inner {
+                return match &self.inner {
                     Type::Int => name == "int",
                     Type::Float => name == "float",
                     Type::Str => name == "str",
@@ -35,6 +35,8 @@ impl Type {
                     Type::Dict => name == "dict",
                     Type::Func => name == "Function",
                     Type::Type => name == "Type",
+                    Type::Obj(type_name) => name == type_name.as_ref(),
+                    _ => false,
                 };
             } else {
                 return false;
@@ -71,6 +73,42 @@ impl Type {
     pub const TYPE: Self = Self { inner: formulas::Type::Type };
 }
 
+/// An object of a custom type defined in Rust ([`formulas::TypeObj`]). Python can hold it,
+/// compare and hash it, and pass it back into formulas.
+#[pyclass(frozen)]
+pub struct Object {
+    inner: formulas::Obj,
+}
+
+#[pymethods]
+impl Object {
+    pub fn __str__(&self) -> String {
+        self.inner.display_raw()
+    }
+    pub fn __repr__(&self) -> String {
+        self.inner.repr().to_string()
+    }
+    /// The name of the object's type.
+    #[getter]
+    pub fn type_name(&self) -> String {
+        self.inner.type_name_str().to_owned()
+    }
+    /// `False` for a deserialized object not yet rebuilt by an engine.
+    #[getter]
+    pub fn is_resolved(&self) -> bool {
+        self.inner.is_resolved()
+    }
+    pub fn __eq__(&self, other: PyRef<'_, Object>) -> bool {
+        self.inner.total_cmp(&other.inner) == std::cmp::Ordering::Equal
+    }
+    pub fn __hash__(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        self.inner.hash(&mut hasher);
+        hasher.finish()
+    }
+}
+
 #[pyclass]
 pub struct Function {
     inner: Arc<formulas::Function>,
@@ -87,23 +125,30 @@ impl Function {
 
     #[staticmethod]
     pub fn wrap(name: &str, f: Py<PyAny>) -> PyResult<Function> {
-        let inner = move |args: &[formulas::Value], _engine: &mut formulas::Engine, _env: &formulas::Env| -> formulas::Result<formulas::Value> {
-            Python::attach(|py| {
-                let py_args = args
-                    .iter()
-                    .map(|arg| ev_to_py(py, arg.clone()))
-                    .collect::<PyResult<Vec<_>>>()
-                    .map_err(crate::errors::from_py_err)?;
-                let py_args = PyTuple::new(py, py_args)
-                    .map_err(crate::errors::from_py_err)?;
-                let result = f.call1(py, py_args)
-                    .map_err(crate::errors::from_py_err)?;
-                py_to_ev(py, result).map_err(crate::errors::from_py_err)
-            })
-        };
-        let func = formulas::Function::Builtin(Arc::from(name), Arc::new(inner));
-        Ok(Function { inner: Arc::new(func) })
+        Ok(Function { inner: Arc::new(wrap_callable(name, f, 0, None)) })
     }
+}
+
+/// Makes the Python callable `f` a formula built-in named `name`, a method of `ty` when given.
+/// The first `skip` arguments are left out of the Python call, such as the type value a
+/// static method receives.
+pub fn wrap_callable(name: &str, f: Py<PyAny>, skip: usize, ty: Option<formulas::Type>) -> formulas::Function {
+    let inner = move |args: &[formulas::Value], _engine: &mut formulas::Engine, _env: &formulas::Env| -> formulas::Result<formulas::Value> {
+        Python::attach(|py| {
+            let py_args = args
+                .iter()
+                .skip(skip)
+                .map(|arg| ev_to_py(py, arg.clone()))
+                .collect::<PyResult<Vec<_>>>()
+                .map_err(crate::errors::from_py_err)?;
+            let py_args = PyTuple::new(py, py_args)
+                .map_err(crate::errors::from_py_err)?;
+            let result = f.call1(py, py_args)
+                .map_err(crate::errors::from_py_err)?;
+            py_to_ev(py, result).map_err(crate::errors::from_py_err)
+        })
+    };
+    formulas::Function::Builtin { name: Arc::from(name), ty, func: Arc::new(inner) }
 }
 
 pub fn ev_to_py(py: Python<'_>, value: formulas::Value) -> PyResult<Py<PyAny>> {
@@ -113,14 +158,14 @@ pub fn ev_to_py(py: Python<'_>, value: formulas::Value) -> PyResult<Py<PyAny>> {
         formulas::Value::String(s) => s.into_py_any(py),
         formulas::Value::Bool(b) => b.into_py_any(py),
         formulas::Value::Null => Ok(py.None()),
-        formulas::Value::List(l) => {
+        formulas::Value::List { list: l, .. } => {
             let py_list = PyList::empty(py);
             for item in l.iter() {
                 py_list.append(ev_to_py(py, item.clone())?)?;
             }
             Ok(py_list.into())
         }
-        formulas::Value::Dict(d) => {
+        formulas::Value::Dict { dict: d, .. } => {
             let py_dict = PyDict::new(py);
             for (k, v) in d.iter() {
                 let k = ev_to_py(py, k.0.clone())?;
@@ -135,11 +180,25 @@ pub fn ev_to_py(py: Python<'_>, value: formulas::Value) -> PyResult<Py<PyAny>> {
         formulas::Value::Type(t) => {
             Ok(Py::new(py, Type { inner: t })?.into())
         }
+        formulas::Value::Obj(obj) => {
+            // An instance of a registered Python class comes back as itself.
+            if let Ok(object) = obj.cast::<crate::objects::PyObj>() {
+                return Ok(object.object.clone_ref(py));
+            }
+            Ok(Py::new(py, Object { inner: obj })?.into())
+        }
+        _ => Err(PyErr::new::<pyo3::exceptions::PyTypeError, _>("This formula value has no Python form")),
     }
 }
 
 pub fn py_to_ev<'py>(py: Python<'py>, value: Py<PyAny>) -> PyResult<formulas::Value> {
     let value = value.bind(py);
+    // First, so a registered class keeps its instances whole even when it converts to a
+    // number or a sequence.
+    if let Some(name) = crate::objects::registered_name(value) {
+        let object = crate::objects::PyObj::new(value.clone().unbind(), name);
+        return Ok(formulas::Value::Obj(formulas::Obj::wrap(object)));
+    }
     if let Ok(b) = value.cast::<PyBool>() {
         Ok(formulas::Value::Bool(b.is_true()))
     } else if let Ok(i) = value.cast::<PyInt>() {
@@ -161,7 +220,7 @@ pub fn py_to_ev<'py>(py: Python<'py>, value: Py<PyAny>) -> PyResult<formulas::Va
         for item in list.iter() {
             vec.push(py_to_ev(py, item.clone_ref(py))?);
         }
-        Ok(formulas::Value::List(vec.into()))
+        Ok(formulas::Value::list(vec.into()))
     } else if let Ok(dict) = value.cast::<PyDict>() {
         let mut map = IndexMap::new();
         for (k, v) in dict.iter() {
@@ -169,11 +228,13 @@ pub fn py_to_ev<'py>(py: Python<'py>, value: Py<PyAny>) -> PyResult<formulas::Va
             let val = py_to_ev(py, v.unbind())?;
             map.insert(formulas::Key(key), val);
         }
-        Ok(formulas::Value::Dict(map.into()))
+        Ok(formulas::Value::dict(map.into()))
     } else if let Ok(f) = value.extract::<PyRef<Function>>() {
         Ok(formulas::Value::Func(f.inner.clone()))
     } else if let Ok(t) = value.extract::<PyRef<Type>>() {
-        Ok(formulas::Value::Type(t.inner))
+        Ok(formulas::Value::Type(t.inner.clone()))
+    } else if let Ok(obj) = value.extract::<PyRef<Object>>() {
+        Ok(formulas::Value::Obj(obj.inner.clone()))
     } else {
         Err(PyErr::new::<pyo3::exceptions::PyTypeError, _>("Unsupported type"))
     }

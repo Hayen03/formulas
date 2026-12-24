@@ -47,11 +47,7 @@ impl std::ops::Deref for Message {
 
 impl From<Message> for Value {
     fn from(message: Message) -> Self {
-        match message {
-            Message::Static(message) => Self::String(message.into()),
-            Message::Owned(message) => Self::String(message.into()),
-            Message::Shared(message) => Self::String(message.clone()),
-        }
+        Self::String(message.arc())
     }
 }
 
@@ -275,8 +271,8 @@ impl LexError {
             Self::InvalidUnicodeEscape { .. } => "InvalidUnicodeEscape",
         };
         dict.insert(Key("kind".into()), Value::String(kind.into()));
-        dict.insert(Key("data".into()), Value::Dict(Arc::new(data)));
-        Value::Dict(Arc::new(dict))
+        dict.insert(Key("data".into()), Value::dict(Dict::from(data)));
+        Value::dict(Dict::from(dict))
     }
 }
 
@@ -387,8 +383,8 @@ impl SyntaxError {
             Self::MultipleRestPatterns => "MultipleRestPatterns",
         };
         dict.insert(Key("kind".into()), Value::String(kind.into()));
-        dict.insert(Key("data".into()), Value::Dict(Arc::new(data)));
-        Value::Dict(Arc::new(dict))
+        dict.insert(Key("data".into()), Value::dict(Dict::from(data)));
+        Value::dict(Dict::from(dict))
     }
 }
 
@@ -435,13 +431,18 @@ impl ArgumentCount {
             }
         };
         dict.insert(Key("kind".into()), Value::String(kind.into()));
-        dict.insert(Key("data".into()), Value::Dict(Arc::new(data)));
-        Value::Dict(Arc::new(dict))
+        dict.insert(Key("data".into()), Value::dict(Dict::from(data)));
+        Value::dict(Dict::from(dict))
     }
 }
 
 /// A formula failure. [`Error::Context`] layers keep the underlying variant; reach it
 /// with [`Error::without_context`].
+///
+/// Related failures are grouped: [`Error::Arithmetic`], [`Error::Lookup`],
+/// [`Error::Conversion`], [`Error::Limit`], [`Error::Obj`] and [`Error::Registry`] each hold
+/// an enum of their own. Functions that can only fail one way return that enum, which `?`
+/// converts into an `Error`.
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub enum Error {
@@ -457,110 +458,40 @@ pub enum Error {
         token_index: usize,
         kind: SyntaxError,
     },
-    /// An operation that is not allowed, such as adding a string to an integer.
-    InvalidOperation {
-        message: Message,
-    },
+    /// An unclosed formula in a format string, such as `${...` without its `}`.
+    UnclosedFormula,
+    /// The joker `_` outside a partial application, or as a `$_` substitution.
+    InvalidJoker,
+    /// A variable name that is not a valid identifier, given to an [`Env`](crate::Env).
+    InvalidIdentifier(IdentifierError),
     /// A value of the wrong type, as in `1 + [2]` or `len(5)`.
     Type(Message),
-    /// Attempt to use or cast an unresolved object.
-    UnresolvedObj(Message),
-    /// An object type that has not been registered with the engine.
-    UnregisteredObjType(Arc<str>),
-    /// An attempt to cast a value to an incompatible type.
-    MismatchedCast(Message),
     /// An argument of the right type but an unacceptable value, such as a negative count.
     InvalidArgument(Message),
-    /// Integer division or remainder by zero. Float division by zero gives `inf` or NaN.
-    DivisionByZero(Message),
-    /// An integer result outside the `i64` range, or a float without a representation.
-    Overflow(Message),
-    /// A math function outside its domain, such as `sqrt(-1)` or `ln(0)`.
-    NumericDomain(Message),
-    /// A name with no binding. `available` lists the visible names, to help spot typos.
-    UnknownVariable {
-        name: Arc<str>,
-        available: String,
-    },
-    /// `value.member` where the value has no such key and its type no such method. `value`
-    /// is a short rendering of the value.
-    UnknownMember {
-        member: String,
-        value: String,
-    },
-    /// A dictionary lookup `dict[key]` for a key that is absent.
-    UnknownKey {
-        key: String,
-    },
-    /// An index outside a list or string. `i128` holds both signed formula indexes and
-    /// native `usize` indexes.
-    IndexOutOfBounds {
-        index: i128,
-        length: usize,
-    },
+    /// An operation that is not defined for its operands, such as indexing an integer.
+    InvalidOperation(Message),
     /// A function received the wrong number of arguments. For methods, the counts include
-    /// the receiver.
+    /// the receiver. `function` is empty when the evaluation forbids allocations.
     Arity {
         function: String,
         expected: ArgumentCount,
         actual: usize,
     },
-    /// The call depth exceeded the engine's limit (see [`Engine::with_max_rec`](crate::Engine::with_max_rec)).
-    /// `call_chain` describes the innermost calls.
-    RecursionLimit {
-        limit: usize,
-        call_chain: String,
-    },
-    /// An evaluation needed more memory than the engine's limit
-    /// (see [`Engine::with_max_alloc`](crate::Engine::with_max_alloc)). Sizes are in bytes;
-    /// `used` is live memory with the [`TrackingAllocator`](crate::TrackingAllocator) installed,
-    /// cumulative otherwise.
-    AllocationLimit {
-        requested: usize,
-        used: usize,
-        limit: usize,
-    },
-    /// The system allocator refused an allocation within the memory limit, or any
-    /// allocation with the limit disabled.
-    AllocationFailed {
-        requested: usize,
-    },
-    /// An evaluation took more steps than the engine's limit
-    /// (see [`Engine::with_max_steps`](crate::Engine::with_max_steps)).
-    StepLimit {
-        limit: u64,
-    },
-    /// A string without an integer reading, as in `int('abc')`.
-    InvalidInteger {
-        value: String,
-        source: ParseIntError,
-    },
-    /// A string without a float reading, as in `float('abc')`.
-    InvalidFloat {
-        value: String,
-        source: ParseFloatError,
-    },
-    /// The joker `_` outside a partial application, or as a `$_` substitution.
-    InvalidJoker,
-    /// A variable name that is not a valid identifier, given to an [`Env`](crate::Env).
-    /// See [`is_identifier`](crate::is_identifier).
-    InvalidIdentifier {
-        value: String,
-    },
-    /// An unclosed formula in a format string, such as `${...` without its `}`.
-    UnclosedFormula,
+    /// A failed computation on numbers: division by zero, overflow, or a value outside a
+    /// function's domain.
+    Arithmetic(ArithmeticError),
+    /// A name, member, key or index that designates nothing.
+    Lookup(LookupError),
+    /// A string without a numeric reading.
+    Conversion(ConversionError),
+    /// A resource limit of the engine was reached, or an allocation was forbidden.
+    Limit(LimitError),
+    /// An object could not take part in an operation.
+    Obj(ObjError),
+    /// A type or built-in that the engine does not know, or cannot register.
+    Registry(RegistryError),
     /// An error raised by the formula's `error` built-in.
     User(Message),
-    /// A deserialized built-in ([`Function::Deferred`](crate::Function::Deferred)) whose name
-    /// matches no global built-in of the engine.
-    MissingBuiltin {
-        name: String,
-        message: String,
-    },
-    /// An allocation in an evaluation that forbids them (see
-    /// [`Engine::with_allow_alloc`](crate::Engine::with_allow_alloc)). Holds a description of
-    /// the operation, when one is available.
-    ForbiddenAllocation(Option<&'static str>),
     /// Wraps another error with where it happened ("in function foo", "in argument 2",
     /// ...). [`Error::without_context`] strips these layers.
     Context {
@@ -576,6 +507,332 @@ pub enum Error {
     /// [`HostError::downcast_ref`] once the evaluation fails.
     Host(HostError),
 }
+
+/// A variable name that is not a valid identifier (see [`is_identifier`](crate::is_identifier)),
+/// returned by the methods of [`Env`](crate::Env) that bind names.
+#[derive(Debug, Clone, PartialEq)]
+pub struct IdentifierError {
+    /// The rejected name.
+    pub name: Arc<str>,
+}
+
+impl fmt::Display for IdentifierError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Invalid identifier: `{}`", self.name)
+    }
+}
+
+impl StdError for IdentifierError {}
+
+/// A failed computation on numbers. Each variant holds a message describing the operands.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub enum ArithmeticError {
+    /// Division or remainder by zero.
+    DivisionByZero(Message),
+    /// An integer result outside the `i64` range, or a float without a representation.
+    Overflow(Message),
+    /// A math function outside its domain, such as `sqrt(-1)` or `ln(0)`.
+    NumericDomain(Message),
+}
+
+impl fmt::Display for ArithmeticError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::DivisionByZero(message) | Self::Overflow(message) | Self::NumericDomain(message) => {
+                f.write_str(message)
+            }
+        }
+    }
+}
+
+impl StdError for ArithmeticError {}
+
+/// A name, member, key or index that designates nothing.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub enum LookupError {
+    /// A name with no binding. `available` lists the visible names, to help spot typos; it is
+    /// empty when the evaluation forbids allocations.
+    UnknownVariable {
+        name: Arc<str>,
+        available: String,
+    },
+    /// `value.member` where the value has no such member and its type no such method.
+    /// `value` describes the value: its rendering, or only its type when the evaluation
+    /// forbids allocations.
+    UnknownMember {
+        member: Index,
+        value: Message,
+    },
+    /// A dictionary lookup `dict[key]` for a key that is absent. `key` is the key's
+    /// rendering, or empty when the evaluation forbids allocations.
+    UnknownKey {
+        key: Message,
+    },
+    /// An index outside a list or string. `i128` holds both signed formula indexes and
+    /// native `usize` indexes.
+    IndexOutOfBounds {
+        index: i128,
+        length: usize,
+    },
+}
+
+impl fmt::Display for LookupError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::UnknownVariable { name, available } if available.is_empty() => write!(
+                f,
+                "Unknown name `{name}`: no variable with this name is visible"
+            ),
+            Self::UnknownVariable { name, available } => write!(
+                f,
+                "Unknown name `{name}`: no variable with this name is visible. Available names: {available}"
+            ),
+            Self::UnknownMember { member, value } if value.is_empty() => write!(
+                f,
+                "Unknown member `{member}`: no stored value or method with this name exists"
+            ),
+            Self::UnknownMember { member, value } => write!(
+                f,
+                "Unknown member `{member}` on {value}: no stored value or method with this name exists"
+            ),
+            Self::UnknownKey { key } if key.is_empty() => write!(f, "Unknown dictionary key"),
+            Self::UnknownKey { key } => write!(f, "Unknown dictionary key: {key}"),
+            Self::IndexOutOfBounds { index, length: 0 } => {
+                write!(f, "Index {index} out of bounds: the sequence is empty")
+            }
+            Self::IndexOutOfBounds { index, length } => write!(
+                f,
+                "Index {index} out of bounds: the sequence contains {length} element(s), so valid indexes range from {} to {}",
+                -(*length as i128),
+                length - 1
+            ),
+        }
+    }
+}
+
+impl StdError for LookupError {}
+
+/// A string without a numeric reading, as in `int('abc')`. `value` describes the string;
+/// it is empty when the evaluation forbids allocations.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub enum ConversionError {
+    /// The string is not an integer.
+    InvalidInteger {
+        value: Message,
+        source: ParseIntError,
+    },
+    /// The string is not a number.
+    InvalidFloat {
+        value: Message,
+        source: ParseFloatError,
+    },
+}
+
+impl fmt::Display for ConversionError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidInteger { value, .. } => write!(
+                f,
+                "Cannot convert {value} to an integer: the string is not a valid integer representation"
+            ),
+            Self::InvalidFloat { value, .. } => write!(
+                f,
+                "Cannot convert {value} to a number: the string is not a valid numeric representation"
+            ),
+        }
+    }
+}
+
+impl StdError for ConversionError {
+    fn source(&self) -> Option<&(dyn StdError + 'static)> {
+        match self {
+            Self::InvalidInteger { source, .. } => Some(source),
+            Self::InvalidFloat { source, .. } => Some(source),
+        }
+    }
+}
+
+/// A resource limit of the engine was reached, or an allocation was forbidden. Returned by
+/// the engine's charging methods, such as [`Engine::charge_alloc`](crate::Engine::charge_alloc).
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub enum LimitError {
+    /// The call depth exceeded the engine's limit (see [`Engine::with_max_rec`](crate::Engine::with_max_rec)).
+    /// `call_chain` describes the innermost calls; it is empty when the evaluation forbids
+    /// allocations.
+    Recursion {
+        limit: usize,
+        call_chain: String,
+    },
+    /// An evaluation needed more memory than the engine's limit
+    /// (see [`Engine::with_max_alloc`](crate::Engine::with_max_alloc)). Sizes are in bytes;
+    /// `used` is live memory with the [`TrackingAllocator`](crate::TrackingAllocator)
+    /// installed, cumulative otherwise.
+    Memory {
+        requested: usize,
+        used: usize,
+        limit: usize,
+    },
+    /// The system allocator refused an allocation within the memory limit, or any
+    /// allocation with the limit disabled.
+    AllocationFailed {
+        requested: usize,
+    },
+    /// An evaluation took more steps than the engine's limit
+    /// (see [`Engine::with_max_steps`](crate::Engine::with_max_steps)).
+    Steps {
+        limit: u64,
+    },
+    /// An allocation in an evaluation that forbids them (see
+    /// [`Engine::with_allow_alloc`](crate::Engine::with_allow_alloc)). Holds a description of
+    /// the operation, when one is available.
+    ForbiddenAllocation(Option<&'static str>),
+}
+
+impl fmt::Display for LimitError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Recursion { limit, call_chain } if call_chain.is_empty() => {
+                write!(f, "Maximum function call depth ({limit}) exceeded")
+            }
+            Self::Recursion { limit, call_chain } => {
+                write!(f, "Maximum function call depth ({limit}) exceeded: {call_chain}")
+            }
+            Self::Memory { requested, used, limit } => write!(
+                f,
+                "Memory limit exceeded: this formula needs {requested} more byte(s) but has already used {used} of its {limit}-byte budget"
+            ),
+            Self::AllocationFailed { requested } => {
+                write!(f, "Out of memory: the system refused to allocate {requested} byte(s)")
+            }
+            Self::Steps { limit } => write!(
+                f,
+                "Step limit exceeded: this formula took more than {limit} evaluation steps"
+            ),
+            Self::ForbiddenAllocation(None) => {
+                write!(f, "Allocation attempted when allocations are forbidden by the engine")
+            }
+            Self::ForbiddenAllocation(Some(operation)) => write!(
+                f,
+                "Allocation attempted when allocations are forbidden by the engine: {operation}"
+            ),
+        }
+    }
+}
+
+impl StdError for LimitError {}
+
+/// An object could not take part in an operation.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub enum ObjError {
+    /// A deserialized object used before it was restored. Evaluation restores the values it
+    /// reads, so this means one reached it some other way.
+    Unresolved(Message),
+    /// An operator that the operands' types do not define. `right` is `None` for a unary
+    /// operator. The default operator methods of [`TypeObj`](crate::TypeObj) return it,
+    /// which lets the other operand's type try the operation.
+    UnsupportedOperation {
+        operator: &'static str,
+        left: Message,
+        right: Option<Message>,
+    },
+    /// [`Obj::cast`](crate::Obj::cast) to a type the object does not have.
+    MismatchedCast {
+        expected: &'static str,
+        found: Message,
+    },
+    /// Two keys of a deserialized dictionary that became equal when restored.
+    DuplicateKey {
+        key: String,
+    },
+}
+
+impl fmt::Display for ObjError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Unresolved(message) => write!(f, "Unresolved object: {message}"),
+            Self::UnsupportedOperation { operator, left, right: None } => {
+                write!(f, "Unsupported operation: `{operator}` is not defined for {left}")
+            }
+            Self::UnsupportedOperation { operator, left, right: Some(right) } => {
+                write!(f, "Unsupported operation: `{operator}` is not defined between {left} and {right}")
+            }
+            Self::MismatchedCast { expected, found } => {
+                write!(f, "Cannot cast an object of type {found} to {expected}")
+            }
+            Self::DuplicateKey { key } => write!(
+                f,
+                "Duplicate dictionary key {key}: two stored keys became equal when restored"
+            ),
+        }
+    }
+}
+
+impl StdError for ObjError {}
+
+/// A type or built-in the engine does not know, or a type it cannot register.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub enum RegistryError {
+    /// An object type the engine has not registered.
+    UnregisteredType(Arc<str>),
+    /// A deserialized built-in ([`Function::Deferred`](crate::Function::Deferred)) whose name
+    /// matches no built-in of the engine: no global when `ty` is `None`, no method of `ty`
+    /// otherwise.
+    MissingBuiltin {
+        name: Arc<str>,
+        ty: Option<Type>,
+        reason: &'static str,
+    },
+    /// A type registered twice under the same name.
+    DuplicateType(Arc<str>),
+    /// A type name that is not a valid identifier, or that the language reserves (a keyword
+    /// or a built-in type name).
+    ReservedName(Arc<str>),
+}
+
+impl fmt::Display for RegistryError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::UnregisteredType(name) => write!(f, "Unknown object type `{name}`: the engine has not registered it"),
+            Self::MissingBuiltin { name, ty: None, reason } => write!(f, "Missing builtin `{name}`: {reason}"),
+            Self::MissingBuiltin { name, ty: Some(ty), reason } => write!(f, "Missing builtin `{ty}::{name}`: {reason}"),
+            Self::DuplicateType(name) => write!(f, "The object type `{name}` is already registered"),
+            Self::ReservedName(name) => write!(
+                f,
+                "Cannot register an object type named `{name}`: the name is reserved or not a valid identifier"
+            ),
+        }
+    }
+}
+
+impl StdError for RegistryError {}
+
+macro_rules! from_group {
+    ($($group:ident => $variant:ident),* $(,)?) => {
+        $(
+            impl From<$group> for Error {
+                fn from(error: $group) -> Self {
+                    Self::$variant(error)
+                }
+            }
+        )*
+    };
+}
+
+from_group!(
+    IdentifierError => InvalidIdentifier,
+    ArithmeticError => Arithmetic,
+    LookupError => Lookup,
+    ConversionError => Conversion,
+    LimitError => Limit,
+    ObjError => Obj,
+    RegistryError => Registry,
+);
 
 /// A host error carried through an evaluation. Cloning shares it.
 ///
@@ -613,6 +870,36 @@ impl fmt::Display for HostError {
 }
 
 impl Error {
+    /// [`LimitError::ForbiddenAllocation`] for `operation`.
+    pub fn forbidden_allocation(operation: &'static str) -> Self {
+        Self::Limit(LimitError::ForbiddenAllocation(Some(operation)))
+    }
+
+    /// The error of `value.member` for a member the value lacks. Describes the value by its
+    /// rendering, or by its type alone when the evaluation forbids allocations.
+    pub(crate) fn unknown_member(member: &Index, value: &Value) -> Self {
+        let value = if alloc_forbidden() { value.type_message() } else { Message::Owned(value.diagnostic()) };
+        Self::Lookup(LookupError::UnknownMember { member: member.clone(), value })
+    }
+
+    /// The error of `dict[key]` for an absent key.
+    pub(crate) fn unknown_key(key: &Value) -> Self {
+        let key = if alloc_forbidden() { Message::Static("") } else { Message::Owned(key.diagnostic()) };
+        Self::Lookup(LookupError::UnknownKey { key })
+    }
+
+    /// Returns `true` when the underlying error is [`LookupError::UnknownMember`](crate::LookupError::UnknownMember): the value
+    /// has no member of that name, as opposed to a member that failed.
+    pub fn is_unknown_member(&self) -> bool {
+        matches!(self.without_context(), Self::Lookup(LookupError::UnknownMember { .. }))
+    }
+
+    /// Returns `true` when the underlying error is [`ObjError::UnsupportedOperation`]: the
+    /// operand's type does not define the operator, so the other operand may.
+    pub fn is_unsupported_operation(&self) -> bool {
+        matches!(self.without_context(), Self::Obj(ObjError::UnsupportedOperation { .. }))
+    }
+
     /// Wraps the error in [`Error::Context`] with `message`.
     ///
     /// During an evaluation that forbids allocations, the error is returned unchanged: the
@@ -646,157 +933,149 @@ impl Error {
         })
     }
 
+    /// The name of the underlying error, as [`to_dict`](Self::to_dict) gives it in `kind`: the
+    /// variant's name, or for a grouped error the name of its inner variant (`"DivisionByZero"`,
+    /// `"StepLimit"`).
+    pub fn kind(&self) -> &'static str {
+        match self.without_context() {
+            Error::Lexical { .. } => "Lexical",
+            Error::Syntax { .. } => "Syntax",
+            Error::UnclosedFormula => "UnclosedFormula",
+            Error::InvalidJoker => "InvalidJoker",
+            Error::InvalidIdentifier(_) => "InvalidIdentifier",
+            Error::Type(_) => "Type",
+            Error::InvalidArgument(_) => "InvalidArgument",
+            Error::InvalidOperation(_) => "InvalidOperation",
+            Error::Arity { .. } => "Arity",
+            Error::Arithmetic(ArithmeticError::DivisionByZero(_)) => "DivisionByZero",
+            Error::Arithmetic(ArithmeticError::Overflow(_)) => "Overflow",
+            Error::Arithmetic(ArithmeticError::NumericDomain(_)) => "NumericDomain",
+            Error::Lookup(LookupError::UnknownVariable { .. }) => "UnknownVariable",
+            Error::Lookup(LookupError::UnknownMember { .. }) => "UnknownMember",
+            Error::Lookup(LookupError::UnknownKey { .. }) => "UnknownKey",
+            Error::Lookup(LookupError::IndexOutOfBounds { .. }) => "IndexOutOfBounds",
+            Error::Conversion(ConversionError::InvalidInteger { .. }) => "InvalidInteger",
+            Error::Conversion(ConversionError::InvalidFloat { .. }) => "InvalidFloat",
+            Error::Limit(LimitError::Recursion { .. }) => "RecursionLimit",
+            Error::Limit(LimitError::Memory { .. }) => "AllocationLimit",
+            Error::Limit(LimitError::AllocationFailed { .. }) => "AllocationFailed",
+            Error::Limit(LimitError::Steps { .. }) => "StepLimit",
+            Error::Limit(LimitError::ForbiddenAllocation(_)) => "ForbiddenAllocation",
+            Error::Obj(ObjError::Unresolved(_)) => "UnresolvedObj",
+            Error::Obj(ObjError::UnsupportedOperation { .. }) => "UnsupportedOperation",
+            Error::Obj(ObjError::MismatchedCast { .. }) => "MismatchedCast",
+            Error::Obj(ObjError::DuplicateKey { .. }) => "DuplicateKey",
+            Error::Registry(RegistryError::UnregisteredType(_)) => "UnregisteredObjType",
+            Error::Registry(RegistryError::MissingBuiltin { .. }) => "MissingBuiltin",
+            Error::Registry(RegistryError::DuplicateType(_)) => "DuplicateType",
+            Error::Registry(RegistryError::ReservedName(_)) => "ReservedTypeName",
+            Error::User(_) => "User",
+            Error::Context { .. } => "Context",
+            Error::Misc { .. } => "Misc",
+            Error::Host(_) => "Host",
+        }
+    }
+
+    /// The group of the underlying error, as [`to_dict`](Self::to_dict) gives it in `group`:
+    /// `"Arithmetic"`, `"Lookup"`, `"Conversion"`, `"Limit"`, `"Obj"` or `"Registry"`, or
+    /// `None` for an ungrouped error.
+    pub fn group(&self) -> Option<&'static str> {
+        match self.without_context() {
+            Error::Arithmetic(_) => Some("Arithmetic"),
+            Error::Lookup(_) => Some("Lookup"),
+            Error::Conversion(_) => Some("Conversion"),
+            Error::Limit(_) => Some("Limit"),
+            Error::Obj(_) => Some("Obj"),
+            Error::Registry(_) => Some("Registry"),
+            _ => None,
+        }
+    }
+
     /// The error as a formula dictionary, as the handler of `try(f, handler)` receives it:
     ///
     /// ```text
-    /// {kind: "IndexOutOfBounds", msg: "Index 5 out of bounds: ...", data: {index: 5, length: 3}}
+    /// {kind: "IndexOutOfBounds", group: "Lookup", msg: "Index 5 out of bounds: ...", data: {index: 5, length: 3}}
     /// ```
     ///
-    /// `kind` is the name of the innermost variant (context layers are skipped), `msg` is the
-    /// full message with context, and `data` holds the variant's fields. Lexical and syntax
-    /// errors nest their own `{kind, data}` under `data.source`.
+    /// `kind` is [`kind`](Self::kind), `group` is [`group`](Self::group) (or `null`), `msg` is
+    /// the full message with context, and `data` holds the variant's fields. Lexical and
+    /// syntax errors nest their own `{kind, data}` under `data.source`.
     pub fn to_dict(&self) -> Value {
         let source = self.without_context();
-        let mut dict = IndexMap::new();
         let mut data = IndexMap::new();
-        let kind = match source {
-            Error::Lexical { position, kind } => {
-                data.insert(Key("position".into()), Value::Int(*position as i64));
-                data.insert(Key("source".into()), kind.to_dict());
-                "Lexical"
-            },
-            Error::Syntax { token_index, kind } => {
-                data.insert(Key("index".into()), Value::Int(*token_index as i64));
-                data.insert(Key("source".into()), kind.to_dict());
-
-                "Syntax"
-            },
-            Error::Type(_) => {
-                //data.insert("type".into(), EvalValue::String(tp.clone().into()));
-                "Type"
-            },
-            Error::UnresolvedObj(message) => {
-                data.insert(Key("message".into()), Value::String(message.clone().arc()));
-                "UnresolvedObj"
-            },
-            Error::UnregisteredObjType(nm) => {
-                data.insert(Key("name".into()), Value::String(nm.clone()));
-                "UnregiteredObjType"
-            }
-            Error::MismatchedCast(message) => {
-                data.insert(Key("message".into()), Value::String(message.clone().arc()));
-                "MismatchedCast"
-            }
-            Error::InvalidArgument(_) => {
-                //data.insert("arg".into(), EvalValue::String(arg.clone().into()));
-                "InvalidArgument"
-            },
-            Error::InvalidOperation { message } => {
-                data.insert(Key("message".into()), message.clone().into());
-                "InvalidOperation"
-            },
-            Error::DivisionByZero(_) => {
-                "DivisionByZero"
-            },
-            Error::Overflow(_) => {
-                "Overflow"
-            },
-            Error::NumericDomain(_) => {
-                "NumericDomain"
-            },
-            Error::User(_) => {
-                "User"
-            },
-            Error::UnknownVariable { name, available: _ } => {
-                data.insert(Key("name".into()), Value::String(name.clone()));
-                "UnknownVariable"
-            },
-            Error::UnknownMember { member, value } => {
-                data.insert(Key("member".into()), Value::String(member.clone().into()));
-                data.insert(Key("value".into()), Value::String(value.clone().into()));
-                "UnknownMember"
-            },
-            Error::UnknownKey { key } => {
-                data.insert(Key("key".into()), Value::String(key.clone().into()));
-                "UnknownKey"
-            },
-            Error::IndexOutOfBounds { index, length } => {
-                data.insert(Key("index".into()), Value::Int(*index as i64));
-                data.insert(Key("length".into()), Value::Int(*length as i64));
-                "IndexOutOfBounds"
-            },
-            Error::Arity { function, expected, actual } => {
-                data.insert(Key("function".into()), Value::String(function.clone().into()));
-                data.insert(Key("expected".into()), expected.to_dict());
-                data.insert(Key("actual".into()), Value::Int(*actual as i64));
-                "Arity"
-            },
-            Error::RecursionLimit { limit, call_chain: _ } => {
-                data.insert(Key("limit".into()), Value::Int(*limit as i64));
-                // data.insert("call_chain".into(), EvalValue::Array(call_chain.iter().map(|s| EvalValue::String(s.clone().into())).collect()));
-                "RecursionLimit"
-            },
-            Error::AllocationLimit { requested, used, limit } => {
-                data.insert(Key("requested".into()), Value::Int(*requested as i64));
-                data.insert(Key("used".into()), Value::Int(*used as i64));
-                data.insert(Key("limit".into()), Value::Int(*limit as i64));
-                "AllocationLimit"
-            },
-            Error::AllocationFailed { requested } => {
-                data.insert(Key("requested".into()), Value::Int(*requested as i64));
-                "AllocationFailed"
-            },
-            Error::StepLimit { limit } => {
-                // Saturate: a limit above i64::MAX is effectively unlimited anyway.
-                data.insert(Key("limit".into()), Value::Int(i64::try_from(*limit).unwrap_or(i64::MAX)));
-                "StepLimit"
-            },
-            Error::InvalidInteger { value, source: _ } => {
-                data.insert(Key("value".into()), Value::String(value.clone().into()));
-                "InvalidInteger"
-            },
-            Error::InvalidFloat { value, source: _ } => {
-                data.insert(Key("value".into()), Value::String(value.clone().into()));
-                "InvalidFloat"
-            },
-            Error::InvalidJoker => {
-                "InvalidJoker"
-            },
-            Error::InvalidIdentifier { value } => {
-                data.insert(Key("value".into()), Value::String(value.clone().into()));
-                "InvalidIdentifier"
-            },
-            Error::UnclosedFormula => {
-                "UnclosedFormula"
-            },
-            Error::ForbiddenAllocation(msg) => {
-                if let Some(msg) = msg {
-                    data.insert(Key("message".into()), Value::String((*msg).into()));
-                }
-                "ForbiddenAllocation"
-            },
-            Error::MissingBuiltin { name, message } => {
-                data.insert(Key("name".into()), Value::String(name.clone().into()));
-                data.insert(Key("message".into()), Value::String(message.clone().into()));
-                "MissingBuiltin"
-            },
-            Error::Context { message: _, source } => {
-                data.insert(Key("source".into()), source.to_dict());
-                "Context"
-            },
-            Error::Misc { message } => {
-                data.insert(Key("message".into()), Value::String(message.clone().into()));
-                "Misc"
-            }
-            Error::Host(error) => {
-                data.insert(Key("message".into()), Value::String(error.to_string().into()));
-                "Host"
-            }
+        let mut put = |name: &str, value: Value| {
+            data.insert(Key(name.into()), value);
         };
-        dict.insert(Key("kind".into()), Value::String(kind.into()));
+        let text = |text: &str| Value::String(text.into());
+        match source {
+            Error::Lexical { position, kind } => {
+                put("position", Value::Int(*position as i64));
+                put("source", kind.to_dict());
+            }
+            Error::Syntax { token_index, kind } => {
+                put("index", Value::Int(*token_index as i64));
+                put("source", kind.to_dict());
+            }
+            Error::InvalidIdentifier(IdentifierError { name }) => put("value", Value::String(name.clone())),
+            Error::InvalidOperation(message) => put("message", message.clone().into()),
+            Error::Arity { function, expected, actual } => {
+                put("function", text(function));
+                put("expected", expected.to_dict());
+                put("actual", Value::Int(*actual as i64));
+            }
+            Error::Lookup(LookupError::UnknownVariable { name, .. }) => put("name", Value::String(name.clone())),
+            Error::Lookup(LookupError::UnknownMember { member, value }) => {
+                put("member", member.clone().into());
+                put("value", value.clone().into());
+            }
+            Error::Lookup(LookupError::UnknownKey { key }) => put("key", key.clone().into()),
+            Error::Lookup(LookupError::IndexOutOfBounds { index, length }) => {
+                put("index", Value::Int(*index as i64));
+                put("length", Value::Int(*length as i64));
+            }
+            Error::Conversion(ConversionError::InvalidInteger { value, .. } | ConversionError::InvalidFloat { value, .. }) => {
+                put("value", value.clone().into())
+            }
+            Error::Limit(LimitError::Recursion { limit, .. }) => put("limit", Value::Int(*limit as i64)),
+            Error::Limit(LimitError::Memory { requested, used, limit }) => {
+                put("requested", Value::Int(*requested as i64));
+                put("used", Value::Int(*used as i64));
+                put("limit", Value::Int(*limit as i64));
+            }
+            Error::Limit(LimitError::AllocationFailed { requested }) => put("requested", Value::Int(*requested as i64)),
+            // Saturate: a limit above i64::MAX is effectively unlimited anyway.
+            Error::Limit(LimitError::Steps { limit }) => put("limit", Value::Int(i64::try_from(*limit).unwrap_or(i64::MAX))),
+            Error::Limit(LimitError::ForbiddenAllocation(Some(operation))) => put("message", text(operation)),
+            Error::Obj(ObjError::Unresolved(message)) => put("message", message.clone().into()),
+            Error::Obj(ObjError::UnsupportedOperation { operator, left, right }) => {
+                put("operator", text(operator));
+                put("left", left.clone().into());
+                put("right", right.clone().map_or(Value::Null, Value::from));
+            }
+            Error::Obj(ObjError::MismatchedCast { expected, found }) => {
+                put("expected", text(expected));
+                put("found", found.clone().into());
+            }
+            Error::Obj(ObjError::DuplicateKey { key }) => put("key", text(key)),
+            Error::Registry(
+                RegistryError::UnregisteredType(name) | RegistryError::DuplicateType(name) | RegistryError::ReservedName(name),
+            ) => put("name", Value::String(name.clone())),
+            Error::Registry(RegistryError::MissingBuiltin { name, ty, reason }) => {
+                put("name", Value::String(name.clone()));
+                put("type", ty.clone().map_or(Value::Null, Value::Type));
+                put("message", text(reason));
+            }
+            Error::Context { source, .. } => put("source", source.to_dict()),
+            Error::Misc { message } => put("message", text(message)),
+            Error::Host(error) => put("message", text(&error.to_string())),
+            _ => {}
+        }
+        let mut dict = IndexMap::new();
+        dict.insert(Key("kind".into()), text(self.kind()));
+        dict.insert(Key("group".into()), self.group().map_or(Value::Null, text));
         dict.insert(Key("msg".into()), Value::String(self.to_string().into()));
-        dict.insert(Key("data".into()), Value::Dict(Arc::from(data)));
-        Value::Dict(Arc::from(dict))
+        dict.insert(Key("data".into()), Value::dict(data.into()));
+        Value::dict(dict.into())
     }
 }
 
@@ -805,116 +1084,25 @@ impl fmt::Display for Error {
         match self {
             Self::Lexical { position, kind } => write!(f, "{kind} (character {position})")?,
             Self::Syntax { token_index, kind } => write!(f, "{kind} (token {token_index})")?,
-            Self::Type(message)
-            | Self::InvalidArgument(message)
-            | Self::DivisionByZero(message)
-            | Self::Overflow(message)
-            | Self::NumericDomain(message)
-            | Self::User(message) => f.write_str(message)?,
-            Self::UnknownVariable { name, available } if available.is_empty() => write!(
-                f,
-                "Unknown name `{name}`: no variable with this name is visible"
-            )?,
-            Self::UnknownVariable { name, available } => write!(
-                f,
-                "Unknown name `{name}`: no variable with this name is visible. Available names: {available}"
-            )?,
-            Self::UnknownMember { member, value } if member.is_empty() && value.is_empty() => write!(
-                f,
-                "Unknown member: no stored value or method with this name exists"
-            )?,
-            Self::UnknownMember { member, value } => write!(
-                f,
-                "Unknown member {member} on {value}: no stored value or method with this name exists"
-            )?,
-            Self::UnknownKey { key } => write!(f, "Unknown dictionary key: {key}")?,
-            Self::InvalidOperation { message } => write!(f, "Invalid operation: {message}")?,
-            Self::IndexOutOfBounds { index, length: 0 } => {
-                write!(f, "Index {index} out of bounds: the sequence is empty")?
-            }
-            Self::IndexOutOfBounds { index, length } => write!(
-                f,
-                "Index {index} out of bounds: the sequence contains {length} element(s), so valid indexes range from {} to {}",
-                -(*length as i128),
-                length - 1
-            )?,
-            Self::Arity {
-                function,
-                expected,
-                actual,
-            } if function.is_empty() => write!(
+            Self::UnclosedFormula => write!(f, "Unclosed spliced formula: missing closing `}}`")?,
+            Self::InvalidJoker => write!(f, "Invalid use of joker")?,
+            Self::InvalidIdentifier(error) => write!(f, "{error}")?,
+            Self::Type(message) | Self::InvalidArgument(message) | Self::User(message) => f.write_str(message)?,
+            Self::InvalidOperation(message) => write!(f, "Invalid operation: {message}")?,
+            Self::Arity { function, expected, actual } if function.is_empty() => write!(
                 f,
                 "The function requires {expected} argument(s), but {actual} were provided"
             )?,
-            Self::Arity {
-                function,
-                expected,
-                actual,
-            } => write!(
+            Self::Arity { function, expected, actual } => write!(
                 f,
                 "{function} requires {expected} argument(s), but {actual} were provided"
             )?,
-            Self::RecursionLimit { limit, call_chain } if call_chain.is_empty() => write!(
-                f,
-                "Maximum function call depth ({limit}) exceeded"
-            )?,
-            Self::RecursionLimit { limit, call_chain } => write!(
-                f,
-                "Maximum function call depth ({limit}) exceeded: {call_chain}"
-            )?,
-            Self::AllocationLimit { requested, used, limit } => write!(
-                f,
-                "Memory limit exceeded: this formula needs {requested} more byte(s) but has already used {used} of its {limit}-byte budget"
-            )?,
-            Self::AllocationFailed { requested } => write!(
-                f,
-                "Out of memory: the system refused to allocate {requested} byte(s)"
-            )?,
-            Self::StepLimit { limit } => write!(
-                f,
-                "Step limit exceeded: this formula took more than {limit} evaluation steps"
-            )?,
-            Self::InvalidInteger { value, .. } => write!(
-                f,
-                "Cannot convert {value} to an integer: the string is not a valid integer representation"
-            )?,
-            Self::InvalidFloat { value, .. } => write!(
-                f,
-                "Cannot convert {value} to a number: the string is not a valid numeric representation"
-            )?,
-            Self::InvalidJoker => write!(
-                f,
-                "Invalid use of joker"
-            )?,
-            Self::InvalidIdentifier { value } => write!(
-                f,
-                "Invalid identifier: `{value}`"
-            )?,
-            Self::UnclosedFormula => write!(
-                f,
-                "Unclosed spliced formula: missing closing `}}`"
-            )?,
-            Self::UnresolvedObj(message) => write!(
-                f,
-                "Attempted to use or cast an unresolved object: {message}"
-            )?,
-            Self::UnregisteredObjType(name) => write!(
-                f,
-                "Attempted to resolve an unregistered object type: {name}"
-            )?,
-            Self::MismatchedCast(message) => write!(
-                f,
-                "Attempted to cast a value to an incompatible type: {message}"
-            )?,
-            Self::MissingBuiltin { name, message } => write!(
-                f,
-                "Missing builtin `{name}`: {message}"
-            )?,
-            Self::ForbiddenAllocation(msg) => write!(
-                f,
-                "Allocation attempted when allocations are forbidden by the engine{}",
-                msg.map_or("".into(), |m| format!(": {m}"))
-            )?,
+            Self::Arithmetic(error) => write!(f, "{error}")?,
+            Self::Lookup(error) => write!(f, "{error}")?,
+            Self::Conversion(error) => write!(f, "{error}")?,
+            Self::Limit(error) => write!(f, "{error}")?,
+            Self::Obj(error) => write!(f, "{error}")?,
+            Self::Registry(error) => write!(f, "{error}")?,
             Self::Context { message, .. } => f.write_str(message)?,
             Self::Misc { message } => write!(f, "Error: {message}")?,
             // The host error is shown here rather than listed as a `source`, so that the
@@ -935,8 +1123,7 @@ impl StdError for Error {
         match self {
             Self::Context { source, .. } => Some(source.as_ref()),
             Self::Lexical { kind, .. } => kind.source(),
-            Self::InvalidInteger { source, .. } => Some(source),
-            Self::InvalidFloat { source, .. } => Some(source),
+            Self::Conversion(error) => error.source(),
             _ => None,
         }
     }
@@ -972,6 +1159,13 @@ impl<T> ResultContext<T> for Result<T> {
 // placeholders included ("Cannot add {} and {}"): it is `'static`, so nothing is allocated,
 // and it still says what went wrong. The arguments are not evaluated in that case.
 macro_rules! error {
+    ($group:ident :: $variant:ident, $template:literal $($arg:tt)*) => {
+        $crate::err::Error::from(if $crate::err::alloc_forbidden() {
+            $crate::err::$group::$variant($crate::err::Message::Static($template))
+        } else {
+            $crate::err::$group::$variant($crate::err::Message::Owned(format!($template $($arg)*)))
+        })
+    };
     ($variant:ident, $template:literal $($arg:tt)*) => {
         if $crate::err::alloc_forbidden() {
             $crate::err::Error::$variant($crate::err::Message::Static($template))
@@ -982,11 +1176,14 @@ macro_rules! error {
 }
 
 macro_rules! bail {
+    ($group:ident :: $variant:ident, $($arg:tt)*) => {
+        return Err($crate::err::error!($group::$variant, $($arg)*))
+    };
     ($variant:ident, $($arg:tt)*) => {
         return Err($crate::err::error!($variant, $($arg)*))
     };
 }
 
-use crate::{parser::Token, values::{Key, Value}};
+use crate::{expr::Index, parser::Token, values::{Dict, Key, Type, Value}};
 
 pub(crate) use {bail, error};

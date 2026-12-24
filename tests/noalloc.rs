@@ -22,7 +22,7 @@
 //! NOALLOC_TRACE=1 cargo test --test noalloc let_simple -- --nocapture
 //! ```
 
-use formulas::{Env, Error, Value, Engine, Parser, Tokenizer};
+use formulas::{ArithmeticError, LimitError, LookupError, Env, Error, Value, Engine, Parser, Tokenizer};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 
@@ -162,7 +162,7 @@ fn check_forbidden(source: &str) {
     match result {
         Ok(value) => panic!("`{source}` succeeded with {value} ({allocations} allocation(s)); expected ForbiddenAllocation"),
         Err(error) => assert!(
-            matches!(error.without_context(), Error::ForbiddenAllocation(_)),
+            matches!(error.without_context(), Error::Limit(LimitError::ForbiddenAllocation(_))),
             "`{source}`: expected ForbiddenAllocation, got {error:#}"
         ),
     }
@@ -257,6 +257,9 @@ mod access {
         dict_member: "d.b",
         list_len: "len(xs)",
         string_len: "len(s)",
+        full_list_slice: "xs[:]",
+        full_string_slice: "s[0:5:1]",
+        clamped_full_slice: "xs[-10:10]",
     }
 }
 
@@ -358,12 +361,12 @@ mod refused {
 mod errors {
     use super::*;
     err! {
-        unknown_variable: "missing" => Error::UnknownVariable { .. },
-        unknown_in_let: "let y = 1 for missing" => Error::UnknownVariable { .. },
-        unknown_member: "d.missing" => Error::UnknownMember { .. } | Error::UnknownKey { .. },
-        unknown_key: "d['missing']" => Error::UnknownKey { .. } | Error::UnknownMember { .. },
-        index_out_of_bounds: "xs[10]" => Error::IndexOutOfBounds { .. },
-        division_by_zero: "1 / 0" => Error::DivisionByZero(_),
+        unknown_variable: "missing" => Error::Lookup(LookupError::UnknownVariable { .. }),
+        unknown_in_let: "let y = 1 for missing" => Error::Lookup(LookupError::UnknownVariable { .. }),
+        unknown_member: "d.missing" => Error::Lookup(LookupError::UnknownMember { .. }) | Error::Lookup(LookupError::UnknownKey { .. }),
+        unknown_key: "d['missing']" => Error::Lookup(LookupError::UnknownKey { .. }) | Error::Lookup(LookupError::UnknownMember { .. }),
+        index_out_of_bounds: "xs[10]" => Error::Lookup(LookupError::IndexOutOfBounds { .. }),
+        division_by_zero: "1 / 0" => Error::Arithmetic(ArithmeticError::DivisionByZero(_)),
         type_mismatch: "1 + d" => Error::Type(_),
         not_callable: "n(1)" => Error::Type(_),
         builtin_arity: "sin()" => Error::Arity { .. },
@@ -371,7 +374,7 @@ mod errors {
         destructure_mismatch: "let [a, b] = xs for a" => Error::InvalidArgument(_),
         destructure_non_list: "let [a] = n for a" => Error::Type(_),
         user_error: "error('boom')" => Error::User(_),
-        recursion_limit: "countdown(100)" => Error::RecursionLimit { .. } | Error::ForbiddenAllocation(_),
+        recursion_limit: "countdown(100)" => Error::Limit(LimitError::Recursion { .. }) | Error::Limit(LimitError::ForbiddenAllocation(_)),
         negative_sqrt: "sqrt(-1)" => Error::InvalidArgument(_),
     }
 
@@ -383,7 +386,7 @@ mod errors {
         let mut engine = noalloc_engine().with_max_steps(50);
         let (result, allocations) = measure(&mut engine, "countdown(15)", &env);
         let error = result.expect_err("expected the step limit");
-        assert!(matches!(error.without_context(), Error::StepLimit { .. }), "{error:#}");
+        assert!(matches!(error.without_context(), Error::Limit(LimitError::Steps { .. })), "{error:#}");
         assert_eq!(allocations, 0, "allocated {allocations} time(s) to report the step limit");
     }
 }
@@ -407,7 +410,7 @@ fn engine_level_flag_applies_to_evalexpr() {
     let env = fixture();
     let mut engine = Engine::new(Some(1)).with_allow_alloc(false);
     let error = engine.evalexpr(&parse("[1]"), &env).unwrap_err();
-    assert!(matches!(error.without_context(), Error::ForbiddenAllocation(_)), "{error:#}");
+    assert!(matches!(error.without_context(), Error::Limit(LimitError::ForbiddenAllocation(_))), "{error:#}");
     let (result, allocations) = {
         let ast = parse("let y = x for y * y");
         let _ = engine.evalexpr(&ast, &env);
@@ -425,7 +428,7 @@ fn evaluate_refuses_when_allocations_are_forbidden() {
     let mut engine = Engine::new(Some(1)).with_allow_alloc(false);
     match engine.evaluate("1 + 1", &env) {
         Ok(value) => panic!("evaluate succeeded with {value}; it parses, so it allocates"),
-        Err(error) => assert!(matches!(error.without_context(), Error::ForbiddenAllocation(_)), "{error:#}"),
+        Err(error) => assert!(matches!(error.without_context(), Error::Limit(LimitError::ForbiddenAllocation(_))), "{error:#}"),
     }
 }
 

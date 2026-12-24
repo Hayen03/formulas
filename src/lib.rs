@@ -93,7 +93,7 @@
 //! - steps ([`Engine::with_max_steps`], disabled by default), against runaway loops.
 //!
 //! Collections are reserved with `try_reserve`, so an allocation the system refuses fails
-//! with [`Error::AllocationFailed`], with or without a memory limit.
+//! with [`LimitError::AllocationFailed`], with or without a memory limit.
 //! [`Engine::evalexpr_noalloc`] evaluates a parsed formula without any heap allocation.
 //!
 //! # Serialization
@@ -112,17 +112,19 @@ pub(crate) mod values;
 pub(crate) mod expr;
 pub(crate) mod func;
 pub(crate) mod obj;
+pub(crate) mod restore;
 pub(crate) mod err;
 pub(crate) mod tracking;
 
 pub use utils::{split_fmt_str, validate_formula_syntax, has_formula_substitution, parse_next, full_formula, fully_wrapped_formula, is_identifier, value_or_formula};
 pub use func::{UserFunction, Closure, Function, FunctionSerializer, BuiltinFn};
-pub use values::{Key, Value, Type, ValueSerializer, DictSerializer};
+pub use values::{Key, Value, Type, List, Dict, ValueSerializer, DictSerializer};
 pub use parser::{UnaryOperator, BinaryOperator, Token, Tokenizer, Parser, is_reserved_binding, compile_expr, compile_fmt};
 pub use expr::{Index, Expr, Comprehension, ExprSerializer};
 pub use env::{BindingOrigin, BindingPattern, Env, EnvIterator};
 pub use engine::{Engine};
-pub use err::{Error, Result, Message, EvalError, LexError, SyntaxError, ArgumentCount, HostError};
+pub use err::{Error, Result, Message, EvalError, LexError, SyntaxError, ArgumentCount, HostError, IdentifierError, ArithmeticError, LookupError, ConversionError, LimitError, ObjError, RegistryError};
+pub use obj::{TypeObj, Obj, UnresolvedObj, ObjSerializer, Properties, Constructor, Resolver, Methods};
 pub use builtins::{GLOBAL_ENV};
 pub use tracking::{TrackingAllocator, is_active as tracking_active};
 

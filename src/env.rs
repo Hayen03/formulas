@@ -1,12 +1,12 @@
+use crate::err::IdentifierError;
 use indexmap::{IndexMap, IndexSet};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashSet};
 use std::sync::Arc;
 use std::sync::LazyLock;
 
-use crate::Engine;
 use crate::builtins::GLOBAL_ENV;
-use crate::err::{Error, Result, bail};
+use crate::err::{Result, bail};
 use crate::utils::is_identifier;
 use crate::values::Value;
 
@@ -129,6 +129,7 @@ impl<'a> Env<'a> {
     pub(crate) fn frame(parent: &'a Env<'a>, name: &'a str, value: Value) -> Env<'a> {
         let mut frame = Env::new();
         frame.parent.push(parent);
+        frame.unresolved = !value.is_resolved();
         frame.local = Some((name, value));
         frame
     }
@@ -137,10 +138,10 @@ impl<'a> Env<'a> {
     ///
     /// # Errors
     ///
-    /// [`Error::InvalidIdentifier`] when a key is not a valid identifier
+    /// [`IdentifierError`] when a key is not a valid identifier
     /// (see [`is_identifier`](crate::is_identifier)).
-    pub fn from_index_map(values: &IndexMap<Arc<str>, Value>) -> Result<Env<'static>> {
-        let unresolved = values.values().any(|v| !v.check_resolved());
+    pub fn from_index_map(values: &IndexMap<Arc<str>, Value>) -> Result<Env<'static>, IdentifierError> {
+        let unresolved = values.values().any(|value| !value.is_resolved());
         Ok(Env {
             parent: Parents::default(),
             local: None,
@@ -149,12 +150,12 @@ impl<'a> Env<'a> {
                     .iter()
                     .map(|(key, value)| {
                         if !is_identifier(key) {
-                            Err(Error::InvalidIdentifier { value: key.to_string() })
+                            Err(IdentifierError { name: key.clone() })
                         } else {
                             Ok((key.clone(), value.clone()))
                         }
                     })
-                    .collect::<Result<IndexMap<_, _>>>()?,
+                    .collect::<Result<IndexMap<_, _>, IdentifierError>>()?,
             ),
             origins: EMPTY_ORIGINS.clone(),
             unresolved,
@@ -165,7 +166,7 @@ impl<'a> Env<'a> {
     /// are known identifiers, such as closure captures. Free of allocation.
     pub(crate) fn from_arc_unchecked(values: Arc<IndexMap<Arc<str>, Value>>) -> Env<'static> {
         let mut env = Env::new();
-        env.unresolved = values.values().any(|v| !v.check_resolved());
+        env.unresolved = values.values().any(|value| !value.is_resolved());
         env.vars = values;
         env
     }
@@ -174,13 +175,13 @@ impl<'a> Env<'a> {
     ///
     /// # Errors
     ///
-    /// [`Error::InvalidIdentifier`] when a key is not a valid identifier
+    /// [`IdentifierError`] when a key is not a valid identifier
     /// (see [`is_identifier`](crate::is_identifier)).
-    pub fn from_arc(values: Arc<IndexMap<Arc<str>, Value>>) -> Result<Env<'static>> {
+    pub fn from_arc(values: Arc<IndexMap<Arc<str>, Value>>) -> Result<Env<'static>, IdentifierError> {
         if let Some(key) = values.keys().find(|key| !is_identifier(key)) {
-            return Err(Error::InvalidIdentifier { value: key.to_string() });
+            return Err(IdentifierError { name: key.clone() });
         }
-        let unresolved = values.values().any(|v| !v.check_resolved());
+        let unresolved = values.values().any(|value| !value.is_resolved());
         Ok(Env {
             parent: Parents::default(),
             local: None,
@@ -207,17 +208,17 @@ impl<'a> Env<'a> {
     ///
     /// # Errors
     ///
-    /// [`Error::InvalidIdentifier`] when `key` is not a valid identifier
+    /// [`IdentifierError`] when `key` is not a valid identifier
     /// (see [`is_identifier`](crate::is_identifier)).
-    pub fn insert(&mut self, key: impl Into<Arc<str>>, value: Value) -> Result<()> {
+    pub fn insert(&mut self, key: impl Into<Arc<str>>, value: Value) -> Result<(), IdentifierError> {
         let key: Arc<str> = key.into();
         if !is_identifier(&key) {
-            return Err(Error::InvalidIdentifier { value: key.to_string() });
+            return Err(IdentifierError { name: key.clone() });
         }
         if self.local.as_ref().is_some_and(|(name, _)| *name == key.as_ref()) {
             self.local = None;
         }
-        self.unresolved = self.unresolved || !value.check_resolved();
+        self.unresolved = self.unresolved || !value.is_resolved();
         let inner = Arc::make_mut(&mut self.vars);
         inner.insert(key.clone(), value);
         Arc::make_mut(&mut self.origins).shift_remove(key.as_ref());
@@ -229,21 +230,21 @@ impl<'a> Env<'a> {
     ///
     /// # Errors
     ///
-    /// [`Error::InvalidIdentifier`] when a key is not a valid identifier; the environment is
+    /// [`IdentifierError`] when a key is not a valid identifier; the environment is
     /// then left unchanged.
-    pub fn extend(&mut self, values: &IndexMap<Arc<str>, Value>) -> Result<()> {
+    pub fn extend(&mut self, values: &IndexMap<Arc<str>, Value>) -> Result<(), IdentifierError> {
         let inner = Arc::make_mut(&mut self.vars);
         let origins = Arc::make_mut(&mut self.origins);
         // Validate all keys before inserting any values.
         for key in values.keys() {
             if !is_identifier(key) {
-                return Err(Error::InvalidIdentifier { value: key.to_string() });
+                return Err(IdentifierError { name: key.clone() });
             }
         }
         for (key, value) in values {
             inner.insert(key.clone(), value.clone());
             origins.shift_remove(key.as_ref());
-            self.unresolved = self.unresolved || !value.check_resolved();
+            self.unresolved = self.unresolved || !value.is_resolved();
         }
         if self.local.as_ref().is_some_and(|(name, _)| values.contains_key(*name)) {
             self.local = None;
@@ -349,7 +350,7 @@ impl<'a> Env<'a> {
             local: None,
             vars: self.vars.clone(),
             origins: self.origins.clone(),
-            unresolved: false,
+            unresolved: self.unresolved,
         };
         let mut solidified = if self.parent.is_empty() {
             own
@@ -404,20 +405,26 @@ impl<'a> Env<'a> {
         }
     }
 
-    pub fn check_resolved(&self) -> bool {
+    /// Returns `false` when one of this environment's own bindings is unresolved (see
+    /// [`Value::is_resolved`]). Parents are not checked. O(1).
+    pub fn is_resolved(&self) -> bool {
         !self.unresolved
     }
 
-    /// Restores this environment, resolving all its bindings using the given engine.
-    pub fn restore(&self, eng: &Engine) -> Result<Env<'a>> {
-        let new_map = self.vars.iter().map(|(k, v)| {
-            let restored_value = eng.restore_value(v)?;
-            Ok((k.clone(), restored_value))
-        }).collect::<Result<indexmap::IndexMap<Arc<str>, Value>>>()?;
+    /// Returns a copy with each own binding passed through `restore`, parents kept.
+    pub(crate) fn restore_with(&self, restore: &mut dyn FnMut(&Value) -> Result<Value>) -> Result<Env<'a>> {
+        let mut vars = IndexMap::with_capacity(self.vars.len());
+        for (name, value) in self.vars.iter() {
+            vars.insert(name.clone(), restore(value)?);
+        }
+        let local = match &self.local {
+            Some((name, value)) => Some((*name, restore(value)?)),
+            None => None,
+        };
         Ok(Env {
             parent: self.parent.clone(),
-            local: self.local.clone(),
-            vars: Arc::new(new_map),
+            local,
+            vars: Arc::new(vars),
             origins: self.origins.clone(),
             unresolved: false,
         })
@@ -591,7 +598,7 @@ impl BindingPattern {
     /// A type error when `value` is not a list. [`Error::InvalidArgument`] when the pattern has
     /// more than one rest capture, or the list has the wrong length.
     pub(crate) fn list_extra(&self, patterns: &[BindingPattern], value: &Value) -> Result<usize> {
-        let Value::List(values) = value else {
+        let Value::List { list: values, .. } = value else {
             bail!(Type,
                 "Pattern {self} requires a list, got {}",
                 value.diagnostic()
@@ -633,7 +640,7 @@ impl BindingPattern {
             }
             Self::List(patterns) => {
                 let extra = self.list_extra(patterns, &value)?;
-                let Value::List(values) = &value else {
+                let Value::List { list: values, .. } = &value else {
                     unreachable!("list_extra accepts only lists")
                 };
                 let required = values.len() - extra;
@@ -648,7 +655,7 @@ impl BindingPattern {
                         let end = index + values.len() - required;
                         if name != "_" {
                             // can discard the result as we know the name is a valid identifier.
-                            let _ = env.insert(name.as_str(), Value::List(values[index..end].into()));
+                            let _ = env.insert(name.as_str(), Value::list(values[index..end].into()));
                         }
                         index = end;
                     } else {

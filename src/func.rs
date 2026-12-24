@@ -19,6 +19,9 @@ pub struct UserFunction {
     /// Whether the body reads `args`. Computed by [`UserFunction::new`], so that calls to
     /// functions that ignore it skip building the argument list.
     pub(crate) uses_args: bool,
+    /// Whether a literal of the body holds an unresolved value. Computed by
+    /// [`UserFunction::new`].
+    pub(crate) unresolved: bool,
 }
 /// Writes the function as formula source: `fn a, b -> body`, or `fn -> body` when it takes
 /// its arguments only through `args`.
@@ -45,9 +48,15 @@ impl UserFunction {
         body.collect_free_variables(&bound, &mut free);
         Self {
             uses_args: free.contains("args"),
+            unresolved: !body.is_resolved(),
             parameters,
             body,
         }
+    }
+
+    /// Returns `false` when a literal of the body holds an unresolved value. O(1).
+    pub fn is_resolved(&self) -> bool {
+        !self.unresolved
     }
 
     /// Returns the parameter patterns, or `None` for `fn -> body`.
@@ -163,6 +172,12 @@ impl TryFrom<FormulaClosureSerializer> for Closure {
 }
 
 impl Closure {
+    /// Returns `false` when the body or a captured value is unresolved. Checks the flag of
+    /// each capture.
+    pub fn is_resolved(&self) -> bool {
+        self.definition.is_resolved() && self.captures.values().all(Value::is_resolved)
+    }
+
     /// Wraps a function definition with no captures.
     pub fn without_captures(definition: UserFunction) -> Self {
         Self {
@@ -201,21 +216,35 @@ pub type BuiltinFn = dyn Fn(&[Value], &mut Engine, &Env) -> Result<Value> + Send
 pub enum Function {
     /// A function written in the formula language, with its captured variables.
     User(Closure),
-    /// A function implemented in Rust, with the name it is registered under. The name is
-    /// serialized and shown in errors.
+    /// A function implemented in Rust, with the name it is registered under and the type it
+    /// is a method of (`None` for a global). Both are serialized; the name is shown in errors.
     Builtin {
         name: Arc<str>, 
         ty: Option<Type>,
         func: Arc<BuiltinFn>,
     },
-    /// A deserialized built-in, holding its registered name. The first call looks the name up
-    /// among the engine globals and fails with [`Error::MissingBuiltin`](crate::Error::MissingBuiltin)
-    /// when no global built-in has it.
+    /// A deserialized built-in: its registered name, and the type it is a method of (`None`
+    /// for a global). Evaluation resolves it as it reads it, among the engine globals or the
+    /// methods of `ty`, and fails with
+    /// [`RegistryError::MissingBuiltin`](crate::RegistryError::MissingBuiltin) when nothing has
+    /// that name.
     Deferred {
         name: Arc<str>,
         ty: Option<Type>,
     },
 }
+impl Function {
+    /// Returns `false` for a deserialized built-in ([`Function::Deferred`]) and for a closure
+    /// holding an unresolved value.
+    pub fn is_resolved(&self) -> bool {
+        match self {
+            Self::User(closure) => closure.is_resolved(),
+            Self::Builtin { .. } => true,
+            Self::Deferred { .. } => false,
+        }
+    }
+}
+
 /// Writes `<closure source>` for user functions and `<builtin name>` for built-ins.
 impl std::fmt::Display for Function {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

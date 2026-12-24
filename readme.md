@@ -39,7 +39,7 @@ fn main() -> formulas::Result<()> {
 
 ## Errors
 
-Every fallible function returns `formulas::Result`, with the single error type `formulas::Error`. Errors gather context as they pass through formulas and calls:
+Every fallible function returns `formulas::Result`, with the error type `formulas::Error`. Related variants are grouped: `Error::Limit(LimitError)`, `Error::Lookup(LookupError)`, `Error::Arithmetic(ArithmeticError)`, `Error::Conversion(ConversionError)`, `Error::Obj(ObjError)` and `Error::Registry(RegistryError)`. Functions that fail in one group only return that group's type, which `?` converts into `Error`. Errors gather context as they pass through formulas and calls:
 
 - `error.without_context()` returns the underlying variant, to match on;
 - `format!("{error:#}")` shows the full context chain;
@@ -64,15 +64,21 @@ let mut engine = Engine::new(None).with_globals(globals.with_parent(&GLOBAL_ENV)
 
 A built-in that builds large values calls `engine.charge_alloc(bytes)?` before allocating, or gets its vector from `engine.try_vec(capacity)?`. One that loops many times without evaluating formula code calls `engine.charge_steps(n)?`. Both keep custom built-ins under the resource limits below.
 
+## Custom types
+
+A Rust type that implements `TypeObj` becomes a formula type once registered: `Engine::new(None).register::<Point>()`, or `engine.add_type::<Point>()?`, which says why a type is refused. Formulas then call `Point(1, 2)` to construct one, read its members (`p.x`), call the methods it registers (`p.norm()`, `Point.origin()`) and apply operators to it. For `a + b` with an object operand, `a`'s type answers first, then `b`'s as the right-hand operand. `obj.cast::<Point>()` gets the Rust value back.
+
+Type names follow identifier rules and cannot be keywords or built-in type names. By convention they start with a capital letter. A binding with the same name shadows the type.
+
 ## Resource limits
 
 A formula a few characters long can describe enormous work: `range(10**12)`, `'x' * 10**12`, or a recursive function that branches at every call. Each top-level evaluation is therefore bounded:
 
 | Limit | Set with | Default | Error |
 | --- | --- | --- | --- |
-| Call depth | `with_max_rec(n)` | 32 | `Error::RecursionLimit` |
-| Memory, in bytes | `with_max_alloc(n)` | disabled (`Engine::DEFAULT_MAX_ALLOC` is 128 MiB) | `Error::AllocationLimit` |
-| Steps | `with_max_steps(n)` | disabled (`Engine::DEFAULT_MAX_STEPS` is ten million) | `Error::StepLimit` |
+| Call depth | `with_max_rec(n)` | 32 | `LimitError::Recursion` |
+| Memory, in bytes | `with_max_alloc(n)` | disabled (`Engine::DEFAULT_MAX_ALLOC` is 128 MiB) | `LimitError::Memory` |
+| Steps | `with_max_steps(n)` | disabled (`Engine::DEFAULT_MAX_STEPS` is ten million) | `LimitError::Steps` |
 
 ```rust
 let engine = Engine::new(None)
@@ -101,8 +107,10 @@ It forwards to the system allocator (or to any allocator, with `TrackingAllocato
 
 ### Allocation-free evaluation
 
-`engine.evalexpr_noalloc(&expr, &env)`, or an engine built with `with_allow_alloc(false)`, evaluates a parsed formula with allocations forbidden: the first operation that needs the heap fails with `Error::ForbiddenAllocation`.
+`engine.evalexpr_noalloc(&expr, &env)`, or an engine built with `with_allow_alloc(false)`, evaluates a parsed formula with allocations forbidden: the first operation that needs the heap fails with `LimitError::ForbiddenAllocation`.
 
 ## Serialization
 
-`Value` implements serde, and `Expr` converts to and from `ExprSerializer`, which does too. Closures serialize with their captured values, and built-ins by name; a deserialized built-in resolves its name among the engine globals when it is called.
+`Value` implements serde, and `Expr` converts to and from `ExprSerializer`, which does too. Closures serialize with their captured values, built-ins by name and owner type, and objects by type name and properties.
+
+Deserializing needs no engine: built-ins and objects come back unresolved. Evaluation restores them as it reads them, once per evaluation, with the engine's globals and registered types. `engine.restore_value`, `restore_expr` and `restore_env` restore everything up front, which suits formulas evaluated often and evaluation without allocations.

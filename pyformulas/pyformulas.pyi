@@ -8,6 +8,7 @@ __all__ = [
     "Expr",
     "Type",
     "Function",
+    "Object",
     "Env",
     "Engine",
     "FormulaError",
@@ -18,7 +19,7 @@ __all__ = [
 ]
 
 _Value: TypeAlias = Union[
-    None, bool, int, float, str, List["_Value"], Dict["_Value", "_Value"], "Function", "Type"
+    None, bool, int, float, str, List["_Value"], Dict["_Value", "_Value"], "Function", "Type", "Object", Any
 ]
 """A value returned by a formula. Exists only for type checkers."""
 
@@ -33,6 +34,7 @@ _ValueIn: TypeAlias = Union[
     Dict["_ValueIn", "_ValueIn"],
     "Function",
     "Type",
+    "Object",
 ]
 """A value accepted by a formula. Tuples become lists; ints must fit in 64 bits.
 Exists only for type checkers."""
@@ -124,6 +126,14 @@ class Engine:
         - `max_rec`: maximum depth of nested function calls (default 32).
         - `allow_alloc`: if `False`, every evaluation forbids allocations (default `True`).
         """
+    def register(self, cls: type, name: Optional[str] = None) -> None:
+        """Make the Python class `cls` a formula type, named `name` or `cls.__name__`.
+
+        Formulas call it to construct instances; its operators, public attributes and
+        public classmethods and staticmethods are available to formulas.
+        Raises `ValueError` for a name that is not an identifier, a keyword or a built-in
+        type name, or that is registered already.
+        """
     def eval(self, expr: Union[str, Expr], env: Optional[_Scope] = None, allow_alloc: bool = True, **vars: _ValueIn) -> _Value:
         """Evaluate a formula and return its value.
 
@@ -177,8 +187,23 @@ class Function:
         """
 
 @final
+class Object:
+    """An object of a custom type defined in Rust. It cannot be built from Python, but it can
+    be compared, hashed and passed back into a formula."""
+
+    @property
+    def type_name(self) -> str:
+        """The name of the object's type, such as `"Point"`."""
+    @property
+    def is_resolved(self) -> bool:
+        """`False` for a deserialized object that no engine has rebuilt yet."""
+    def __eq__(self, other: object, /) -> bool: ...
+    def __hash__(self) -> int: ...
+
+@final
 class Type:
-    """A formula type such as `int`. Equal to its constant and to the matching Python type."""
+    """A formula type such as `int`, or a custom type such as `Point`. Equal to its constant
+    and to the matching Python type, or for a custom type to a Python class with its name."""
 
     INT: ClassVar[Type]
     FLOAT: ClassVar[Type]

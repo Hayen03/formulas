@@ -25,7 +25,7 @@ impl Env {
             return Err(PyTypeError::new_err("this environment is read-only"));
         }
         self.vars.write().unwrap().insert(key, value)
-            .map_err(|err| Python::attach(|py| crate::errors::to_py_err(py, err)))
+            .map_err(|err| Python::attach(|py| crate::errors::to_py_err(py, err.into())))
     }
 
     fn insert_dict(&self, py: Python<'_>, dict: &Bound<'_, PyDict>) -> PyResult<()> {

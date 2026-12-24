@@ -208,7 +208,7 @@ impl TryFrom<&Expr> for ExprSerializer {
             Expr::Let { bindings, body } => Self::Let {
                 bindings: bindings
                     .iter()
-                    .map(|(name, value)| Ok((name.clone(), ExprSerializer::try_from(value)?)))
+                    .map(|(name, value)| Ok::<_, Error>((name.clone(), ExprSerializer::try_from(value)?)))
                     .collect::<Result<_, _>>()?,
                 body: Box::new(ExprSerializer::try_from(body.as_ref())?),
             },
@@ -216,7 +216,7 @@ impl TryFrom<&Expr> for ExprSerializer {
             Expr::Dict(entries) => Self::Dict(
                 entries
                     .iter()
-                    .map(|(key, value)| Ok((ExprSerializer::try_from(key)?, ExprSerializer::try_from(value)?)))
+                    .map(|(key, value)| Ok::<_, Error>((ExprSerializer::try_from(key)?, ExprSerializer::try_from(value)?)))
                     .collect::<Result<_, _>>()?,
             ),
             Expr::ListComprehension { value, comprehension } => Self::ListComprehension {
@@ -238,7 +238,7 @@ impl TryFrom<&Expr> for ExprSerializer {
                 Box::new(ExprSerializer::try_from(first.as_ref())?),
                 comparisons
                     .iter()
-                    .map(|(op, value)| Ok((*op, ExprSerializer::try_from(value)?)))
+                    .map(|(op, value)| Ok::<_, Error>((*op, ExprSerializer::try_from(value)?)))
                     .collect::<Result<Vec<_>, _>>()?
                     .into_boxed_slice(),
             ),
@@ -264,9 +264,9 @@ impl TryFrom<&Expr> for ExprSerializer {
             ),
             Expr::Slice { object, start, end, step } => Self::Slice {
                 object: Box::new(ExprSerializer::try_from(object.as_ref())?),
-                start: start.as_ref().map(|expr| Ok(Box::new(ExprSerializer::try_from(expr.as_ref())?))).transpose()?,
-                end: end.as_ref().map(|expr| Ok(Box::new(ExprSerializer::try_from(expr.as_ref())?))).transpose()?,
-                step: step.as_ref().map(|expr| Ok(Box::new(ExprSerializer::try_from(expr.as_ref())?))).transpose()?,
+                start: start.as_ref().map(|expr| Ok::<_, Error>(Box::new(ExprSerializer::try_from(expr.as_ref())?))).transpose()?,
+                end: end.as_ref().map(|expr| Ok::<_, Error>(Box::new(ExprSerializer::try_from(expr.as_ref())?))).transpose()?,
+                step: step.as_ref().map(|expr| Ok::<_, Error>(Box::new(ExprSerializer::try_from(expr.as_ref())?))).transpose()?,
             },
             Expr::Joker => Self::Joker,
         })
@@ -293,7 +293,7 @@ impl TryFrom<ExprSerializer> for Expr {
                 bindings: bindings
                     .into_vec()
                     .into_iter()
-                    .map(|(name, value)| Ok((name, Expr::try_from(value)?)))
+                    .map(|(name, value)| Ok::<_, Error>((name, Expr::try_from(value)?)))
                     .collect::<Result<Vec<_>, crate::err::Error>>()?
                     .into(),
                 body: Arc::new(Expr::try_from(*body)?),
@@ -303,7 +303,7 @@ impl TryFrom<ExprSerializer> for Expr {
                 entries
                     .into_vec()
                     .into_iter()
-                    .map(|(key, value)| Ok((Expr::try_from(key)?, Expr::try_from(value)?)))
+                    .map(|(key, value)| Ok::<_, Error>((Expr::try_from(key)?, Expr::try_from(value)?)))
                     .collect::<Result<Vec<(Expr, Expr)>, crate::err::Error>>()?
                     .into(),
             )),
@@ -327,7 +327,7 @@ impl TryFrom<ExprSerializer> for Expr {
                 comparisons
                     .into_vec()
                     .into_iter()
-                    .map(|(op, value)| Ok((op, Expr::try_from(value)?)))
+                    .map(|(op, value)| Ok::<_, Error>((op, Expr::try_from(value)?)))
                     .collect::<Result<Vec<_>, crate::err::Error>>()?
                     .into(),
             )),
@@ -429,7 +429,7 @@ impl TryFrom<&Comprehension> for ComprehensionSerializer {
             filter: value
                 .filter
                 .as_ref()
-                .map(|expr| Ok(Box::new(ExprSerializer::try_from(expr.as_ref())?)))
+                .map(|expr| Ok::<_, Error>(Box::new(ExprSerializer::try_from(expr.as_ref())?)))
                 .transpose()?,
         })
     }
@@ -833,29 +833,29 @@ impl Expr {
         }
     }
 
-    /// Checks if the expression is fully resolved.
-    /// 
-    /// Returns `true` if the expression is resolved, `false` otherwise.
-    pub fn check_resolved(&self) -> bool {
+    /// Returns `false` when a literal of the tree holds an unresolved value (see
+    /// [`Value::is_resolved`]). Walks the tree, except for function bodies, whose flag is
+    /// computed when the function is built.
+    pub fn is_resolved(&self) -> bool {
         match self {
-            Expr::Literal(value) => value.check_resolved(),
+            Expr::Literal(value) => value.is_resolved(),
             Expr::Variable(_) => true,
-            Expr::Function(user_function) => user_function.body.check_resolved(),
+            Expr::Function(user_function) => user_function.is_resolved(),
             Expr::Let { bindings, body } => {
-                bindings.iter().all(|(_, value)| value.check_resolved()) && body.check_resolved()
+                bindings.iter().all(|(_, value)| value.is_resolved()) && body.is_resolved()
             },
-            Expr::List(exprs) => exprs.iter().all(|expr| expr.check_resolved()),
-            Expr::Dict(items) => items.iter().all(|(key, value)| key.check_resolved() && value.check_resolved()),
-            Expr::ListComprehension { value, comprehension } => value.check_resolved() && comprehension.iterable.check_resolved() && comprehension.filter.as_ref().map_or(true, |f| f.check_resolved()),
-            Expr::DictComprehension { key, value, comprehension } => key.check_resolved() && value.check_resolved() && comprehension.iterable.check_resolved() && comprehension.filter.as_ref().map_or(true, |f| f.check_resolved()),
-            Expr::Unary(_unary_operator, expr) => expr.check_resolved(),
-            Expr::Binary(expr, _binary_operator, expr1) => expr.check_resolved() && expr1.check_resolved(),
-            Expr::CompareChain(expr, items) => expr.check_resolved() && items.iter().all(|(_op, e)| e.check_resolved()),
-            Expr::Ternary { then_expression, condition, else_expression } => then_expression.check_resolved() && condition.check_resolved() && else_expression.check_resolved(),
-            Expr::Call(expr, exprs) => expr.check_resolved() && exprs.iter().all(|e| e.check_resolved()),
-            Expr::Get(expr, _index) => expr.check_resolved(),
-            Expr::Index(expr, expr1) => expr.check_resolved() && expr1.check_resolved(),
-            Expr::Slice { object, start, end, step } => object.check_resolved() && start.as_ref().map_or(true, |s| s.check_resolved()) && end.as_ref().map_or(true, |e| e.check_resolved()) && step.as_ref().map_or(true, |s| s.check_resolved()),
+            Expr::List(exprs) => exprs.iter().all(|expr| expr.is_resolved()),
+            Expr::Dict(items) => items.iter().all(|(key, value)| key.is_resolved() && value.is_resolved()),
+            Expr::ListComprehension { value, comprehension } => value.is_resolved() && comprehension.iterable.is_resolved() && comprehension.filter.as_ref().map_or(true, |f| f.is_resolved()),
+            Expr::DictComprehension { key, value, comprehension } => key.is_resolved() && value.is_resolved() && comprehension.iterable.is_resolved() && comprehension.filter.as_ref().map_or(true, |f| f.is_resolved()),
+            Expr::Unary(_unary_operator, expr) => expr.is_resolved(),
+            Expr::Binary(expr, _binary_operator, expr1) => expr.is_resolved() && expr1.is_resolved(),
+            Expr::CompareChain(expr, items) => expr.is_resolved() && items.iter().all(|(_op, e)| e.is_resolved()),
+            Expr::Ternary { then_expression, condition, else_expression } => then_expression.is_resolved() && condition.is_resolved() && else_expression.is_resolved(),
+            Expr::Call(expr, exprs) => expr.is_resolved() && exprs.iter().all(|e| e.is_resolved()),
+            Expr::Get(expr, _index) => expr.is_resolved(),
+            Expr::Index(expr, expr1) => expr.is_resolved() && expr1.is_resolved(),
+            Expr::Slice { object, start, end, step } => object.is_resolved() && start.as_ref().map_or(true, |s| s.is_resolved()) && end.as_ref().map_or(true, |e| e.is_resolved()) && step.as_ref().map_or(true, |s| s.is_resolved()),
             Expr::Joker => true,
         }
     }
