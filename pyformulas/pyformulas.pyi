@@ -88,6 +88,18 @@ class Env:
 
         Raises `FormulaError` if a variable name is not a valid identifier.
         """
+    @staticmethod
+    def namespaced(path: str, *parents: _Scope, **vars: _ValueIn) -> Env:
+        """Like `Env(*parents, **vars)`, with this scope's own variables in the namespace
+        `path`, such as `"geo"` or `"geo::units"`: formulas read them as `geo::x`. `""` is
+        the root namespace, read as `x` and `::x`.
+
+        Raises `ValueError` when a segment of `path` is not an identifier.
+        """
+    @property
+    def namespace(self) -> Optional[str]:
+        """The namespace of this scope's own variables: `""` for the root namespace, `None`
+        when they are free."""
     def child(self, vars: Optional[Dict[str, _ValueIn]] = None, **kwargs: _ValueIn) -> Env:
         """Create a new scope with this one as its only parent."""
     def update(self, vars: Optional[Dict[str, _ValueIn]] = None, **kwargs: _ValueIn) -> None:
@@ -96,7 +108,8 @@ class Env:
     def parents(self) -> List[Env]:
         """The parents, in lookup order."""
     def __getitem__(self, key: str, /) -> _Value:
-        """Look `key` up through the parents. Raises `KeyError` if it is not defined."""
+        """Look `key` up through the parents, as a formula reads it: `"x"`, `"geo::x"` or
+        `"::x"`. Raises `KeyError` if it is not defined."""
     def __setitem__(self, key: str, value: _ValueIn, /) -> None:
         """Set a variable in this scope only."""
     def __contains__(self, key: str, /) -> bool:
@@ -128,11 +141,18 @@ class Engine:
         """
     def register(self, cls: type, name: Optional[str] = None) -> None:
         """Make the Python class `cls` a formula type, named `name` or `cls.__name__`.
+        `name` may be a path, such as `"geo::Point"`, to put the type in a namespace.
 
         Formulas call it to construct instances; its operators, public attributes and
         public classmethods and staticmethods are available to formulas.
-        Raises `ValueError` for a name that is not an identifier, a keyword or a built-in
-        type name, or that is registered already.
+        Raises `ValueError` for a name with a segment that is not an identifier, a keyword
+        or a built-in type name, or that is registered already.
+        """
+    def add_global(self, path: str, value: _ValueIn) -> None:
+        """Bind `value` to the global `path`, such as `"geo::origin"`, creating its
+        namespace if needed. A path of one name binds a global of the root namespace.
+
+        Raises `ValueError` when a segment of `path` is not an identifier.
         """
     def eval(self, expr: Union[str, Expr], env: Optional[_Scope] = None, allow_alloc: bool = True, **vars: _ValueIn) -> _Value:
         """Evaluate a formula and return its value.

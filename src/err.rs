@@ -293,6 +293,8 @@ pub enum SyntaxError {
     ExpectedBinding { found: Token },
     /// The token after `.` is neither a name nor a non-negative integer.
     ExpectedProperty { found: Token },
+    /// The token after `::` in a path is not a name.
+    ExpectedPathSegment { found: Token },
     /// A binding uses a reserved word or an invalid name.
     InvalidBinding { name: String },
     /// The same name is bound twice in one set of patterns, as in `fn x, x -> x`.
@@ -320,6 +322,10 @@ impl fmt::Display for SyntaxError {
             Self::ExpectedProperty { found } => write!(
                 f,
                 "Expected a property name or index after '.', got: {found:?}"
+            ),
+            Self::ExpectedPathSegment { found } => write!(
+                f,
+                "Expected a name after '::', got: {found:?}"
             ),
             Self::InvalidBinding { name } => write!(
                 f,
@@ -371,6 +377,10 @@ impl SyntaxError {
             Self::ExpectedProperty { found } => {
                 data.insert(Key("found".into()), Value::String(found.to_string().into()));
                 "ExpectedProperty"
+            },
+            Self::ExpectedPathSegment { found } => {
+                data.insert(Key("found".into()), Value::String(found.to_string().into()));
+                "ExpectedPathSegment"
             },
             Self::InvalidBinding { name } => {
                 data.insert(Key("name".into()), Value::String(name.clone().into()));
@@ -576,6 +586,17 @@ pub enum LookupError {
         index: i128,
         length: usize,
     },
+    /// A path, `a::b` or `::a`, that names no global and no type. `rooted` when written with a
+    /// leading `::`.
+    UnknownPath {
+        path: Namespace,
+        rooted: bool,
+    },
+    /// A path `a::b` whose first segment is a free binding, such as a local one, which
+    /// shadows the namespace. Writing `::a::b` reaches the namespace.
+    ShadowedNamespace {
+        path: Namespace,
+    },
 }
 
 impl fmt::Display for LookupError {
@@ -607,6 +628,19 @@ impl fmt::Display for LookupError {
                 "Index {index} out of bounds: the sequence contains {length} element(s), so valid indexes range from {} to {}",
                 -(*length as i128),
                 length - 1
+            ),
+            Self::UnknownPath { path, rooted } => write!(
+                f,
+                "Unknown path `{}{}`: no global or type has this path",
+                if *rooted { "::" } else { "" },
+                PathDisplay(path)
+            ),
+            Self::ShadowedNamespace { path } => write!(
+                f,
+                "The variable `{}` shadows the namespace of `{}`: write `::{}` to reach the namespace",
+                path[0],
+                PathDisplay(path),
+                PathDisplay(path)
             ),
         }
     }
@@ -778,18 +812,19 @@ impl StdError for ObjError {}
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub enum RegistryError {
-    /// An object type the engine has not registered.
-    UnregisteredType(Arc<str>),
+    /// An object type the engine has not registered, by path.
+    UnregisteredType(Namespace),
     /// A deserialized built-in ([`Function::Deferred`](crate::Function::Deferred)) whose name
-    /// matches no built-in of the engine: no global when `ty` is `None`, no method of `ty`
-    /// otherwise.
+    /// matches no built-in of the engine: no global of `namespace` when `ty` is `None`, no
+    /// method of `ty` otherwise.
     MissingBuiltin {
+        namespace: Namespace,
         name: Arc<str>,
         ty: Option<Type>,
         reason: &'static str,
     },
-    /// A type registered twice under the same name.
-    DuplicateType(Arc<str>),
+    /// A type registered twice under the same path.
+    DuplicateType(Namespace),
     /// A type name that is not a valid identifier, or that the language reserves (a keyword
     /// or a built-in type name).
     ReservedName(Arc<str>),
@@ -798,10 +833,9 @@ pub enum RegistryError {
 impl fmt::Display for RegistryError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::UnregisteredType(name) => write!(f, "Unknown object type `{name}`: the engine has not registered it"),
-            Self::MissingBuiltin { name, ty: None, reason } => write!(f, "Missing builtin `{name}`: {reason}"),
-            Self::MissingBuiltin { name, ty: Some(ty), reason } => write!(f, "Missing builtin `{ty}::{name}`: {reason}"),
-            Self::DuplicateType(name) => write!(f, "The object type `{name}` is already registered"),
+            Self::UnregisteredType(path) => write!(f, "Unknown object type `{}`: the engine has not registered it", PathDisplay(path)),
+            Self::MissingBuiltin { namespace, name, ty, reason } => write!(f, "Missing builtin `{}`: {reason}", BuiltinName(namespace, ty.as_ref(), name)),
+            Self::DuplicateType(path) => write!(f, "The object type `{}` is already registered", PathDisplay(path)),
             Self::ReservedName(name) => write!(
                 f,
                 "Cannot register an object type named `{name}`: the name is reserved or not a valid identifier"
@@ -954,6 +988,8 @@ impl Error {
             Error::Lookup(LookupError::UnknownMember { .. }) => "UnknownMember",
             Error::Lookup(LookupError::UnknownKey { .. }) => "UnknownKey",
             Error::Lookup(LookupError::IndexOutOfBounds { .. }) => "IndexOutOfBounds",
+            Error::Lookup(LookupError::UnknownPath { .. }) => "UnknownPath",
+            Error::Lookup(LookupError::ShadowedNamespace { .. }) => "ShadowedNamespace",
             Error::Conversion(ConversionError::InvalidInteger { .. }) => "InvalidInteger",
             Error::Conversion(ConversionError::InvalidFloat { .. }) => "InvalidFloat",
             Error::Limit(LimitError::Recursion { .. }) => "RecursionLimit",
@@ -1033,6 +1069,9 @@ impl Error {
                 put("index", Value::Int(*index as i64));
                 put("length", Value::Int(*length as i64));
             }
+            Error::Lookup(LookupError::UnknownPath { path, .. } | LookupError::ShadowedNamespace { path }) => {
+                put("path", text(&PathDisplay(path).to_string()))
+            }
             Error::Conversion(ConversionError::InvalidInteger { value, .. } | ConversionError::InvalidFloat { value, .. }) => {
                 put("value", value.clone().into())
             }
@@ -1057,10 +1096,12 @@ impl Error {
                 put("found", found.clone().into());
             }
             Error::Obj(ObjError::DuplicateKey { key }) => put("key", text(key)),
-            Error::Registry(
-                RegistryError::UnregisteredType(name) | RegistryError::DuplicateType(name) | RegistryError::ReservedName(name),
-            ) => put("name", Value::String(name.clone())),
-            Error::Registry(RegistryError::MissingBuiltin { name, ty, reason }) => {
+            Error::Registry(RegistryError::UnregisteredType(path) | RegistryError::DuplicateType(path)) => {
+                put("name", text(&PathDisplay(path).to_string()))
+            }
+            Error::Registry(RegistryError::ReservedName(name)) => put("name", Value::String(name.clone())),
+            Error::Registry(RegistryError::MissingBuiltin { namespace, name, ty, reason }) => {
+                put("namespace", text(&PathDisplay(namespace).to_string()));
                 put("name", Value::String(name.clone()));
                 put("type", ty.clone().map_or(Value::Null, Value::Type));
                 put("message", text(reason));
@@ -1184,6 +1225,6 @@ macro_rules! bail {
     };
 }
 
-use crate::{expr::Index, parser::Token, values::{Dict, Key, Type, Value}};
+use crate::{Namespace, PathDisplay, expr::Index, func::BuiltinName, parser::Token, values::{Dict, Key, Type, Value}};
 
 pub(crate) use {bail, error};

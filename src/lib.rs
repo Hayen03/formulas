@@ -113,6 +113,8 @@ pub(crate) mod expr;
 pub(crate) mod func;
 pub(crate) mod obj;
 pub(crate) mod restore;
+pub(crate) mod namespace;
+pub(crate) mod time;
 pub(crate) mod err;
 pub(crate) mod tracking;
 
@@ -121,11 +123,12 @@ pub use func::{UserFunction, Closure, Function, FunctionSerializer, BuiltinFn};
 pub use values::{Key, Value, Type, List, Dict, ValueSerializer, DictSerializer};
 pub use parser::{UnaryOperator, BinaryOperator, Token, Tokenizer, Parser, is_reserved_binding, compile_expr, compile_fmt};
 pub use expr::{Index, Expr, Comprehension, ExprSerializer};
-pub use env::{BindingOrigin, BindingPattern, Env, EnvIterator};
+pub use env::{BindingPattern, Env, EnvIterator};
 pub use engine::{Engine};
 pub use err::{Error, Result, Message, EvalError, LexError, SyntaxError, ArgumentCount, HostError, IdentifierError, ArithmeticError, LookupError, ConversionError, LimitError, ObjError, RegistryError};
 pub use obj::{TypeObj, Obj, UnresolvedObj, ObjSerializer, Properties, Constructor, Resolver, Methods};
 pub use builtins::{GLOBAL_ENV};
+pub use namespace::{Namespace, NamespaceId, PathDisplay, parse_path, root, namespace_eq, namespace_eq_static};
 pub use tracking::{TrackingAllocator, is_active as tracking_active};
 
 

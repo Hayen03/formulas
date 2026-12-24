@@ -2,7 +2,7 @@ use indexmap::{IndexMap, IndexSet};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
-use crate::{Type, engine::Engine, env::{BindingPattern, Env, format_patterns}, err::Result, expr::{Expr, ExprSerializer, ReplaceJokerResult}, values::Value};
+use crate::{Namespace, NamespaceId, PathDisplay, Type, engine::Engine, env::{BindingPattern, Env, format_patterns}, err::Result, expr::{Expr, ExprSerializer, ReplaceJokerResult}, values::Value};
 
 /// The parsed definition of a user-defined function, `fn a, b -> body`.
 ///
@@ -216,19 +216,23 @@ pub type BuiltinFn = dyn Fn(&[Value], &mut Engine, &Env) -> Result<Value> + Send
 pub enum Function {
     /// A function written in the formula language, with its captured variables.
     User(Closure),
-    /// A function implemented in Rust, with the name it is registered under and the type it
-    /// is a method of (`None` for a global). Both are serialized; the name is shown in errors.
+    /// A function implemented in Rust, with the namespace and name it is registered under and
+    /// the type it is a method of (`None` for a global). A method has the root namespace: its
+    /// type's path holds the type's namespace. All three are serialized; they are shown in
+    /// errors.
     Builtin {
+        namespace: Namespace,
         name: Arc<str>, 
         ty: Option<Type>,
         func: Arc<BuiltinFn>,
     },
-    /// A deserialized built-in: its registered name, and the type it is a method of (`None`
-    /// for a global). Evaluation resolves it as it reads it, among the engine globals or the
-    /// methods of `ty`, and fails with
+    /// A deserialized built-in: its registered namespace and name, and the type it is a method
+    /// of (`None` for a global). Evaluation resolves it as it reads it, among the engine globals
+    /// of `namespace` or the methods of `ty`, and fails with
     /// [`RegistryError::MissingBuiltin`](crate::RegistryError::MissingBuiltin) when nothing has
     /// that name.
     Deferred {
+        namespace: Namespace,
         name: Arc<str>,
         ty: Option<Type>,
     },
@@ -245,17 +249,35 @@ impl Function {
     }
 }
 
+/// Writes a built-in's name as formulas reach it: `name`, `namespace::name` for a global in a
+/// namespace, and `type.name` for a method.
+pub(crate) fn write_builtin_name(f: &mut std::fmt::Formatter<'_>, namespace: &[NamespaceId], ty: Option<&Type>, name: &str) -> std::fmt::Result {
+    if let Some(ty) = ty {
+        write!(f, "{ty}.")?;
+    } else if !namespace.is_empty() {
+        write!(f, "{}::", PathDisplay(namespace))?;
+    }
+    f.write_str(name)
+}
+
+/// Displays a built-in's name with [`write_builtin_name`].
+pub(crate) struct BuiltinName<'a>(pub &'a [NamespaceId], pub Option<&'a Type>, pub &'a str);
+
+impl std::fmt::Display for BuiltinName<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write_builtin_name(f, self.0, self.1, self.2)
+    }
+}
+
 /// Writes `<closure source>` for user functions and `<builtin name>` for built-ins.
 impl std::fmt::Display for Function {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::User(closure) => write!(f, "<{}>", closure),
-            Self::Builtin { name, ty, .. } | Self::Deferred { name, ty, .. } => {
-                if let Some(ty) = ty {
-                    write!(f, "<builtin {}::{}>", ty, name)
-                } else {
-                    write!(f, "<builtin {}>", name)
-                }
+            Self::Builtin { namespace, name, ty, .. } | Self::Deferred { namespace, name, ty, .. } => {
+                f.write_str("<builtin ")?;
+                write_builtin_name(f, namespace, ty.as_ref(), name)?;
+                f.write_str(">")
             },
         }
     }
@@ -266,27 +288,25 @@ impl std::fmt::Debug for Function {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::User(closure) => write!(f, "<closure {:?}>", closure),
-            Self::Builtin { name, ty, .. } | Self::Deferred { name, ty, .. } => {
-                if let Some(ty) = ty {
-                    write!(f, "<builtin {}::{}>", ty, name)
-                } else {
-                    write!(f, "<builtin {}>", name)
-                }
+            Self::Builtin { namespace, name, ty, .. } | Self::Deferred { namespace, name, ty, .. } => {
+                f.write_str("<builtin ")?;
+                write_builtin_name(f, namespace, ty.as_ref(), name)?;
+                f.write_str(">")
             },
         }
     }
 }
 
 /// User functions are equal when their definitions and captures are; built-ins when they
-/// have the same name.
+/// have the same namespace, name and type.
 impl PartialEq for Function {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::User(left), Self::User(right)) => left == right,
-            (Self::Builtin { name: keyl, ty: tyl, .. }, Self::Builtin { name: keyr, ty: tyr, .. }) => keyl == keyr && tyl == tyr,
-            (Self::Deferred { name: keyl, ty: tyl, .. }, Self::Deferred { name: keyr, ty: tyr, .. }) => keyl == keyr && tyl == tyr,
-            (Self::Builtin { name: keyl, ty: tyl, .. }, Self::Deferred { name: keyr, ty: tyr, .. }) => keyl == keyr && tyl == tyr,
-            (Self::Deferred { name: keyl, ty: tyl, .. }, Self::Builtin { name: keyr, ty: tyr, .. }) => keyl == keyr && tyl == tyr,
+            (
+                Self::Builtin { namespace: nsl, name: keyl, ty: tyl, .. } | Self::Deferred { namespace: nsl, name: keyl, ty: tyl },
+                Self::Builtin { namespace: nsr, name: keyr, ty: tyr, .. } | Self::Deferred { namespace: nsr, name: keyr, ty: tyr },
+            ) => keyl == keyr && tyl == tyr && nsl == nsr,
             _ => false,
         }
     }
@@ -297,8 +317,13 @@ impl PartialEq for Function {
 pub enum FunctionSerializer {
     /// A user closure, stored in full.
     User(FormulaClosureSerializer),
-    /// A built-in, stored by its registered name.
-    Builtin { name: String, ty: Option<Type>, },
+    /// A built-in, stored by its registered namespace and name.
+    Builtin {
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        namespace: Vec<String>,
+        name: String,
+        ty: Option<Type>,
+    },
 }
 /// Stores closures in full and built-ins by name.
 impl TryFrom<&Function> for FunctionSerializer {
@@ -306,12 +331,16 @@ impl TryFrom<&Function> for FunctionSerializer {
     fn try_from(function: &Function) -> Result<Self, Self::Error> {
         Ok(match function {
             Function::User(closure) => Self::User(FormulaClosureSerializer::try_from(closure)?),
-            Function::Builtin { name, ty, .. } => Self::Builtin { name: name.to_string(), ty: ty.clone() },
-            Function::Deferred { name, ty, .. } => Self::Builtin { name: name.to_string(), ty: ty.clone() },
+            Function::Builtin { namespace, name, ty, .. } | Function::Deferred { namespace, name, ty } => Self::Builtin {
+                namespace: namespace.iter().map(|segment| segment.to_string()).collect(),
+                name: name.to_string(),
+                ty: ty.clone(),
+            },
         })
     }
 }
-/// Rebuilds a function. A built-in becomes a [`Function::Deferred`] holding its name.
+/// Rebuilds a function. A built-in becomes a [`Function::Deferred`] holding its namespace and
+/// name.
 ///
 /// # Errors
 ///
@@ -321,8 +350,9 @@ impl TryFrom<FunctionSerializer> for Function {
     fn try_from(serializer: FunctionSerializer) -> Result<Self, Self::Error> {
         match serializer {
             FunctionSerializer::User(closure) => Ok(Self::User(closure.try_into()?)),
-            FunctionSerializer::Builtin {name, ty } => {
-                Ok(Function::Deferred { name: Arc::from(name), ty })
+            FunctionSerializer::Builtin { namespace, name, ty } => {
+                let namespace = if namespace.is_empty() { crate::root() } else { namespace.into_iter().map(Arc::from).collect() };
+                Ok(Function::Deferred { namespace, name: Arc::from(name), ty })
             }
         }
     }

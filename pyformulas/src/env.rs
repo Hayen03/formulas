@@ -1,6 +1,6 @@
 use std::sync::{Arc, RwLock};
 
-use pyo3::{exceptions::{PyKeyError, PyTypeError}, prelude::*, types::{PyDict, PyTuple}};
+use pyo3::{exceptions::{PyKeyError, PyTypeError, PyValueError}, prelude::*, types::{PyDict, PyTuple}};
 use typed_arena::Arena;
 
 use crate::values::{ev_to_py, py_to_ev};
@@ -54,6 +54,22 @@ impl Env {
     pub(crate) fn to_owned_env(&self, py: Python<'_>) -> formulas::Env<'static> {
         let arena = Arena::new();
         self.materialize(py, &arena).solidified()
+    }
+
+    /// Reads `key` as a formula reads it: a plain name, `geo::x` or `::x`.
+    fn lookup(&self, py: Python<'_>, key: &str) -> Option<formulas::Value> {
+        let arena = Arena::new();
+        let env = self.materialize(py, &arena);
+        let (rooted, path) = match key.strip_prefix("::") {
+            Some(rest) => (true, rest),
+            None => (false, key),
+        };
+        if !rooted && !path.contains("::") {
+            return env.get(path).cloned();
+        }
+        let segments = formulas::parse_path(path)?;
+        let (name, namespace) = segments.split_last()?;
+        env.get_path(namespace, name).cloned()
     }
 
     pub(crate) fn child_of(py: Python<'_>, parent: Py<Env>, vars: &Bound<'_, PyDict>) -> PyResult<Self> {
@@ -118,11 +134,40 @@ impl Env {
         self.parents.iter().map(|parent| parent.clone_ref(py)).collect()
     }
 
+    /// `env.namespaced(path, *parents, **vars)`: like `Env(*parents, **vars)`, with this
+    /// scope's own variables in the namespace `path`, such as `"geo"` or `"geo::units"`:
+    /// formulas read them as `geo::x`. `""` is the root namespace, read as `x` and `::x`.
+    #[staticmethod]
+    #[pyo3(signature = (path, *parents, **vars))]
+    fn namespaced(
+        py: Python<'_>,
+        path: &str,
+        parents: &Bound<'_, PyTuple>,
+        vars: Option<&Bound<'_, PyDict>>,
+    ) -> PyResult<Self> {
+        let invalid = || PyValueError::new_err(format!("`{path}` cannot name a namespace: each segment must be an identifier"));
+        let segments = formulas::parse_path(path).ok_or_else(invalid)?;
+        let segments = segments.iter().map(|segment| segment.as_ref()).collect::<Vec<_>>();
+        let inner = formulas::Env::new().with_namespace(&segments).map_err(|_| invalid())?;
+        let parents = parents.iter()
+            .map(|parent| Env::coerce(py, Some(&parent)))
+            .collect::<PyResult<Vec<_>>>()?;
+        let env = Env::from_parts(inner, parents, false);
+        if let Some(vars) = vars { env.insert_dict(py, vars)?; }
+        Ok(env)
+    }
+
+    /// The namespace of this scope's own variables, as `"geo::units"`; `""` for the root
+    /// namespace, and `None` when they are free.
+    #[getter]
+    fn namespace(&self) -> Option<String> {
+        self.vars.read().unwrap().namespace().map(|namespace| formulas::PathDisplay(namespace).to_string())
+    }
+
+    /// `env[key]` reads `key` as a formula reads it: `env["x"]`, `env["geo::x"]`, `env["::x"]`.
     fn __getitem__(&self, py: Python<'_>, key: &str) -> PyResult<Py<PyAny>> {
-        let arena = Arena::new();
-        let env = self.materialize(py, &arena);
-        match env.get(key) {
-            Some(value) => ev_to_py(py, value.clone()),
+        match self.lookup(py, key) {
+            Some(value) => ev_to_py(py, value),
             None => Err(PyKeyError::new_err(key.to_owned())),
         }
     }
@@ -132,8 +177,7 @@ impl Env {
     }
 
     fn __contains__(&self, py: Python<'_>, key: &str) -> bool {
-        let arena = Arena::new();
-        self.materialize(py, &arena).get(key).is_some()
+        self.lookup(py, key).is_some()
     }
 
     #[pyo3(signature = (vars=None, **kwargs))]

@@ -1,5 +1,6 @@
 use crate::err::{ArithmeticError, LimitError};
-use std::{cmp::Ordering, sync::Arc};
+use std::{cmp::Ordering, collections::HashMap, sync::Arc};
+use crate::Namespace;
 
 use crate::engine::Engine;
 use crate::env::Env;
@@ -24,10 +25,18 @@ fn build_dict(dict: &mut IndexMap<Arc<str>, Value>, typ: &str, name: &str, func:
     } else if typ == "null" {
         Type::Null
     } else {
-        Type::Obj(typ.into())
+        Type::Obj(Arc::from([Arc::from(typ)]))
     };
-    dict.insert(name.into(), Value::Func(Function::Builtin { ty: Some(typ), name: name.into(), func: Arc::new(func) }.into()));
+    dict.insert(name.into(), Value::Func(Function::Builtin { namespace: crate::root(), ty: Some(typ), name: name.into(), func: Arc::new(func) }.into()));
 }
+
+// ---- Namespaces ----
+
+/// The namespaces every engine starts with besides the root, by namespace then by name:
+/// `time`, the date and time functions. [`Engine::new`] copies them.
+pub(crate) static GLOBAL_NAMESPACES: Lazy<HashMap<Namespace, IndexMap<Arc<str>, Value>>> = Lazy::new(|| {
+    HashMap::from([(crate::namespace::from_static(&["time"]), crate::time::functions())])
+});
 
 // ---- Globals ----
 
@@ -3495,21 +3504,21 @@ pub fn number_fract(
 /// Methods of the `int` type value: `int.min()` and `int.max()`, the integer bounds.
 pub static T_INT_METHODS: Lazy<Arc<IndexMap<Arc<str>, Value>>> = Lazy::new(|| {
     let mut map = IndexMap::new();
-    build_dict(&mut map, "inttype", "min", t_int_min);
-    build_dict(&mut map, "inttype", "max", t_int_max);
+    build_dict(&mut map, "int", "min", t_int_min);
+    build_dict(&mut map, "int", "max", t_int_max);
     Arc::new(map)
 });
 /// Methods of the `float` type value: the constants `float.pi()`, `float.e()`,
 /// `float.eps()`, `float.inf()`, `float.nan()`, `float.min()` and `float.max()`.
 pub static T_FLOAT_METHODS: Lazy<Arc<IndexMap<Arc<str>, Value>>> = Lazy::new(|| {
     let mut map = IndexMap::new();
-    build_dict(&mut map, "floattype", "pi", t_float_pi);
-    build_dict(&mut map, "floattype", "e", t_float_e);
-    build_dict(&mut map, "floattype", "eps", t_float_eps);
-    build_dict(&mut map, "floattype", "inf", t_float_inf);
-    build_dict(&mut map, "floattype", "nan", t_float_nan);
-    build_dict(&mut map, "floattype", "min", t_float_min);
-    build_dict(&mut map, "floattype", "max", t_float_max);
+    build_dict(&mut map, "float", "pi", t_float_pi);
+    build_dict(&mut map, "float", "e", t_float_e);
+    build_dict(&mut map, "float", "eps", t_float_eps);
+    build_dict(&mut map, "float", "inf", t_float_inf);
+    build_dict(&mut map, "float", "nan", t_float_nan);
+    build_dict(&mut map, "float", "min", t_float_min);
+    build_dict(&mut map, "float", "max", t_float_max);
     Arc::new(map)
 });
 /// Methods of the `str` type value. Empty.
@@ -3527,7 +3536,7 @@ pub static T_BOOL_METHODS: Lazy<Arc<IndexMap<Arc<str>, Value>>> = Lazy::new(|| {
 /// Methods of the `list` type value: `list.gen(n, f)`.
 pub static T_LIST_METHODS: Lazy<Arc<IndexMap<Arc<str>, Value>>> = Lazy::new(|| {
     let mut map = IndexMap::new();
-    build_dict(&mut map, "listtype", "gen", t_list_gen);
+    build_dict(&mut map, "list", "gen", t_list_gen);
     Arc::new(map)
 });
 /// Methods of the `dict` type value. Empty.

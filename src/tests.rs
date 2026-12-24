@@ -638,8 +638,8 @@ fn numeric_conversion_errors_preserve_standard_sources() {
 /// unknown name deserializes, and calling it fails with a typed error.
 #[test]
 fn unknown_builtins_fail_when_called() {
-    let function = Function::try_from(FunctionSerializer::Builtin { name: "missing_builtin".into(), ty: None }).unwrap();
-    assert!(matches!(&function, Function::Deferred { name, ty: None } if name.as_ref() == "missing_builtin"));
+    let function = Function::try_from(FunctionSerializer::Builtin { namespace: Vec::new(), name: "missing_builtin".into(), ty: None }).unwrap();
+    assert!(matches!(&function, Function::Deferred { namespace, name, ty: None } if namespace.is_empty() && name.as_ref() == "missing_builtin"));
     let value = serde_json::from_str::<Value>(r#"{"Func":{"Builtin":{"name":"missing_builtin","ty":null}}}"#).unwrap();
     let mut env = Env::new();
     let _ = env.insert("f", value);
@@ -1393,88 +1393,31 @@ fn serialized_closures_preserve_definition_and_captures() {
     );
 }
 
+/// A closure captures the local bindings it reads, even one whose value equals a global's,
+/// however the environment holding them was merged or flattened; it leaves the globals dynamic.
 #[test]
-fn binding_origins_survive_environment_merges() {
-    let mut local_values = IndexMap::new();
-    local_values.insert("x".into(), Value::Int(1));
-    local_values.insert("local_only".into(), Value::Int(2));
-    let local = Env::from_index_map(&local_values).unwrap();
-    let mut global = Env::new();
-    let _ = global.insert("x", Value::Int(1));
-    let _ = global.insert("engine_only", Value::Int(3));
-    let global = global.into_engine_globals();
-
-    for merged in [
-        Env::new().with_parent(&global).with_parent(&local),
-        Env::merge(&[&local, &global]),
-        local.merged(&global),
-        local.clone().expand(global.clone()),
-    ] {
-        for env in [merged.clone(), merged.solidified()] {
-            assert_eq!(env.get_binding("x").unwrap().1, BindingOrigin::EngineGlobal);
-            assert_eq!(
-                env.get_binding("engine_only").unwrap().1,
-                BindingOrigin::EngineGlobal
-            );
-            assert_eq!(
-                env.get_binding("local_only").unwrap().1,
-                BindingOrigin::Local
-            );
-        }
-    }
-    let reversed = Env::new()
-        .with_parent(&local)
-        .with_parent(&global)
-        .solidified();
-    assert_eq!(
-        reversed.get_binding("x").unwrap().1,
-        BindingOrigin::Local
-    );
-
-    // All visible names become engine globals when this environment is installed.
-    let installed = Env::new()
-        .with_parent(&local)
-        .with_parent(&global)
-        .into_engine_globals();
-    assert_eq!(
-        installed.get_binding("local_only").unwrap().1,
-        BindingOrigin::EngineGlobal
-    );
-    assert_eq!(
-        installed.get_binding("engine_only").unwrap().1,
-        BindingOrigin::EngineGlobal
-    );
-}
-
-#[test]
-fn assigning_equal_values_creates_local_bindings() {
+fn closures_capture_local_bindings_equal_to_globals() {
     let values = IndexMap::from([("x".into(), Value::Int(1))]);
-    let global = Env::from_index_map(&values).unwrap().into_engine_globals();
-    for operation in 0..4 {
-        let mut local = global.clone();
-        match operation {
-            0 => { let _ = local.insert("x", Value::Int(1)); },
-            1 => { let _ = local.extend(&values); },
-            2 => local = local.expand(Env::from_index_map(&values).unwrap()),
-            3 => local = local.expand(Env::from_arc(Arc::new(values.clone())).unwrap()),
+    let mut globals = Env::from_index_map(&values).unwrap();
+    globals.insert("engine_only", Value::Int(3)).unwrap();
+    let mut engine = Engine::new(None).with_globals(globals.with_parent(&GLOBAL_ENV));
+    let local = Env::from_index_map(&values).unwrap();
+    let captured = |engine: &mut Engine, env: &Env| -> Vec<String> {
+        match engine.evaluate("fn -> x + engine_only + max(1, 2)", env).unwrap() {
+            Value::Func(function) => match function.as_ref() {
+                Function::User(closure) => closure.captures.keys().map(|name| name.to_string()).collect(),
+                _ => unreachable!(),
+            },
             _ => unreachable!(),
         }
-        assert_eq!(local.get_binding("x").unwrap().1, BindingOrigin::Local);
-        assert_eq!(
-            global.get_binding("x").unwrap().1,
-            BindingOrigin::EngineGlobal
-        );
+    };
+    assert!(captured(&mut engine, &Env::new()).is_empty());
+    for env in [local.clone(), local.solidified(), Env::merge(&[&local]), Env::new().with_parent(&local)] {
+        assert_eq!(captured(&mut engine, &env), ["x"]);
     }
-    let local = Env::from_index_map(&values).unwrap();
-    assert_eq!(
-        global
-            .merged(&local)
-            .solidified()
-            .get_binding("x")
-            .unwrap()
-            .1,
-        BindingOrigin::Local
-    );
+    let mut shadowing = Env::new();
+    shadowing.insert("engine_only", Value::Int(3)).unwrap();
+    assert_eq!(captured(&mut engine, &shadowing), ["engine_only"]);
 }
 
 /// Verifies that globals remain global unless a lexical binding shadows their name.
@@ -2074,4 +2017,307 @@ fn env_rejects_invalid_identifiers() {
         assert_eq!(error.name.as_ref(), name);
         assert!(matches!(Error::from(error), Error::InvalidIdentifier(_)));
     }
+}
+
+#[test]
+fn time_constructors_count_milliseconds_since_the_epoch() {
+    let mut engine = engine();
+    let mut eval = |source: &str| engine.evaluate(source, &Env::new()).unwrap();
+    assert_eq!(eval("time::date(1970, 1, 1)"), Value::Int(0));
+    assert_eq!(eval("time::date(2000, 1, 1)"), Value::Int(946_684_800_000));
+    assert_eq!(eval("time::date(1969, 12, 31, 23, 59, 59, 999)"), Value::Int(-1));
+    assert_eq!(eval("time::date(2024, 2, 29)"), Value::Int(1_709_164_800_000));
+    assert_eq!(eval("time::date(1, 1, 1)"), Value::Int(-62_135_596_800_000));
+    assert_eq!(eval("time::time(23, 59, 59, 999)"), Value::Int(86_399_999));
+    assert_eq!(eval("time::date(2026, 12, 24) + time::time(18, 30) == time::date(2026, 12, 24, 18, 30)"), Value::Bool(true));
+    assert_eq!(
+        eval("time::from_parts({'year': 2026, 'month': 12, 'day': 24, 'hour': 18, 'minute': 30})"),
+        eval("time::date(2026, 12, 24, 18, 30)"),
+    );
+    assert_eq!(eval("time::from_parts({})"), Value::Int(0));
+    assert_eq!(eval("time::from_parts({'hour': 1})"), Value::Int(3_600_000));
+}
+
+#[test]
+fn time_constructors_refuse_invalid_parts() {
+    for source in [
+        "time::date(2023, 2, 29)",
+        "time::date(2026, 13, 1)",
+        "time::date(2026, 4, 31)",
+        "time::time(24)",
+        "time::time(12, 60)",
+        "time::date(2026, 1, 1, 0, 0, 0, 1000)",
+        "time::from_parts({'minutes': 3})",
+    ] {
+        let error = engine().evaluate(source, &Env::new()).unwrap_err();
+        assert!(matches!(error.without_context(), Error::InvalidArgument(_)), "{source}: {error:#}");
+    }
+    let error = engine().evaluate("time::date(400000000, 1, 1)", &Env::new()).unwrap_err();
+    assert!(matches!(error.without_context(), Error::Arithmetic(ArithmeticError::Overflow(_))), "{error:#}");
+    let error = engine().evaluate("time::date(2026, 1)", &Env::new()).unwrap_err();
+    assert!(matches!(error.without_context(), Error::Arity { .. }), "{error:#}");
+}
+
+#[test]
+fn time_reads_the_parts_of_instants() {
+    let mut engine = engine();
+    let mut eval = |source: &str| engine.evaluate(source, &Env::new()).unwrap();
+    // Expected values from Python's `datetime`.
+    let cases: [(i64, [i64; 9]); 4] = [
+        (1_798_137_005_250, [2026, 12, 24, 18, 30, 5, 250, 4, 358]),
+        (-1, [1969, 12, 31, 23, 59, 59, 999, 3, 365]),
+        (-62_135_596_800_000, [1, 1, 1, 0, 0, 0, 0, 1, 1]),
+        (1_709_186_828_009, [2024, 2, 29, 6, 7, 8, 9, 4, 60]),
+    ];
+    let names = ["year", "month", "day", "hour", "minute", "second", "millisecond", "weekday", "yearday"];
+    for (instant, expected) in cases {
+        for (name, part) in names.iter().zip(expected) {
+            assert_eq!(eval(&format!("time::{name}({instant})")), Value::Int(part), "time::{name}({instant})");
+        }
+        assert_eq!(eval(&format!("time::from_parts(time::to_parts({instant}))")), Value::Int(instant));
+        assert_eq!(eval(&format!("time::date_of({instant}) + time::time_of({instant})")), Value::Int(instant));
+    }
+    assert_eq!(eval("time::time_of(-1)"), Value::Int(86_399_999));
+    assert_eq!(eval("time::date_of(-1)"), Value::Int(-86_400_000));
+}
+
+#[test]
+fn time_builds_and_measures_durations() {
+    let mut engine = engine();
+    let mut eval = |source: &str| engine.evaluate(source, &Env::new()).unwrap();
+    assert_eq!(eval("time::duration(1)"), Value::Int(86_400_000));
+    assert_eq!(eval("time::duration(0, 36) == time::duration(1, 12)"), Value::Bool(true));
+    assert_eq!(eval("time::duration(1, 2, 3, 4, 5)"), Value::Int(93_784_005));
+    assert_eq!(eval("time::duration(0, -1, 30)"), Value::Int(-1_800_000));
+    assert_eq!(eval("time::weeks(time::duration(15))"), Value::Int(2));
+    assert_eq!(eval("time::days(time::duration(1, 23))"), Value::Int(1));
+    assert_eq!(eval("time::hours(time::duration(0, 0, 150))"), Value::Int(2));
+    assert_eq!(eval("time::minutes(time::duration(0, 0, 0, 59))"), Value::Int(0));
+    assert_eq!(eval("time::seconds(1999)"), Value::Int(1));
+    // Rounded toward zero.
+    assert_eq!(eval("time::hours(time::duration(0, 0, -90))"), Value::Int(-1));
+    assert_eq!(eval("time::date(2026, 12, 25) - time::date(2026, 12, 24) == time::duration(1)"), Value::Bool(true));
+    let error = engine.evaluate("time::duration(200000000000)", &Env::new()).unwrap_err();
+    assert!(matches!(error.without_context(), Error::Arithmetic(ArithmeticError::Overflow(_))), "{error:#}");
+}
+
+#[test]
+fn time_moves_by_calendar_months_and_years() {
+    let mut engine = engine();
+    let mut eval = |source: &str| engine.evaluate(source, &Env::new()).unwrap();
+    let same = |eval: &mut dyn FnMut(&str) -> Value, left: &str, right: &str| {
+        assert_eq!(eval(left), eval(right), "{left} == {right}");
+    };
+    same(&mut eval, "time::add_months(time::date(2026, 1, 31, 8), 1)", "time::date(2026, 2, 28, 8)");
+    same(&mut eval, "time::add_months(time::date(2024, 1, 31), 1)", "time::date(2024, 2, 29)");
+    same(&mut eval, "time::add_months(time::date(2026, 12, 24), 2)", "time::date(2027, 2, 24)");
+    same(&mut eval, "time::add_months(time::date(2026, 1, 15), -13)", "time::date(2024, 12, 15)");
+    same(&mut eval, "time::add_years(time::date(2024, 2, 29), 1)", "time::date(2025, 2, 28)");
+    same(&mut eval, "time::add_years(time::date(2024, 2, 29), 4)", "time::date(2028, 2, 29)");
+    assert_eq!(eval("time::days_in_month(2024, 2)"), Value::Int(29));
+    assert_eq!(eval("time::days_in_month(2100, 2)"), Value::Int(28));
+    assert_eq!(eval("time::days_in_month(2026, 4)"), Value::Int(30));
+    assert_eq!(eval("[time::is_leap_year(y) for y in [1900, 2000, 2024, 2026]]"), eval("[false, true, true, false]"));
+    let error = engine.evaluate("time::days_in_month(2026, 0)", &Env::new()).unwrap_err();
+    assert!(matches!(error.without_context(), Error::InvalidArgument(_)), "{error:#}");
+}
+
+#[test]
+fn time_formats_instants() {
+    let mut engine = engine();
+    let mut eval = |source: &str| engine.evaluate(source, &Env::new()).unwrap();
+    let all = "%Y|%y|%m|%d|%H|%I|%p|%M|%S|%L|%j|%u|%a|%A|%b|%B|%F|%T|%%";
+    // Expected values from Python's `strftime`, with `%L` added.
+    for (instant, expected) in [
+        (1_798_137_005_250i64, "2026|26|12|24|18|06|PM|30|05|250|358|4|Thu|Thursday|Dec|December|2026-12-24|18:30:05|%"),
+        (-1, "1969|69|12|31|23|11|PM|59|59|999|365|3|Wed|Wednesday|Dec|December|1969-12-31|23:59:59|%"),
+        (-62_135_596_800_000, "0001|01|01|01|00|12|AM|00|00|000|001|1|Mon|Monday|Jan|January|0001-01-01|00:00:00|%"),
+    ] {
+        assert_eq!(eval(&format!("time::fmtdt({instant}, '{all}')")), Value::String(expected.into()));
+    }
+    assert_eq!(eval("time::fmtdt(0, 'on %A, %d %B %Y at %H:%M')"), Value::String("on Thursday, 01 January 1970 at 00:00".into()));
+    for source in ["time::fmtdt(0, '%Q')", "time::fmtdt(0, 'ends with %')"] {
+        let error = engine.evaluate(source, &Env::new()).unwrap_err();
+        assert!(matches!(error.without_context(), Error::InvalidArgument(_)), "{source}: {error:#}");
+    }
+}
+
+#[test]
+fn paths_read_namespaces_and_the_root() {
+    let mut engine = engine();
+    engine.add_global(&["geo", "units"], "meter", Value::Int(1)).unwrap();
+    engine.add_global(&["geo"], "origin", Value::Int(1)).unwrap();
+    let mut eval = |source: &str| engine.evaluate(source, &Env::new()).unwrap();
+    assert_eq!(eval("geo::units::meter + geo::origin"), Value::Int(2));
+    assert_eq!(eval("::geo::origin"), Value::Int(1));
+    assert_eq!(eval("::time::year(0)"), Value::Int(1970));
+    assert_eq!(eval("::max(1, 2)"), Value::Int(2));
+    assert_eq!(eval("::int"), Value::Type(Type::Int));
+    // Only local bindings shadow a namespace; `::` reaches it past them.
+    assert_eq!(eval("let max = fn a, b -> 0 for ::max(1, 2)"), Value::Int(2));
+    assert_eq!(eval("let geo = 5 for ::geo::origin + geo"), Value::Int(6));
+    let error = engine.evaluate("let geo = 5 for geo::origin", &Env::new()).unwrap_err();
+    assert!(matches!(error.without_context(), Error::Lookup(LookupError::ShadowedNamespace { .. })), "{error:#}");
+    assert!(format!("{error:#}").contains("::geo::origin"), "{error:#}");
+    for source in ["geo::missing", "missing::origin", "::missing", "geo::units"] {
+        let error = engine.evaluate(source, &Env::new()).unwrap_err();
+        assert!(matches!(error.without_context(), Error::Lookup(LookupError::UnknownPath { .. })), "{source}: {error:#}");
+    }
+    let error = engine.evaluate("geo::1", &Env::new()).unwrap_err();
+    assert!(matches!(error.without_context(), Error::Syntax { kind: SyntaxError::ExpectedPathSegment { .. }, .. }), "{error:#}");
+}
+
+#[test]
+fn double_colons_inside_brackets_separate_slice_bounds() {
+    let mut engine = engine();
+    engine.add_global(&["geo"], "origin", Value::Int(1)).unwrap();
+    let mut env = Env::new();
+    env.insert("n", Value::Int(2)).unwrap();
+    let mut eval = |source: &str| engine.evaluate(source, &env).unwrap();
+    let list = |values: &[i64]| Value::list(values.iter().copied().map(Value::Int).collect::<Vec<_>>().into());
+    assert_eq!(eval("[1, 2, 3, 4][::2]"), list(&[1, 3]));
+    assert_eq!(eval("[1, 2, 3, 4][1::2]"), list(&[2, 4]));
+    assert_eq!(eval("[1, 2, 3, 4][::-1]"), list(&[4, 3, 2, 1]));
+    assert_eq!(eval("[1, 2, 3, 4][n::n]"), list(&[3]));
+    assert_eq!(eval("[10, 20][(geo::origin)]"), Value::Int(20));
+    assert_eq!(eval("[10, 20, 30][::(::geo::origin)]"), list(&[10, 20, 30]));
+    assert_eq!(eval("[10, 20, 30][[geo::origin][0]]"), Value::Int(20));
+    assert_eq!(eval("[10, 20, 30][abs(geo::origin)]"), Value::Int(20));
+    // A path in a slice bound displays in parentheses, so the text parses back the same.
+    for source in ["xs[(geo::origin)]", "xs[(geo::origin):]", "xs[::(::geo::origin)]"] {
+        let expression = compile_expr(source).unwrap();
+        assert_eq!(compile_expr(&expression.to_string()).unwrap(), expression, "{source} -> {expression}");
+    }
+}
+
+#[test]
+fn namespaced_builtins_serialize_under_their_path() {
+    let mut engine = engine();
+    let date = engine.evaluate("time::date", &Env::new()).unwrap();
+    assert_eq!(date.to_string(), "<builtin time::date>");
+    let json = serde_json::to_string(&date).unwrap();
+    assert!(json.contains(r#""namespace":["time"]"#), "{json}");
+    let mut env = Env::new();
+    env.insert("f", serde_json::from_str(&json).unwrap()).unwrap();
+    assert_eq!(engine.evaluate("f(1970, 1, 2)", &env).unwrap(), Value::Int(86_400_000));
+    // A host built-in takes the namespace it is registered in.
+    let (_, triple) = Value::func("triple", |arguments, _, _| Ok(Value::Int(arguments[0].to_i64()? * 3)));
+    engine.add_global(&["host"], "triple", triple).unwrap();
+    let triple = engine.evaluate("host::triple", &Env::new()).unwrap();
+    let json = serde_json::to_string(&triple).unwrap();
+    let mut env = Env::new();
+    env.insert("g", serde_json::from_str(&json).unwrap()).unwrap();
+    assert_eq!(engine.evaluate("g(2)", &env).unwrap(), Value::Int(6));
+    let error = Engine::new(None).evaluate("g(2)", &env).unwrap_err();
+    assert!(matches!(error.without_context(), Error::Registry(RegistryError::MissingBuiltin { .. })), "{error:#}");
+    assert!(format!("{error:#}").contains("host::triple"), "{error:#}");
+    let error = engine.add_global(&["bad name"], "x", Value::Null).unwrap_err();
+    assert!(matches!(error, RegistryError::ReservedName(_)));
+}
+
+/// Builds an environment from `(name, int)` pairs, in `namespace` when given.
+fn namespaced_env(namespace: Option<&[&str]>, values: &[(&str, i64)]) -> Env<'static> {
+    let values = values.iter().map(|(name, value)| (Arc::from(*name), Value::Int(*value))).collect::<IndexMap<_, _>>();
+    let env = Env::from_index_map(&values).unwrap();
+    match namespace {
+        Some(namespace) => env.with_namespace(namespace).unwrap(),
+        None => env,
+    }
+}
+
+#[test]
+fn environments_in_a_namespace_answer_only_their_paths() {
+    let mut engine = engine();
+    engine.add_global(&["geo"], "origin", Value::Int(100)).unwrap();
+    engine.add_global(&["geo"], "meter", Value::Int(10)).unwrap();
+    let free = namespaced_env(None, &[("x", 2)]);
+    let geo = namespaced_env(Some(&["geo"]), &[("origin", 1), ("x", 5)]);
+    let root = namespaced_env(Some(&[]), &[("x", 3), ("r", 4), ("max", 7), ("geo", 0)]);
+    let env = Env::new().with_parent(&free).with_parent(&geo).with_parent(&root);
+    let mut eval = |source: &str| engine.evaluate(source, &env);
+    for (source, expected) in [
+        ("geo::origin", 1),
+        ("geo::x", 5),
+        // The engine's `geo` answers what the environment's lacks.
+        ("geo::meter", 10),
+        ("x", 2),
+        ("::x", 3),
+        ("r + ::r", 8),
+        // The root namespace of the environment comes before the engine globals.
+        ("max", 7),
+        ("::max", 7),
+        // A root-namespace binding does not shadow a namespace.
+        ("geo + geo::origin", 1),
+    ] {
+        assert_eq!(eval(source).unwrap(), Value::Int(expected), "{source}");
+    }
+    let error = eval("origin").unwrap_err();
+    assert!(matches!(error.without_context(), Error::Lookup(LookupError::UnknownVariable { .. })), "{error:#}");
+    let error = eval("let geo = 1 for geo::origin").unwrap_err();
+    assert!(matches!(error.without_context(), Error::Lookup(LookupError::ShadowedNamespace { .. })), "{error:#}");
+    assert_eq!(eval("let geo = 1 for ::geo::origin + geo").unwrap(), Value::Int(2));
+    // A free host binding shadows a namespace like a local one.
+    let shadowing = namespaced_env(None, &[("geo", 1)]);
+    let env = Env::new().with_parent(&shadowing).with_parent(&geo);
+    let error = engine.evaluate("geo::origin", &env).unwrap_err();
+    assert!(matches!(error.without_context(), Error::Lookup(LookupError::ShadowedNamespace { .. })), "{error:#}");
+    assert_eq!(engine.evaluate("::geo::origin", &env).unwrap(), Value::Int(1));
+    let error = Env::new().with_namespace(&["bad name"]).unwrap_err();
+    assert_eq!(error.name.as_ref(), "bad name");
+}
+
+#[test]
+fn solidified_environments_keep_namespaces_and_lookups() {
+    let mut engine = engine();
+    let free = namespaced_env(None, &[("x", 1), ("f", 6)]);
+    let root = namespaced_env(Some(&[]), &[("x", 2), ("y", 3)]);
+    let geo = namespaced_env(Some(&["geo"]), &[("a", 4)]);
+    let geo_more = namespaced_env(Some(&["geo"]), &[("a", 40), ("b", 5)]);
+    let empty = Env::new();
+    let root_top = namespaced_env(Some(&[]), &[("z", 9)]);
+    let chains = [
+        Env::new().with_parent(&free).with_parent(&root).with_parent(&geo).with_parent(&geo_more),
+        // A root binding before a free one of the same name keeps hiding it.
+        Env::new().with_parent(&root).with_parent(&free).with_parent(&geo_more).with_parent(&geo),
+        empty.clone().with_parent(&geo).with_parent(&free).with_parent(&root),
+        // Solidifying a root-namespace environment with free bindings behind it.
+        root_top.clone().with_parent(&free).with_parent(&root).with_parent(&geo),
+        geo.clone().with_parent(&root).with_parent(&free),
+    ];
+    let sources = ["x", "::x", "y", "::y", "geo::a", "geo::b", "f", "z", "::z"];
+    for chain in &chains {
+        let solidified = chain.solidified();
+        for source in sources {
+            let expected = engine.evaluate(source, chain).map_err(|error| error.without_context().clone());
+            let found = engine.evaluate(source, &solidified).map_err(|error| error.without_context().clone());
+            match (&expected, &found) {
+                (Ok(expected), Ok(found)) => assert_eq!(expected, found, "{source} in {chain:?}"),
+                (Err(_), Err(_)) => {}
+                _ => panic!("{source}: {expected:?} before solidifying, {found:?} after"),
+            }
+        }
+    }
+    assert_eq!(chains[1].solidified().namespace(), None);
+    assert_eq!(geo.clone().with_parent(&geo_more).solidified().namespace().unwrap().len(), 1);
+    // Expanding with another namespace keeps both.
+    let expanded = free.clone().expand(geo.clone());
+    assert_eq!(engine.evaluate("x + geo::a", &expanded).unwrap(), Value::Int(5));
+}
+
+#[test]
+fn engine_globals_take_the_namespaces_they_are_given() {
+    let (_, triple) = Value::func("triple", |arguments, _, _| Ok(Value::Int(arguments[0].to_i64()? * 3)));
+    let mut geo = Env::new();
+    geo.insert("triple", triple).unwrap();
+    let geo = geo.with_namespace(&["geo"]).unwrap();
+    let free = namespaced_env(None, &[("k", 2)]);
+    let globals = Env::new().with_parent(&free).with_parent(&geo).with_parent(&GLOBAL_ENV).solidified();
+    let mut engine = Engine::new(None).with_globals(globals);
+    assert_eq!(engine.evaluate("geo::triple(k) + ::k + time::year(0)", &Env::new()).unwrap(), Value::Int(1978));
+    let triple = engine.evaluate("geo::triple", &Env::new()).unwrap();
+    assert!(serde_json::to_string(&triple).unwrap().contains(r#""namespace":["geo"]"#));
+    // A closure captures root-namespace host bindings, and leaves the engine globals dynamic.
+    let root = namespaced_env(Some(&[]), &[("r", 4)]);
+    let closure = engine.evaluate("fn -> r + k", &root).unwrap();
+    assert_eq!(closure.call(&[], &mut engine, &Env::new()).unwrap(), Value::Int(6));
 }

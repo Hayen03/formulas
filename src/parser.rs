@@ -175,6 +175,9 @@ pub enum Token {
     RightBrace,
     Comma,
     Colon,
+    /// `::`, between the segments of a path (`time::date`), or two slice separators directly
+    /// inside brackets (`xs[::2]`).
+    PathSep,
     Dot,
     Arrow,
     /// End of the input. Always the last token.
@@ -226,6 +229,7 @@ impl std::fmt::Display for Token {
             Token::RightBrace => write!(f, "}}"),
             Token::Comma => write!(f, ","),
             Token::Colon => write!(f, ":"),
+            Token::PathSep => write!(f, "::"),
             Token::Dot => write!(f, "."),
             Token::Arrow => write!(f, "->"),
             Token::End => write!(f, "<end>"),
@@ -371,7 +375,14 @@ impl Tokenizer {
             '{' => Token::LeftBrace,
             '}' => Token::RightBrace,
             ',' => Token::Comma,
-            ':' => Token::Colon,
+            ':' => {
+                if self.chars.get(self.position) == Some(&':') {
+                    self.position += 1;
+                    Token::PathSep
+                } else {
+                    Token::Colon
+                }
+            }
             '.' => Token::Dot,
             '~' => Token::Tilde,
             '?' => {
@@ -655,6 +666,9 @@ pub struct Parser {
     pub(crate) token_ends: Vec<usize>,
     /// A tokenizer error met while pulling tokens on demand, kept until the parser reaches it.
     pub(crate) lexical_error: Option<crate::err::Error>,
+    /// Whether the parser reads an index or a slice bound directly inside `[...]`, where `::`
+    /// after an operand separates slice bounds instead of path segments.
+    pub(crate) in_brackets: bool,
 }
 
 impl Parser {
@@ -666,6 +680,7 @@ impl Parser {
             tokenizer: None,
             token_ends: Vec::new(),
             lexical_error: None,
+            in_brackets: false,
         }
     }
 
@@ -1089,18 +1104,21 @@ impl Parser {
             match self.peek() {
                 Token::LeftParen => {
                     self.advance();
-                    let mut arguments = Vec::new();
-                    if !matches!(self.peek(), Token::RightParen) {
-                        loop {
-                            arguments.push(self.parse_expression()?);
-                            if matches!(self.peek(), Token::Comma) {
-                                self.advance();
-                            } else {
-                                break;
+                    let arguments = self.with_brackets(false, |parser| {
+                        let mut arguments = Vec::new();
+                        if !matches!(parser.peek(), Token::RightParen) {
+                            loop {
+                                arguments.push(parser.parse_expression()?);
+                                if matches!(parser.peek(), Token::Comma) {
+                                    parser.advance();
+                                } else {
+                                    break;
+                                }
                             }
                         }
-                    }
-                    self.expect(Token::RightParen)?;
+                        parser.expect(Token::RightParen)?;
+                        Ok(arguments)
+                    })?;
                     expression = Expr::Call(Arc::from(expression), arguments.into());
                 }
                 Token::Dot => {
@@ -1115,28 +1133,7 @@ impl Parser {
                 }
                 Token::LeftBracket => {
                     self.advance();
-                    let start = if matches!(self.peek(), Token::Colon) {
-                        None
-                    } else {
-                        Some(Arc::new(self.parse_expression()?))
-                    };
-                    if self.match_token(Token::Colon) {
-                        let end = if matches!(self.peek(), Token::Colon | Token::RightBracket) {
-                            None
-                        } else {
-                            Some(Arc::new(self.parse_expression()?))
-                        };
-                        let step = if self.match_token(Token::Colon) && !matches!(self.peek(), Token::RightBracket) {
-                            Some(Arc::new(self.parse_expression()?))
-                        } else {
-                            None
-                        };
-                        self.expect(Token::RightBracket)?;
-                        expression = Expr::Slice { object: Arc::new(expression), start, end, step };
-                    } else {
-                        self.expect(Token::RightBracket)?;
-                        expression = Expr::Index(Arc::new(expression), start.expect("an index was parsed"));
-                    }
+                    expression = self.with_brackets(true, |parser| parser.parse_brackets(expression))?;
                 }
                 _ => break,
             }
@@ -1144,11 +1141,86 @@ impl Parser {
         Ok(expression)
     }
 
-    /// Parses a literal, a name, a parenthesized expression, a list or dictionary (literal
-    /// or comprehension), `let`, `fn` or `_`.
-    fn parse_primary(&mut self) -> Result<Expr> {
+    /// Parses the inside of `object[...]` and its closing bracket: an index, or a slice
+    /// `[a:b:c]`. A `::` stands for two colons, as in `[::2]` and `[1::2]`, so a path there
+    /// needs parentheses: `xs[(geo::origin)]`.
+    fn parse_brackets(&mut self, object: Expr) -> Result<Expr> {
+        let start = if matches!(self.peek(), Token::Colon | Token::PathSep) {
+            None
+        } else {
+            Some(Arc::new(self.parse_expression()?))
+        };
+        let (end, step) = if self.match_token(Token::PathSep) {
+            let step = if matches!(self.peek(), Token::RightBracket) {
+                None
+            } else {
+                Some(Arc::new(self.parse_expression()?))
+            };
+            (None, step)
+        } else if self.match_token(Token::Colon) {
+            let end = if matches!(self.peek(), Token::Colon | Token::RightBracket) {
+                None
+            } else {
+                Some(Arc::new(self.parse_expression()?))
+            };
+            let step = if self.match_token(Token::Colon) && !matches!(self.peek(), Token::RightBracket) {
+                Some(Arc::new(self.parse_expression()?))
+            } else {
+                None
+            };
+            (end, step)
+        } else {
+            self.expect(Token::RightBracket)?;
+            return Ok(Expr::Index(Arc::new(object), start.expect("an index was parsed")));
+        };
+        self.expect(Token::RightBracket)?;
+        Ok(Expr::Slice { object: Arc::new(object), start, end, step })
+    }
+
+    /// Runs `parse` with [`in_brackets`](Self::in_brackets) set to `in_brackets`, then restores
+    /// it.
+    fn with_brackets<T>(&mut self, in_brackets: bool, parse: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        let outer = std::mem::replace(&mut self.in_brackets, in_brackets);
+        let result = parse(self);
+        self.in_brackets = outer;
+        result
+    }
+
+    /// Parses the segments of a path after its first one, `::b::c`, and builds the path.
+    /// Directly inside brackets, a `::` after the first segment separates slice bounds, so it
+    /// is left unread.
+    fn parse_path(&mut self, first: Arc<str>, rooted: bool) -> Result<Expr> {
+        let mut path = vec![first];
+        while !self.in_brackets && matches!(self.peek(), Token::PathSep) {
+            self.advance();
+            path.push(self.parse_path_segment()?);
+        }
+        Ok(Expr::Path { path: path.into(), rooted })
+    }
+
+    /// Reads one path segment: a name.
+    fn parse_path_segment(&mut self) -> Result<Arc<str>> {
         let token_index = self.position;
         match self.advance().clone() {
+            Token::Identifier(segment) => Ok(segment.into()),
+            found => Err(Error::Syntax { token_index, kind: SyntaxError::ExpectedPathSegment { found } }),
+        }
+    }
+
+    /// Parses a literal, a name, a path, a parenthesized expression, a list or dictionary
+    /// (literal or comprehension), `let`, `fn` or `_`.
+    fn parse_primary(&mut self) -> Result<Expr> {
+        // Parentheses, lists and dictionaries end the scope of the brackets around them.
+        if self.in_brackets && matches!(self.peek(), Token::LeftParen | Token::LeftBracket | Token::LeftBrace) {
+            return self.with_brackets(false, Self::parse_primary);
+        }
+        let token_index = self.position;
+        match self.advance().clone() {
+            // `::a::b` and `::a`: a path from the root namespace.
+            Token::PathSep => {
+                let first = self.parse_path_segment()?;
+                self.parse_path(first, true)
+            }
             Token::Joker => Ok(Expr::Joker),
             // Recognize expression keywords wherever an operand is accepted.
             // Their bodies still consume a full expression, preserving scope.
@@ -1166,6 +1238,7 @@ impl Parser {
             Token::Identifier(value) if value == "None" || value == "null" => {
                 Ok(Expr::Literal(Value::Null))
             }
+            Token::Identifier(value) if !self.in_brackets && matches!(self.peek(), Token::PathSep) => self.parse_path(value.into(), false),
             Token::Identifier(value) => Ok(match Type::from_name(&value) {
                 Some(value_type) => Expr::Literal(Value::Type(value_type)),
                 None => Expr::Variable(Arc::from(value)),

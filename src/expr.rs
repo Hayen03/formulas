@@ -2,7 +2,7 @@ use indexmap::IndexSet;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
-use crate::{Error, env::{BindingPattern, format_patterns}, err::Result, func::{FormulaFunctionSerializer, UserFunction}, parser::{BinaryOperator, UnaryOperator}, values::{Type, Value, ValueSerializer}};
+use crate::{Error, Namespace, PathDisplay, env::{BindingPattern, format_patterns}, err::Result, func::{FormulaFunctionSerializer, UserFunction}, parser::{BinaryOperator, UnaryOperator}, values::{Type, Value, ValueSerializer}};
 
 /// The member named after a dot in `value.member`: an identifier (`stats.hp`) or a
 /// non-negative integer literal (`pair.0`).
@@ -62,6 +62,14 @@ pub enum Expr {
     Literal(Value),
     /// A name looked up in the environment when evaluated.
     Variable(Arc<str>),
+    /// A path to a global or a type of a namespace, `a::b::c`, looked up in the engine when
+    /// evaluated. `rooted` when written with a leading `::`, as in `::a::b` or `::max`: the
+    /// path then skips local bindings. It holds at least one segment, and at least two when not
+    /// rooted.
+    Path {
+        path: Namespace,
+        rooted: bool,
+    },
     /// An anonymous function, `fn ... -> ...`.
     Function(UserFunction),
     /// `let pattern = value, ... for body`: evaluates each binding in order (later bindings
@@ -161,6 +169,10 @@ impl<'de> Deserialize<'de> for AccessSerializer {
 pub enum ExprSerializer {
     Literal(ValueSerializer),
     Variable(String),
+    Path {
+        path: Vec<String>,
+        rooted: bool,
+    },
     /// An anonymous function, `fn ... -> ...`.
     Function(FormulaFunctionSerializer),
     Let {
@@ -204,6 +216,7 @@ impl TryFrom<&Expr> for ExprSerializer {
         Ok(match value {
             Expr::Literal(val) => Self::Literal(ValueSerializer::try_from(val)?),
             Expr::Variable(name) => Self::Variable(name.to_string()),
+            Expr::Path { path, rooted } => Self::Path { path: path.iter().map(|segment| segment.to_string()).collect(), rooted: *rooted },
             Expr::Function(func) => Self::Function(FormulaFunctionSerializer::try_from(func)?),
             Expr::Let { bindings, body } => Self::Let {
                 bindings: bindings
@@ -288,6 +301,12 @@ impl TryFrom<ExprSerializer> for Expr {
                 Ok(Self::Literal(Value::Type(Type::from_name(&name).unwrap())))
             }
             ExprSerializer::Variable(name) => Ok(Self::Variable(Arc::from(name))),
+            ExprSerializer::Path { path, rooted } => {
+                if path.is_empty() || (!rooted && path.len() < 2) {
+                    return Err(Error::Misc { message: "A path needs two segments, or one after a leading `::`".into() });
+                }
+                Ok(Self::Path { path: path.into_iter().map(Arc::from).collect(), rooted })
+            }
             ExprSerializer::Function(func) => Ok(Self::Function(UserFunction::try_from(func)?)),
             ExprSerializer::Let { bindings, body } => Ok(Self::Let {
                 bindings: bindings
@@ -468,7 +487,7 @@ impl Expr {
         free: &mut IndexSet<Arc<str>>,
     ) {
         match self {
-            Self::Literal(_) => {}
+            Self::Literal(_) | Self::Path { .. } => {}
             Self::Variable(name) => {
                 if name.as_ref() != "_" && Type::from_name(name).is_none() && !bound.contains(name) {
                     free.insert(name.clone());
@@ -600,7 +619,7 @@ impl Expr {
             Expr::Variable(var) if var.as_ref() == "_" => {
                 ReplaceJokerResult::Replaced(replacement.clone())
             },
-            Expr::Variable(_) => { ReplaceJokerResult::Unchanged },
+            Expr::Variable(_) | Expr::Path { .. } => { ReplaceJokerResult::Unchanged },
             Expr::Function(formula_function) => {
                 let new_formula_function = formula_function.replace_joker(replacement);
                 match new_formula_function {
@@ -839,7 +858,7 @@ impl Expr {
     pub fn is_resolved(&self) -> bool {
         match self {
             Expr::Literal(value) => value.is_resolved(),
-            Expr::Variable(_) => true,
+            Expr::Variable(_) | Expr::Path { .. } => true,
             Expr::Function(user_function) => user_function.is_resolved(),
             Expr::Let { bindings, body } => {
                 bindings.iter().all(|(_, value)| value.is_resolved()) && body.is_resolved()
@@ -862,11 +881,25 @@ impl Expr {
 
 }
 
+/// Writes an index or a slice bound. Directly inside brackets `::` separates slice bounds, so
+/// a path there is written in parentheses.
+struct BracketPart<'a>(&'a Expr);
+
+impl std::fmt::Display for BracketPart<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.0 {
+            Expr::Path { .. } | Expr::Literal(Value::Type(Type::Obj(_))) => write!(f, "({})", self.0),
+            expression => write!(f, "{expression}"),
+        }
+    }
+}
+
 impl std::fmt::Display for Expr {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Literal(val) => write!(f, "{val}"),
             Self::Variable(name) => write!(f, "{name}"),
+            Self::Path { path, rooted } => write!(f, "{}{}", if *rooted { "::" } else { "" }, PathDisplay(path)),
             Self::Function(func) => write!(f, "fn {} -> ({})", func.parameters.as_ref().map_or("".to_string(), |params| format_patterns(params)), func.body),
             Self::Let {bindings, body} => {
                 write!(f, "let {} for ({})",
@@ -936,14 +969,14 @@ impl std::fmt::Display for Expr {
                 write!(f, "({object}).{property}")
             },
             Self::Index(object, index) => {
-                write!(f, "({object})[{index}]")
+                write!(f, "({object})[{}]", BracketPart(index))
             },
             Self::Slice { object, start, end, step } => {
                 write!(f, "({object})[")?;
-                if let Some(start) = start { write!(f, "{start}")?; }
+                if let Some(start) = start { write!(f, "{}", BracketPart(start))?; }
                 write!(f, ":")?;
-                if let Some(end) = end { write!(f, "{end}")?; }
-                if let Some(step) = step { write!(f, ":{step}")?; }
+                if let Some(end) = end { write!(f, "{}", BracketPart(end))?; }
+                if let Some(step) = step { write!(f, ":{}", BracketPart(step))?; }
                 write!(f, "]")
             },
             Self::Joker => {

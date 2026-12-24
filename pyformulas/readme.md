@@ -63,7 +63,8 @@ engine.eval("round", scene)                # 2: `scene` is unchanged
 | --- | --- |
 | `Env(*parents, **vars)` | New scope. Each parent is an `Env` or a `dict`. |
 | `env.child(vars=None, **kwargs)` | New scope with `env` as its only parent. |
-| `env[name]`, `name in env` | Looks the name up through the parents. Missing names raise `KeyError`. |
+| `env[name]`, `name in env` | Looks the name up through the parents, as a formula reads it: `"x"`, `"geo::x"`, `"::x"`. Missing names raise `KeyError`. |
+| `Env.namespaced(path, *parents, **vars)` | New scope whose own variables are in the namespace `path`: `Env.namespaced("geo", origin=0)` is read as `geo::origin`. `""` is the root namespace, read as `x` and `::x`. |
 | `env[name] = value`, `env.update(vars=None, **kwargs)` | Sets variables in this scope only. |
 | `env.parents` | The list of parents. It can't change after creation, so cycles are impossible. |
 | `Env.builtins` | The built-in functions, as a read-only scope. Setting a variable in it raises `TypeError`. |
@@ -86,6 +87,8 @@ Engine(seed=None, *, globals=None, builtins=True, max_steps=None, max_mem=None, 
 | `max_rec` | Maximum depth of nested function calls. The default is 32. |
 
 `globals` is copied when the engine is created: later changes to that `Env` aren't seen by the engine. To change globals, create a new engine, or pass the variables through `env` instead.
+
+`engine.add_global(path, value)` binds a global in a namespace, creating it if needed: after `engine.add_global("geo::origin", 0)`, formulas read `geo::origin`. The date and time functions live in the `time` namespace: `time::date(2026, 12, 24)`, `time::fmtdt(t, "%F %T")`.
 
 ### Resource limits
 
@@ -157,7 +160,7 @@ engine.register(Point)
 engine.eval("Point(1, 2) + Point.origin()")  # Point(x=1, y=2)
 ```
 
-- `name` defaults to `cls.__name__`. It must be an identifier, and not a keyword or a built-in type name.
+- `name` defaults to `cls.__name__`. It must be an identifier, and not a keyword or a built-in type name. A path puts the type in a namespace: `engine.register(Point, "geo::Point")` makes formulas call `geo::Point(1, 2)`.
 - Operators call the dunder methods: `+` calls `__add__`, then the other operand's `__radd__` when that returns `NotImplemented`. `x in obj` calls `__contains__`, `obj[i]` and slices call `__getitem__`, and `if obj` calls `__bool__`.
 - `obj.name` reads a public attribute; a method becomes a function. Attributes starting with `_` stay hidden from formulas. Public classmethods and staticmethods are members of the type: `Point.origin()`.
 - `int(obj)`, `str(obj)` and the other built-in types call the Python type of the same name.

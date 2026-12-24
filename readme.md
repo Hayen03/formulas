@@ -64,11 +64,34 @@ let mut engine = Engine::new(None).with_globals(globals.with_parent(&GLOBAL_ENV)
 
 A built-in that builds large values calls `engine.charge_alloc(bytes)?` before allocating, or gets its vector from `engine.try_vec(capacity)?`. One that loops many times without evaluating formula code calls `engine.charge_steps(n)?`. Both keep custom built-ins under the resource limits below.
 
+## Namespaces
+
+Engine globals and custom types live in namespaces, and formulas reach them by path: `time::date(2026, 12, 24)`, `geo::Point(1, 2)`. The root namespace holds the built-ins and the bindings given to `with_globals`. `engine.add_global(&["geo"], "origin", value)?` binds a global in a namespace, creating it if needed; a built-in made with `Value::func` takes the namespace it is registered in, and serializes under it.
+
+An `Env` passed to an evaluation can hold namespaced bindings too: `env.with_namespace(&["geo"])?` puts its own bindings in `geo`, read as `geo::origin` only. A path looks in the environment's namespaced bindings first, then in the engine's, item by item. Bindings in the root namespace, `with_namespace(&[])`, are read both as `origin` and `::origin`. `solidified` keeps each namespace apart, as an owned parent.
+
+A free binding, local or from the environment, shadows a namespace of the same name: with `geo` bound, `geo::origin` is an error. A leading `::` starts from the root and skips free bindings: `::geo::origin`, or `::max(a, b)` when `max` is bound.
+
+Directly inside brackets, `::` separates slice bounds, as in `xs[::2]` and `xs[1::2]`. A path there goes in parentheses: `xs[(geo::origin)]`.
+
+The `time` namespace works with ints: an instant is milliseconds since 1970-01-01 00:00 UTC, and a duration is milliseconds too. Every function works in UTC.
+
+| Functions | Purpose |
+| --- | --- |
+| `date(y, m, d, h, mi, s, ms)`, `from_parts(dict)`, `time(h, mi, s, ms)` | Build an instant, or a time of day. Missing time parts count as 0. |
+| `duration(d, h, mi, s, ms)` | Build a duration; the parts are unbounded. |
+| `weeks`, `days`, `hours`, `minutes`, `seconds` | The whole units in a duration, rounded toward zero. |
+| `year`, `month`, `day`, `hour`, `minute`, `second`, `millisecond`, `weekday`, `yearday` | One part of an instant. `weekday` is 1 for Monday to 7 for Sunday. |
+| `date_of`, `time_of`, `to_parts` | The midnight, the time of day, or every part of an instant. |
+| `add_months`, `add_years` | Move by calendar months, clamping the day to the end of the month. |
+| `days_in_month(y, m)`, `is_leap_year(y)` | Calendar facts. |
+| `fmtdt(t, format)` | Format with `strftime`-like directives: `%Y-%m-%d %H:%M:%S`, `%L` for milliseconds, `%F`, `%T`, `%a`, `%B`, ... |
+
 ## Custom types
 
 A Rust type that implements `TypeObj` becomes a formula type once registered: `Engine::new(None).register::<Point>()`, or `engine.add_type::<Point>()?`, which says why a type is refused. Formulas then call `Point(1, 2)` to construct one, read its members (`p.x`), call the methods it registers (`p.norm()`, `Point.origin()`) and apply operators to it. For `a + b` with an object operand, `a`'s type answers first, then `b`'s as the right-hand operand. `obj.cast::<Point>()` gets the Rust value back.
 
-Type names follow identifier rules and cannot be keywords or built-in type names. By convention they start with a capital letter. A binding with the same name shadows the type.
+Type names follow identifier rules and cannot be keywords or built-in type names. By convention they start with a capital letter. A binding with the same name shadows the type. `TypeObj::NAMESPACE` puts the type in a namespace: with `&["geo"]`, formulas call `geo::Point(1, 2)`. An object returns its type's path from `type_path`; build it once with `T::build_type_path()` and keep it, in a `LazyLock` for example.
 
 ## Resource limits
 

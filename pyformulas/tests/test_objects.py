@@ -150,6 +150,59 @@ class Registration(unittest.TestCase):
         with self.assertRaises(ValueError):
             e.register(Point)
 
+    def test_namespaced_name(self):
+        e = Engine(1)
+        e.register(Tile, "geo::Tile")
+        tile = e.eval("geo::Tile(3)")
+        self.assertEqual(tile, Tile(3))
+        self.assertEqual(e.eval("str(type(t))", t=tile), "geo::Tile")
+        self.assertEqual(e.eval("let geo = 1 for ::geo::Tile(4).n + geo"), 5)
+        with self.assertRaises(FormulaError):
+            e.eval("Tile(3)")
+        for name in ("geo::", "geo::int", "::Tile", "geo::args"):
+            with self.assertRaises(ValueError):
+                e.register(Tile, name)
+
+
+@dataclass(frozen=True)
+class Tile:
+    n: int
+
+
+class Namespaces(unittest.TestCase):
+    def test_add_global(self):
+        e = Engine(1)
+        e.add_global("geo::origin", 10)
+        e.add_global("geo::units::meter", 2)
+        e.add_global("top", 1)
+        self.assertEqual(e.eval("geo::origin + geo::units::meter + top"), 13)
+        for path in ("", "geo::", "1st", "geo::if"):
+            with self.assertRaises(ValueError):
+                e.add_global(path, 0)
+
+    def test_namespaced_environments(self):
+        from pyformulas import Env
+        geo = Env.namespaced("geo", origin=1)
+        root = Env.namespaced("", x=3)
+        scene = Env(Env(x=2), geo, root)
+        e = Engine(1)
+        self.assertEqual(e.eval("[x, ::x, geo::origin]", scene), [2, 3, 1])
+        self.assertEqual(geo.namespace, "geo")
+        self.assertEqual(root.namespace, "")
+        self.assertIsNone(Env().namespace)
+        self.assertEqual(scene["geo::origin"], 1)
+        self.assertEqual(scene["::x"], 3)
+        self.assertNotIn("origin", scene)
+        with self.assertRaises(FormulaError):
+            e.eval("let geo = 0 for geo::origin", scene)
+        with self.assertRaises(ValueError):
+            Env.namespaced("bad name")
+
+    def test_time_functions(self):
+        e = Engine(1)
+        self.assertEqual(e.eval("time::fmtdt(time::date(2026, 12, 24, 18, 30), '%F %T')"), "2026-12-24 18:30:00")
+        self.assertEqual(e.eval("time::weekday(time::date(2026, 12, 24))"), 4)
+
 
 if __name__ == "__main__":
     unittest.main()

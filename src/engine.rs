@@ -1,4 +1,4 @@
-use crate::{Constructor, Resolver, err::{ArithmeticError, LimitError, LookupError, RegistryError}, is_identifier, obj::Methods};
+use crate::{Constructor, Namespace, NamespaceId, PathDisplay, Resolver, err::{ArithmeticError, LimitError, LookupError, RegistryError}, is_identifier, obj::Methods};
 use std::{borrow::Cow, collections::HashMap};
 use indexmap::IndexMap;
 use rand::{SeedableRng, RngExt};
@@ -6,7 +6,7 @@ use rand_chacha::ChaCha8Rng;
 use smallvec::SmallVec;
 use std::sync::Arc;
 
-use crate::{BuiltinFn, builtins::GLOBAL_ENV, env::{BindingOrigin, BindingPattern, Env, format_patterns}, err::{ArgumentCount, Error, Result, ResultContext, bail}, expr::{Comprehension, Expr, Index}, func::{Closure, Function, UserFunction}, obj::{RegisteredObjType, TypeObj}, parser::{BinaryOperator, Parser, Tokenizer, UnaryOperator}, utils::{FmtPiece, comprehension_rows, evaluate_binary, fmt_pieces, full_formula, fully_wrapped_formula, strip_formula_dollars, text_size_bound}, values::{Dict, Key, List, Type, Value, diagnostic_arguments, diagnostic_expression}, restore::RestoreCache};
+use crate::{BuiltinFn, builtins::GLOBAL_ENV, env::{BindingPattern, Env, format_patterns}, err::{ArgumentCount, Error, Result, ResultContext, bail}, expr::{Comprehension, Expr, Index}, func::{Closure, Function, UserFunction}, obj::{RegisteredObjType, TypeObj}, parser::{BinaryOperator, Parser, Tokenizer, UnaryOperator}, utils::{FmtPiece, comprehension_rows, evaluate_binary, fmt_pieces, full_formula, fully_wrapped_formula, strip_formula_dollars, text_size_bound}, values::{Dict, Key, List, Type, Value, diagnostic_arguments, diagnostic_expression}, restore::RestoreCache};
 
 /// Number of arguments a call holds on the stack, receiver included. A call with more
 /// arguments allocates, so it fails when allocations are forbidden.
@@ -20,7 +20,9 @@ type Arguments = SmallVec<[Value; INLINE_ARGUMENTS]>;
 #[derive(Clone, Debug)]
 pub(crate) enum CallName {
     /// A builtin or registered function.
-    Named { name: Arc<str>, ty: Option<Type> },
+    Named { namespace: Namespace, name: Arc<str>, ty: Option<Type> },
+    /// A registered type's constructor, or a callable object, by type path.
+    Type(Namespace),
     /// A user-defined function, named after its parameters.
     User(Option<Arc<[BindingPattern]>>),
 }
@@ -28,13 +30,8 @@ pub(crate) enum CallName {
 impl std::fmt::Display for CallName {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Named { name, ty } => {
-                if let Some(ty) = ty {
-                    write!(f, "{}::{}", name, ty)
-                } else {
-                    write!(f, "{}", name)
-                }
-            },
+            Self::Named { namespace, name, ty } => crate::func::write_builtin_name(f, namespace, ty.as_ref(), name),
+            Self::Type(path) => write!(f, "{}", PathDisplay(path)),
             Self::User(parameters) => write!(
                 f,
                 "fn({})",
@@ -82,9 +79,12 @@ pub struct Engine {
     scope_depth: usize,
     /// Whether evaluation may allocate. See [`Engine::with_allow_alloc`].
     pub(crate) allow_alloc: bool,
-    /// Registry of object types by name.
-    /// Hold the (unique) name of the type as well as its constructor and resolver functions, and method registries.
-    pub(crate) obj_registry: HashMap<Arc<str>, RegisteredObjType>,
+    /// Registry of object types, by namespace then by name.
+    /// Hold the (unique) path of the type as well as its constructor and resolver functions, and method registries.
+    pub(crate) obj_registry: HashMap<Namespace, HashMap<Arc<str>, RegisteredObjType>>,
+    /// Globals of the namespaces other than the root, by namespace then by name. The root's
+    /// globals are `globals`.
+    namespaces: HashMap<Namespace, IndexMap<Arc<str>, Value>>,
 }
 
 impl Engine {
@@ -110,7 +110,7 @@ impl Engine {
         };
         Self {
             rng,
-            globals: GLOBAL_ENV.clone().into_engine_globals(),
+            globals: GLOBAL_ENV.clone().into_engine_globals().0,
             call_stack: Vec::with_capacity(Self::DEFAULT_MAX_REC),
             max_rec: Self::DEFAULT_MAX_REC,
             capture_ignore: Arc::new([]),
@@ -122,11 +122,15 @@ impl Engine {
             scope_depth: 0,
             allow_alloc: true,
             obj_registry: HashMap::new(),
+            namespaces: crate::builtins::GLOBAL_NAMESPACES.clone(),
         }
     }
 
-    /// Replaces the engine globals with a snapshot of every binding visible from `globals`,
-    /// parents included.
+    /// Replaces the engine globals of the root namespace with a snapshot of every binding
+    /// visible from `globals`, parents included, that plain names read: free ones and those of
+    /// the root namespace. The bindings of other namespaces are added to the engine's
+    /// namespaces, as [`add_global`](Self::add_global) adds them; the namespaces already there
+    /// are kept.
     ///
     /// Closures look globals up when they run, and leave them uncaptured. To keep the built-ins, give `globals` the parent
     /// [`GLOBAL_ENV`](crate::GLOBAL_ENV):
@@ -139,13 +143,17 @@ impl Engine {
     /// # Ok::<(), formulas::Error>(())
     /// ```
     pub fn with_globals(
-        self,
+        mut self,
         globals: Env<'static>,
     ) -> Self {
-        Self {
-            globals: globals.into_engine_globals(),
-            ..self
+        let (root, namespaced) = globals.into_engine_globals();
+        self.globals = root;
+        for (namespace, bindings) in namespaced {
+            for (name, value) in bindings {
+                self.insert_namespaced(namespace.clone(), name, value);
+            }
         }
+        self
     }
     /// Sets the maximum depth of nested function calls, shared by built-in and user-defined
     /// functions. Past it, a call fails with [`LimitError::Recursion`](crate::LimitError::Recursion). The default is
@@ -169,9 +177,10 @@ impl Engine {
         self
     }
 
-    /// Registers the object type `T`, for engine building: formulas can then call `T::NAME`
-    /// to construct objects, and serialized objects of the type restore. Returns `Err(self)`,
-    /// unchanged, when [`add_type`](Self::add_type) refuses the type.
+    /// Registers the object type `T`, for engine building: formulas can then call its path
+    /// (`T::NAME`, after `T::NAMESPACE`) to construct objects, and serialized objects of the
+    /// type restore. Returns `Err(self)`, unchanged, when [`add_type`](Self::add_type) refuses
+    /// the type.
     pub fn register<T: TypeObj>(mut self) -> std::result::Result<Self, Self> {
         match self.add_type::<T>() {
             Ok(()) => Ok(self),
@@ -179,22 +188,22 @@ impl Engine {
         }
     }
 
-    /// Registers an object type at runtime, with the given name, constructor, resolver, methods, and static methods.
-    pub fn register_runtime(mut self, name: Arc<str>, constructor: Constructor, resolver: Resolver, methods: Methods, static_methods: Methods) -> std::result::Result<Self, Self> {
-        if self.obj_registry.contains_key(&name) {
+    /// Registers an object type at runtime, with the given path (its namespace, then its name), constructor, resolver, methods, and static methods.
+    pub fn register_runtime(mut self, path: Namespace, constructor: Constructor, resolver: Resolver, methods: Methods, static_methods: Methods) -> std::result::Result<Self, Self> {
+        if self.registered_type(&path).is_some() {
             return Err(self);
         }
-        if !is_identifier(&name) {
+        if crate::obj::check_type_path(&path).is_err() {
             return Err(self);
         }
         let entry = RegisteredObjType {
-            name: name.clone(),
+            path,
             constructor,
             resolver,
             methods,
             static_methods,
         };
-        self.obj_registry.insert(entry.name.clone(), entry);
+        self.insert_type(entry);
         Ok(self)
     }
 
@@ -202,22 +211,98 @@ impl Engine {
     ///
     /// # Errors
     ///
-    /// [`RegistryError::ReservedName`] when `T::NAME` is not an identifier
-    /// ([`is_identifier`](crate::is_identifier)), or is `args`. [`RegistryError::DuplicateType`] when
-    /// a type with that name is registered already.
+    /// [`RegistryError::ReservedName`] when `T::NAME` or a segment of `T::NAMESPACE` is not an
+    /// identifier ([`is_identifier`](crate::is_identifier)), or is `args`.
+    /// [`RegistryError::DuplicateType`] when a type with that path is registered already.
     pub fn add_type<T: TypeObj>(&mut self) -> std::result::Result<(), RegistryError> {
-        crate::obj::check_type_name(T::NAME)?;
-        if self.obj_registry.contains_key(T::NAME) {
-            return Err(RegistryError::DuplicateType(T::NAME.into()));
-        }
         let entry = RegisteredObjType::new::<T>();
-        self.obj_registry.insert(entry.name.clone(), entry);
+        crate::obj::check_type_path(&entry.path)?;
+        if self.registered_type(&entry.path).is_some() {
+            return Err(RegistryError::DuplicateType(entry.path));
+        }
+        self.insert_type(entry);
         Ok(())
     }
 
-    /// Returns `true` when a type is registered under `name`.
-    pub fn has_type(&self, name: &str) -> bool {
-        self.obj_registry.contains_key(name)
+    /// Returns `true` when a type is registered under `path`, written as in formulas:
+    /// `"Point"`, `"geo::Point"`.
+    pub fn has_type(&self, path: &str) -> bool {
+        crate::parse_path(path).is_some_and(|path| self.registered_type(&path).is_some())
+    }
+
+    /// Returns the type registered under `path`.
+    pub(crate) fn registered_type(&self, path: &[NamespaceId]) -> Option<&RegisteredObjType> {
+        let (name, namespace) = path.split_last()?;
+        self.obj_registry.get(namespace)?.get(name)
+    }
+
+    /// Adds a registered type to its namespace.
+    fn insert_type(&mut self, entry: RegisteredObjType) {
+        let (name, namespace) = entry.path.split_last().expect("a type path ends with the type's name");
+        let (name, namespace) = (name.clone(), Namespace::from(namespace));
+        self.obj_registry.entry(namespace).or_default().insert(name, entry);
+    }
+
+    /// Binds `value` to `name` in `namespace`, outermost segment first, for engine building.
+    /// Returns `Err(self)`, unchanged, when [`add_global`](Self::add_global) refuses it.
+    pub fn with_global(mut self, namespace: &[&str], name: &str, value: Value) -> std::result::Result<Self, Self> {
+        match self.add_global(namespace, name, value) {
+            Ok(()) => Ok(self),
+            Err(_) => Err(self),
+        }
+    }
+
+    /// Binds `value` to `name` in `namespace`, outermost segment first, creating the
+    /// namespace if needed and replacing a global of the same name. The root namespace, `&[]`,
+    /// holds the built-ins. Formulas read the global as `namespace::name`.
+    ///
+    /// A built-in that belongs to no namespace and no type, such as one made with
+    /// [`Value::func`], is given `namespace`, so that it serializes under it.
+    ///
+    /// # Errors
+    ///
+    /// [`RegistryError::ReservedName`] when `name` or a segment of `namespace` is not an
+    /// identifier ([`is_identifier`](crate::is_identifier)).
+    pub fn add_global(&mut self, namespace: &[&str], name: &str, value: Value) -> std::result::Result<(), RegistryError> {
+        for segment in namespace.iter().chain(std::iter::once(&name)) {
+            if !is_identifier(segment) {
+                return Err(RegistryError::ReservedName((*segment).into()));
+            }
+        }
+        if namespace.is_empty() {
+            self.globals.insert(name, value).map_err(|error| RegistryError::ReservedName(error.name))?;
+            return Ok(());
+        }
+        self.insert_namespaced(crate::namespace::from_static(namespace), name.into(), value);
+        Ok(())
+    }
+
+    /// Binds `value` to `name` in `namespace`, which is not the root, giving a built-in that
+    /// belongs to no namespace and no type `namespace`.
+    fn insert_namespaced(&mut self, namespace: Namespace, name: Arc<str>, value: Value) {
+        let tagged = match &value {
+            Value::Func(function) => match function.as_ref() {
+                Function::Builtin { namespace: home, name, ty: None, func } if home.is_empty() => Some(Value::Func(Arc::new(Function::Builtin {
+                    namespace: namespace.clone(),
+                    name: name.clone(),
+                    ty: None,
+                    func: func.clone(),
+                }))),
+                _ => None,
+            },
+            _ => None,
+        };
+        let value = tagged.unwrap_or(value);
+        self.namespaces.entry(namespace).or_default().insert(name, value);
+    }
+
+    /// Returns the global `name` of `namespace`, outermost segment first.
+    pub fn global(&self, namespace: &[NamespaceId], name: &str) -> Option<&Value> {
+        if namespace.is_empty() {
+            self.globals.get(name)
+        } else {
+            self.namespaces.get(namespace)?.get(name)
+        }
     }
 
     pub fn allow_allocations(&self) -> bool {
@@ -695,7 +780,10 @@ impl Engine {
                         let value = self.restore_cached(value, &mut restored)?;
                         Some(Cow::Owned(value.display_raw()))
                     } else {
-                        self.obj_registry.get(name).map(|registered| Cow::Owned(registered.name.to_string()))
+                        self.obj_registry
+                            .get(&[][..])
+                            .and_then(|types| types.get(name))
+                            .map(|registered| Cow::Owned(registered.name().to_string()))
                     }
                 }
             };
@@ -787,6 +875,16 @@ impl Engine {
         self.resolve_formula(value, env)?.truthy()
     }
 
+    /// Returns the binding of `name` visible from `env`, unless it is one of the engine
+    /// globals. The globals enter every lookup chain by reference, so a binding is a global
+    /// exactly when it is stored at the global's address: a local binding is told apart even
+    /// when its value equals a global's.
+    fn local_binding<'e>(&self, env: &'e Env, name: &str) -> Option<&'e Value> {
+        let value = env.get(name)?;
+        let global = self.globals.get(name).is_some_and(|global| std::ptr::eq(global, value));
+        (!global).then_some(value)
+    }
+
     /// Creates a closure that copies the local values its body references.
     ///
     /// Engine globals and [`capture_ignore`](Self::with_capture_ignore) names stay dynamic.
@@ -795,19 +893,13 @@ impl Engine {
     fn close_function(&self, function: &UserFunction, env: &Env) -> Closure {
         let mut captures = IndexMap::new();
         for name in function.free_variables() {
-            let Some((value, origin)) = env.get_binding(name.as_ref()) else {
-                // An unresolved free name may be supplied dynamically by the call environment.
-                continue;
-            };
             if self.capture_ignore.contains(&name) {
                 // Skip capturing this variable as it is in the ignore list.
                 continue;
             }
-            match origin {
-                BindingOrigin::EngineGlobal => {}
-                BindingOrigin::Local => {
-                    captures.insert(name, value.clone());
-                }
+            // A free name bound nowhere may be supplied dynamically by the call environment.
+            if let Some(value) = self.local_binding(env, &name) {
+                captures.insert(name, value.clone());
             }
         }
         Closure {
@@ -831,8 +923,8 @@ impl Engine {
             let value = value.clone();
             return self.restore_cached(&value, cache);
         }
-        if let Some(registered) = self.obj_registry.get(name) {
-            return Ok(Value::Type(Type::Obj(registered.name.clone())));
+        if let Some(registered) = self.registered_type(std::slice::from_ref(name)) {
+            return Ok(Value::Type(Type::Obj(registered.path.clone())));
         }
         if let Some(value_type) = Type::from_name(name) {
             return Ok(Value::Type(value_type));
@@ -844,6 +936,37 @@ impl Engine {
         }))
     }
 
+    /// Reads a path: `a::b`, or `::a` and `::a::b` when `rooted`. The last segment names a
+    /// binding, global or type of the namespace the other segments name: first the bindings
+    /// of `env` in exactly that namespace, then the engine's globals, then its types. A path
+    /// without namespace segments reads the root namespace, skipping free bindings. The value
+    /// is restored if it needs to be.
+    ///
+    /// # Errors
+    ///
+    /// [`LookupError::ShadowedNamespace`] when the path is not rooted and its first segment is
+    /// a free binding, and [`LookupError::UnknownPath`] when nothing has the path.
+    fn lookup_path(&mut self, path: &Namespace, rooted: bool, env: &Env, cache: &mut RestoreCache) -> Result<Value> {
+        let (name, namespace) = path.split_last().expect("a path has at least one segment");
+        if !rooted && env.get_scoped(&path[0]).is_some_and(|(_, free)| free) {
+            return Err(Error::Lookup(LookupError::ShadowedNamespace { path: path.clone() }));
+        }
+        if let Some(value) = env.get_path(namespace, name) {
+            return self.restore_cached(value, cache);
+        }
+        if let Some(value) = self.global(namespace, name) {
+            let value = value.clone();
+            return self.restore_cached(&value, cache);
+        }
+        if let Some(registered) = self.registered_type(path) {
+            return Ok(Value::Type(Type::Obj(registered.path.clone())));
+        }
+        if namespace.is_empty() && let Some(value_type) = Type::from_name(name) {
+            return Ok(Value::Type(value_type));
+        }
+        Err(Error::Lookup(LookupError::UnknownPath { path: path.clone(), rooted }))
+    }
+
     /// Evaluates one parsed expression against the supplied environment.
     fn evaluate_ast(&mut self, expression: &Expr, env: &Env, cache: &mut RestoreCache) -> Result<Value> {
         // Every node visited is one step. All formula code goes through here, so loops,
@@ -853,6 +976,7 @@ impl Engine {
             Expr::Literal(value) => self.restore_cached(value, cache),
             Expr::Variable(jkr) if jkr.as_ref() == "_" => Err(Error::InvalidJoker),
             Expr::Variable(name) => self.lookup(name, env, cache),
+            Expr::Path { path, rooted } => self.lookup_path(path, *rooted, env, cache),
             Expr::Let { bindings, body } => self.eval_let(bindings, body, env, cache),
             Expr::List(values) => {
                 if !self.allow_alloc {
@@ -1179,15 +1303,15 @@ impl Engine {
     ///
     /// [`RegistryError::UnregisteredType`](crate::RegistryError::UnregisteredType) when the engine does not know the type, and the
     /// constructor's own errors.
-    pub(crate) fn construct(&mut self, type_name: &Arc<str>, arguments: &[Value], env: &Env) -> Result<Value> {
-        let constructor = match self.obj_registry.get(type_name) {
+    pub(crate) fn construct(&mut self, type_path: &Namespace, arguments: &[Value], env: &Env) -> Result<Value> {
+        let constructor = match self.registered_type(type_path) {
             Some(registered) => registered.constructor.clone(),
-            None => return Err(Error::Registry(RegistryError::UnregisteredType(type_name.clone()))),
+            None => return Err(Error::Registry(RegistryError::UnregisteredType(type_path.clone()))),
         };
-        let name = CallName::Named { name: type_name.clone(), ty: None };
+        let name = CallName::Type(type_path.clone());
         let value = self
             .with_call_frame(name, |engine| constructor(arguments, engine, env))
-            .with_context(|| format!("Constructing `{type_name}` failed with {}", diagnostic_arguments(arguments)))?;
+            .with_context(|| format!("Constructing `{}` failed with {}", PathDisplay(type_path), diagnostic_arguments(arguments)))?;
         self.restore_cached(&value, &mut RestoreCache::default())
     }
 
@@ -1199,24 +1323,24 @@ impl Engine {
             Value::Obj(obj) => match obj.get_member(member.clone()) {
                 Ok(value) => self.restore_cached(&value, cache),
                 Err(error) if error.is_unknown_member() => self
-                    .registered_method(obj.type_name_str(), member, false)
+                    .registered_method(obj.type_path(), member, false)
                     .ok_or(error),
                 Err(error) => Err(error),
             },
-            Value::Type(Type::Obj(type_name)) => self
-                .registered_method(type_name, member, true)
+            Value::Type(Type::Obj(type_path)) => self
+                .registered_method(type_path, member, true)
                 .ok_or_else(|| Error::unknown_member(member, object)),
             _ => object.get_member(member),
         }
     }
 
-    /// Returns the method `member` registered by the object type `type_name`: an instance
+    /// Returns the method `member` registered by the object type `type_path`: an instance
     /// method, or a static method when `on_type`.
-    fn registered_method(&self, type_name: &str, member: &Index, on_type: bool) -> Option<Value> {
+    fn registered_method(&self, type_path: &[NamespaceId], member: &Index, on_type: bool) -> Option<Value> {
         let Index::String(name) = member else {
             return None;
         };
-        let registered = self.obj_registry.get(type_name)?;
+        let registered = self.registered_type(type_path)?;
         let methods = if on_type { &registered.static_methods } else { &registered.methods };
         methods.get(name).cloned()
     }
@@ -1239,12 +1363,12 @@ impl Engine {
                     return self.call_value(function, arguments, env, cache);
                 }
                 Err(error) if error.is_unknown_member() => self
-                    .registered_method(obj.type_name_str(), member, false)
+                    .registered_method(obj.type_path(), member, false)
                     .ok_or(error)?,
                 Err(error) => return Err(error),
             },
-            Value::Type(Type::Obj(type_name)) => self
-                .registered_method(type_name, member, true)
+            Value::Type(Type::Obj(type_path)) => self
+                .registered_method(type_path, member, true)
                 .ok_or_else(|| Error::unknown_member(member, &object))?,
             Value::Dict { dict: entries, .. } => {
                 if let Some(function) = entries.get(&Key(member.clone().into())) {
@@ -1513,11 +1637,11 @@ impl Engine {
     ///
     /// [`RegistryError::MissingBuiltin`](crate::RegistryError::MissingBuiltin) when no built-in has that name, and
     /// [`RegistryError::UnregisteredType`](crate::RegistryError::UnregisteredType) for an object type the engine does not know.
-    pub(crate) fn find_builtin(&self, ty: Option<&Type>, name: &str) -> std::result::Result<Arc<BuiltinFn>, RegistryError> {
-        let missing = |reason: &'static str| RegistryError::MissingBuiltin { name: name.into(), ty: ty.cloned(), reason };
+    pub(crate) fn find_builtin(&self, namespace: &Namespace, ty: Option<&Type>, name: &str) -> std::result::Result<Arc<BuiltinFn>, RegistryError> {
+        let missing = |reason: &'static str| RegistryError::MissingBuiltin { namespace: namespace.clone(), name: name.into(), ty: ty.cloned(), reason };
         let registries: [Option<&IndexMap<Arc<str>, Value>>; 2] = match ty {
             None => {
-                return match self.globals.get(name) {
+                return match self.global(namespace, name) {
                     Some(Value::Func(function)) => match function.as_ref() {
                         Function::Builtin { func, .. } => Ok(func.clone()),
                         _ => Err(missing("the global with this name is not a built-in")),
@@ -1525,9 +1649,9 @@ impl Engine {
                     _ => Err(missing("no global built-in has this name")),
                 };
             }
-            Some(Type::Obj(type_name)) => match self.obj_registry.get(type_name) {
+            Some(Type::Obj(type_path)) => match self.registered_type(type_path) {
                 Some(registered) => [Some(&registered.methods), Some(&registered.static_methods)],
-                None => return Err(RegistryError::UnregisteredType(type_name.clone())),
+                None => return Err(RegistryError::UnregisteredType(type_path.clone())),
             },
             Some(ty) => [ty.method_registry(), ty.static_method_registry()],
         };

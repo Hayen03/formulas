@@ -135,9 +135,9 @@ impl Engine {
                 Value::dict(entries.into())
             }
             Value::Func(function) => match function.as_ref() {
-                Function::Deferred { name, ty } => {
-                    let func = self.find_builtin(ty.as_ref(), name)?;
-                    Value::Func(Arc::new(Function::Builtin { name: name.clone(), ty: ty.clone(), func }))
+                Function::Deferred { namespace, name, ty } => {
+                    let func = self.find_builtin(namespace, ty.as_ref(), name)?;
+                    Value::Func(Arc::new(Function::Builtin { namespace: namespace.clone(), name: name.clone(), ty: ty.clone(), func }))
                 }
                 Function::User(closure) => {
                     Value::Func(Arc::new(Function::User(self.restore_closure(closure, cache)?)))
@@ -158,9 +158,9 @@ impl Engine {
 
     /// Rebuilds an object with its type's resolver, from its restored properties.
     fn restore_obj(&mut self, unresolved: &UnresolvedObj, cache: &mut RestoreCache) -> Result<Value> {
-        let resolver = match self.obj_registry.get(unresolved.type_name()) {
+        let resolver = match self.registered_type(unresolved.type_path()) {
             Some(registered) => registered.resolver.clone(),
-            None => return Err(Error::Registry(RegistryError::UnregisteredType(unresolved.type_name().clone()))),
+            None => return Err(Error::Registry(RegistryError::UnregisteredType(unresolved.type_path().clone()))),
         };
         let mut properties = Properties::with_capacity(unresolved.properties.len());
         for (name, property) in unresolved.properties.iter() {
@@ -237,7 +237,7 @@ impl Engine {
         }
         Ok(match expr {
             Expr::Literal(value) => Expr::Literal(self.restore_cached(value, cache)?),
-            Expr::Variable(_) | Expr::Joker => expr.clone(),
+            Expr::Variable(_) | Expr::Path { .. } | Expr::Joker => expr.clone(),
             Expr::Function(function) if function.is_resolved() => expr.clone(),
             Expr::Function(function) => Expr::Function(self.restore_function(function, cache)?),
             Expr::Let { bindings, body } => {

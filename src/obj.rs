@@ -5,7 +5,7 @@
 //! calling the type (`Point(1, 2)`), read their members (`p.x`), call the methods the type
 //! registered (`p.norm()`) and apply operators to them (`p + q`).
 //!
-//! An object serializes as its type name and the properties [`TypeObj::ser`] returns.
+//! An object serializes as its type path and the properties [`TypeObj::ser`] returns.
 //! Deserializing gives an [`UnresolvedObj`], which an engine that registered the type
 //! rebuilds with [`TypeObj::resolver`]: evaluation does it as values enter it, and
 //! [`Engine::restore_value`](crate::Engine::restore_value) does it on request.
@@ -19,7 +19,7 @@ use std::sync::Arc;
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 
-use crate::{BinaryOperator, Engine, Env, Error, Function, Index, Message, Result, Type, UnaryOperator, Value, ValueSerializer};
+use crate::{BinaryOperator, Engine, Env, Error, Function, Index, Message, Namespace, NamespaceId, PathDisplay, Result, Type, UnaryOperator, Value, ValueSerializer};
 
 /// The properties of an object, by name: what [`TypeObj::ser`] returns and
 /// [`TypeObj::resolver`] receives.
@@ -34,10 +34,10 @@ pub type Resolver = Arc<dyn Fn(&Properties, &mut Engine) -> Result<Value> + Send
 /// The methods of an object type, by name.
 pub type Methods = Arc<IndexMap<Arc<str>, Value>>;
 
-/// An object type registered with an engine: its name, how to build and rebuild its objects,
+/// An object type registered with an engine: its path, how to build and rebuild its objects,
 /// and its methods.
 pub(crate) struct RegisteredObjType {
-    pub name: Arc<str>,
+    pub path: Namespace,
     pub constructor: Constructor,
     pub resolver: Resolver,
     pub methods: Methods,
@@ -51,20 +51,25 @@ impl RegisteredObjType {
     /// `T` and resolve among `T`'s methods: a method made with [`Value::func`], which belongs
     /// to no type, is given `T`.
     pub fn new<T: TypeObj>() -> Self {
-        let name: Arc<str> = T::NAME.into();
-        let owner = Type::Obj(name.clone());
+        let path = T::build_type_path();
+        let owner = Type::Obj(path.clone());
         Self {
             constructor: T::constructor(),
             resolver: T::resolver(),
             methods: owned_methods(T::method_registry(), &owner),
             static_methods: owned_methods(T::static_method_registry(), &owner),
-            name,
+            path,
         }
+    }
+
+    /// The name of the type: the last segment of its path.
+    pub fn name(&self) -> &Arc<str> {
+        crate::values::obj_type_name(&self.path)
     }
 }
 
 /// Returns `methods` with every built-in that belongs to no type given `owner`.
-fn owned_methods(methods: Arc<IndexMap<Arc<str>, Value>>, owner: &Type) -> Arc<IndexMap<Arc<str>, Value>> {
+pub(crate) fn owned_methods(methods: Arc<IndexMap<Arc<str>, Value>>, owner: &Type) -> Arc<IndexMap<Arc<str>, Value>> {
     let orphan = |value: &Value| matches!(value, Value::Func(function) if matches!(function.as_ref(), Function::Builtin { ty: None, .. }));
     if !methods.values().any(orphan) {
         return methods;
@@ -75,7 +80,8 @@ fn owned_methods(methods: Arc<IndexMap<Arc<str>, Value>>, owner: &Type) -> Arc<I
             .map(|(name, value)| {
                 let value = match value {
                     Value::Func(function) => match function.as_ref() {
-                        Function::Builtin { name, ty: None, func } => Value::Func(Arc::new(Function::Builtin {
+                        Function::Builtin { namespace, name, ty: None, func } => Value::Func(Arc::new(Function::Builtin {
+                            namespace: namespace.clone(),
                             name: name.clone(),
                             ty: Some(owner.clone()),
                             func: func.clone(),
@@ -122,10 +128,13 @@ pub trait TypeObj: Debug + Display + Send + Sync + 'static + Sized {
     /// variables, functions and methods, which are lower case. A binding with the same name
     /// shadows the type.
     ///
-    /// Names identify types across engines and in serialized data. Two Rust types with the
-    /// same name stay distinct as values, but their types compare equal, and serialized objects
-    /// of either one load as the type registered under that name.
+    /// Paths identify types across engines and in serialized data. Two Rust types with the
+    /// same path stay distinct as values, but their types compare equal, and serialized objects
+    /// of either one load as the type registered under that path.
     const NAME: &'static str;
+    /// The namespace of the type, outermost segment first: `&["geo"]` for `geo::Point`. Every
+    /// segment must be a valid identifier. The default is the root namespace, `&[]`.
+    const NAMESPACE: &'static [&'static str] = &[];
 
     // CONSTRUCTION
 
@@ -224,10 +233,28 @@ pub trait TypeObj: Debug + Display + Send + Sync + 'static + Sized {
     }
 
     // OTHERS
-    /// Returns a shared str containing the name of the object's type.
-    /// 
-    /// This name should be the same as [Self::NAME], and never change during the object's lifetime.
-    fn type_name(&self) -> &Arc<str>;
+    /// Returns the shared path of the object's type: its namespace, then its name.
+    ///
+    /// This path should be the one [`build_type_path`](Self::build_type_path) builds, and never
+    /// change during the object's lifetime. Build it once and keep it, in a `LazyLock` for
+    /// example, so that reading it never allocates.
+    fn type_path(&self) -> &Namespace;
+    /// Returns a shared str containing the name of the object's type: the last segment of
+    /// [`type_path`](Self::type_path).
+    fn type_name(&self) -> &Arc<str> {
+        crate::values::obj_type_name(self.type_path())
+    }
+    /// Returns the namespace of the object's type: [`type_path`](Self::type_path) without its
+    /// last segment.
+    fn namespace(&self) -> &[NamespaceId] {
+        let path = self.type_path();
+        &path[..path.len() - 1]
+    }
+    /// Builds the path of the type from [`NAMESPACE`](Self::NAMESPACE) and [`NAME`](Self::NAME).
+    /// It allocates.
+    fn build_type_path() -> Namespace {
+        Self::NAMESPACE.iter().chain(std::iter::once(&Self::NAME)).map(|segment| Arc::from(*segment)).collect()
+    }
     /// Returns the instance methods of the type, called as `obj.name(args)` with the object as
     /// their first argument. Built with [`Value::func`]; the registration records the type.
     fn method_registry() -> Arc<IndexMap<Arc<str>, Value>>;
@@ -252,13 +279,13 @@ pub trait TypeObj: Debug + Display + Send + Sync + 'static + Sized {
     /// the type does not support.
     fn convert(&self, tp: &Type, eng: &Engine) -> Result<Value>;
     /// Hashes the object's properties into `state`, consistently with
-    /// [`total_cmp`](Self::total_cmp). The type name is hashed already.
+    /// [`total_cmp`](Self::total_cmp). The type path is hashed already.
     fn hash_properties(&self, state: &mut dyn std::hash::Hasher);
 }
 
 /// The object-safe face of [`TypeObj`], implemented for every `TypeObj`.
 pub(crate) trait DynObj: Debug + Display + Send + Sync + Any {
-    fn type_name(&self) -> &Arc<str>;
+    fn type_path(&self) -> &Namespace;
     fn display_raw(&self) -> String;
     fn repr(&self) -> Arc<str>;
     fn pretty_print(&self, depth: usize, first_indent: bool) -> String;
@@ -279,8 +306,8 @@ pub(crate) trait DynObj: Debug + Display + Send + Sync + Any {
 }
 
 impl<T: TypeObj> DynObj for T {
-    fn type_name(&self) -> &Arc<str> {
-        <Self as TypeObj>::type_name(self)
+    fn type_path(&self) -> &Namespace {
+        <Self as TypeObj>::type_path(self)
     }
     fn display_raw(&self) -> String {
         <Self as TypeObj>::display_raw(self)
@@ -294,15 +321,15 @@ impl<T: TypeObj> DynObj for T {
     fn display(&self) -> String {
         <Self as TypeObj>::display(self)
     }
-    /// Orders by type name, then by Rust type for two types that share a name, then with the
+    /// Orders by type path, then by Rust type for two types that share a path, then with the
     /// type's own order.
     fn total_cmp(&self, other: &dyn DynObj) -> Ordering {
         // Upcast first: `type_id` must see the object's type, not the reference's.
         let other_any: &dyn Any = other;
         match other_any.downcast_ref::<T>() {
             Some(other) => <Self as TypeObj>::total_cmp(self, other),
-            None => <Self as TypeObj>::type_name(self)
-                .cmp(&other.type_name())
+            None => <Self as TypeObj>::type_path(self)
+                .cmp(other.type_path())
                 .then_with(|| TypeId::of::<T>().cmp(&other_any.type_id())),
         }
     }
@@ -351,18 +378,23 @@ impl<T: TypeObj> DynObj for T {
 /// the type registered under that name.
 ///
 /// It orders before every resolved object of its type and is never equal to one. Unresolved
-/// objects order among themselves by type name, then by their properties sorted by name.
+/// objects order among themselves by type path, then by their properties sorted by name.
 /// Formulas never see this order: the engine restores objects before comparing them.
 #[derive(Debug, Clone)]
 pub struct UnresolvedObj {
-    type_name: Arc<str>,
+    type_path: Namespace,
     pub(crate) properties: Arc<Properties>,
 }
 
 impl UnresolvedObj {
-    /// The name of the object's type, as stored.
+    /// The path of the object's type, as stored.
+    pub fn type_path(&self) -> &Namespace {
+        &self.type_path
+    }
+
+    /// The name of the object's type, as stored: the last segment of its path.
     pub fn type_name(&self) -> &Arc<str> {
-        &self.type_name
+        crate::values::obj_type_name(&self.type_path)
     }
 
     /// The object's properties, as stored.
@@ -377,9 +409,9 @@ impl UnresolvedObj {
         properties
     }
 
-    /// Orders by type name, then by properties sorted by name.
+    /// Orders by type path, then by properties sorted by name.
     pub fn total_cmp(&self, other: &UnresolvedObj) -> Ordering {
-        self.type_name.cmp(&other.type_name).then_with(|| {
+        self.type_path.cmp(&other.type_path).then_with(|| {
             let left = self.sorted_properties();
             let right = other.sorted_properties();
             for ((left_name, left_value), (right_name, right_value)) in left.iter().zip(right.iter()) {
@@ -396,7 +428,7 @@ impl UnresolvedObj {
     pub fn pretty_print(&self, depth: usize, first_indent: bool) -> String {
         let indent = "\t".repeat(depth);
         let mut parts = Vec::new();
-        parts.push(format!("{}<unresolved {}> {{", if first_indent { indent.as_str() } else { "" }, self.type_name));
+        parts.push(format!("{}<unresolved {}> {{", if first_indent { indent.as_str() } else { "" }, PathDisplay(&self.type_path)));
         for (name, value) in self.properties.iter() {
             parts.push(format!("{indent}\t{name}: {},", value.pretty_print_inner(depth + 1, false)));
         }
@@ -411,7 +443,7 @@ impl UnresolvedObj {
             .iter()
             .map(|(name, value)| format!("{name}: {}", value.display()))
             .collect::<Vec<_>>();
-        format!("<unresolved {}> {{{}}}", self.type_name, properties.join(", "))
+        format!("<unresolved {}> {{{}}}", PathDisplay(&self.type_path), properties.join(", "))
     }
 }
 
@@ -458,12 +490,12 @@ impl Obj {
             ObjInner::Concrete(concrete) => {
                 let any: &dyn Any = &**concrete;
                 any.downcast_ref::<T>().ok_or_else(|| {
-                    Error::Obj(ObjError::MismatchedCast { expected: T::NAME, found: Message::Shared(concrete.type_name().clone()) })
+                    Error::Obj(ObjError::MismatchedCast { expected: T::NAME, found: Message::Shared(crate::values::obj_type_name(concrete.type_path()).clone()) })
                 })
             }
             ObjInner::Unresolved(obj) => Err(Error::Obj(ObjError::MismatchedCast {
                 expected: T::NAME,
-                found: Message::Shared(obj.type_name.clone()),
+                found: Message::Shared(obj.type_name().clone()),
             })
             .context("The object is not restored yet")),
         }
@@ -495,12 +527,23 @@ impl Obj {
         self.type_name()
     }
 
-    /// Returns the name of the object's type, shared.
+    /// Returns the name of the object's type, shared: the last segment of its path.
     pub fn type_name(&self) -> &Arc<str> {
+        crate::values::obj_type_name(self.type_path())
+    }
+
+    /// Returns the path of the object's type, shared: its namespace, then its name.
+    pub fn type_path(&self) -> &Namespace {
         match &self.inner {
-            ObjInner::Concrete(concrete) => concrete.type_name(),
-            ObjInner::Unresolved(obj) => &obj.type_name,
+            ObjInner::Concrete(concrete) => concrete.type_path(),
+            ObjInner::Unresolved(obj) => &obj.type_path,
         }
+    }
+
+    /// Returns the namespace of the object's type.
+    pub fn namespace(&self) -> &[NamespaceId] {
+        let path = self.type_path();
+        &path[..path.len() - 1]
     }
 
     /// The type name as an error message, without allocating.
@@ -542,15 +585,15 @@ impl Obj {
         }
     }
 
-    /// A total order over objects: by type name, then by Rust type, then with the type's own
+    /// A total order over objects: by type path, then by Rust type, then with the type's own
     /// order. An unresolved object orders before every resolved one of its type.
     pub fn total_cmp(&self, other: &Self) -> Ordering {
         match (&self.inner, &other.inner) {
             (ObjInner::Concrete(left), ObjInner::Concrete(right)) => left.total_cmp(right.as_ref()),
             (ObjInner::Unresolved(left), ObjInner::Unresolved(right)) => left.total_cmp(right),
             _ => self
-                .type_name_str()
-                .cmp(other.type_name_str())
+                .type_path()
+                .cmp(other.type_path())
                 .then_with(|| if self.is_resolved() { Ordering::Greater } else { Ordering::Less }),
         }
     }
@@ -627,11 +670,11 @@ impl Obj {
     }
 }
 
-/// Hashes the type name, then the properties: the type's own hash for a live object, the
+/// Hashes the type path, then the properties: the type's own hash for a live object, the
 /// stored properties sorted by name for an unresolved one.
 impl Hash for Obj {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        self.type_name_str().hash(state);
+        self.type_path().hash(state);
         match &self.inner {
             ObjInner::Concrete(concrete) => concrete.dyn_hash(state),
             ObjInner::Unresolved(obj) => {
@@ -649,14 +692,16 @@ impl Display for Obj {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match &self.inner {
             ObjInner::Concrete(concrete) => write!(f, "{}", &concrete),
-            ObjInner::Unresolved(obj) => write!(f, "<unresolved {}>", obj.type_name),
+            ObjInner::Unresolved(obj) => write!(f, "<unresolved {}>", PathDisplay(&obj.type_path)),
         }
     }
 }
 
-/// Serde-friendly mirror of an [`Obj`]: its type name and properties.
+/// Serde-friendly mirror of an [`Obj`]: its type's namespace and name, and its properties.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ObjSerializer {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) namespace: Vec<String>,
     pub(crate) name: String,
     pub(crate) properties: IndexMap<String, ValueSerializer>,
 }
@@ -671,6 +716,7 @@ impl TryFrom<&Obj> for ObjSerializer {
             ObjInner::Unresolved(obj) => obj.properties.clone(),
         };
         Ok(Self {
+            namespace: obj.namespace().iter().map(|segment| segment.to_string()).collect(),
             name: obj.type_name_str().to_owned(),
             properties: properties
                 .iter()
@@ -698,7 +744,7 @@ impl TryFrom<ObjSerializer> for Obj {
             .collect::<Result<Properties>>()?;
         Ok(Self {
             inner: ObjInner::Unresolved(Arc::new(UnresolvedObj {
-                type_name: serializer.name.into(),
+                type_path: serializer.namespace.into_iter().chain(std::iter::once(serializer.name)).map(Arc::from).collect(),
                 properties: Arc::new(properties),
             })),
         })
@@ -713,4 +759,12 @@ pub(crate) fn check_type_name(name: &str) -> std::result::Result<(), RegistryErr
     } else {
         Err(RegistryError::ReservedName(name.into()))
     }
+}
+
+/// Checks every segment of a type path with [`check_type_name`]. An empty path names no type.
+pub(crate) fn check_type_path(path: &[NamespaceId]) -> std::result::Result<(), RegistryError> {
+    if path.is_empty() {
+        return Err(RegistryError::ReservedName("".into()));
+    }
+    path.iter().try_for_each(|segment| check_type_name(segment))
 }

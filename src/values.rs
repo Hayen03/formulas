@@ -1,3 +1,4 @@
+use crate::namespace::{Namespace, PathDisplay};
 use crate::{err::{ArithmeticError, ConversionError, LimitError}, utils::slice_value};
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
@@ -7,7 +8,7 @@ use serde::de::{Error as DeError};
 use std::sync::LazyLock as Lazy;
 use std::hash::Hash;
 
-use crate::{Index, builtins, restore::RestoreCache, engine::{CallName, Engine}, env::Env, err::{Error, Result, ResultContext, bail, error}, expr::Expr, func::{Function, FunctionSerializer}, obj::{Obj, ObjSerializer}, utils::{checked_floor_div_float, checked_floor_div_mod, expect_arity, normalize_index, text_size_bound}};
+use crate::{Index, builtins, restore::RestoreCache, engine::{CallName, Engine}, env::Env, err::{Error, Result, ResultContext, bail, error}, expr::Expr, func::{BuiltinName, Function, FunctionSerializer}, obj::{Obj, ObjSerializer}, utils::{checked_floor_div_float, checked_floor_div_mod, expect_arity, normalize_index, text_size_bound}};
 
 /// Interned name of the `int` type, shared so type errors need no allocation for it.
 pub static INT: Lazy<Arc<str>> = Lazy::new(|| Arc::from("int"));
@@ -54,8 +55,9 @@ pub enum Type {
     Func,
     /// Type values themselves, so that `type(int) == type`.
     Type,
-    /// Custom object types registered in the formula engine.
-    Obj(Arc<str>),
+    /// Custom object types registered in the formula engine, by path: the type's namespace,
+    /// then its name.
+    Obj(Namespace),
 }
 
 impl Type {
@@ -72,7 +74,7 @@ impl Type {
             Self::Dict => "dict",
             Self::Func => "func",
             Self::Type => "type",
-            Self::Obj(name) => &name,
+            Self::Obj(path) => obj_type_name(path),
         }
     }
 
@@ -89,7 +91,7 @@ impl Type {
             Self::Dict => DICT.clone(),
             Self::Func => FUNCTION.clone(),
             Self::Type => TYPE.clone(),
-            Self::Obj(name) => name.clone(),
+            Self::Obj(path) => obj_type_name(path).clone(),
         }
     }
 
@@ -123,7 +125,7 @@ impl Type {
         match (self, value) {
             (Self::Type, _) => Ok(Value::Type(value.value_type())),
             (Self::Bool, _) => Ok(Value::Bool(value.truthy()?)),
-            (Self::Obj(name), Value::Obj(obj)) if obj.type_name_str() == name.as_ref() => Ok(value.clone()),
+            (Self::Obj(path), Value::Obj(obj)) if obj.type_path() == path => Ok(value.clone()),
             (_, Value::Obj(obj)) => obj.convert(self, eng),
             (Self::Int, _) => Ok(Value::Int(value.to_i64()?)),
             (Self::Float, _) => Ok(Value::Float(value.to_f64()?)),
@@ -207,11 +209,18 @@ impl Type {
 
 /// Writes the type as formula source: its name, except the null type, which is written
 /// `type(null)` so that a formatted AST does not turn it into the null *value*.
+/// The name of an object type: the last segment of its path.
+pub(crate) fn obj_type_name(path: &Namespace) -> &Arc<str> {
+    path.last().expect("a type path ends with the type's name")
+}
+
 impl std::fmt::Display for Type {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         // Keep the null type distinct from the null value in formatted ASTs.
         if *self == Self::Null {
             f.write_str("type(null)")
+        } else if let Self::Obj(path) = self {
+            write!(f, "{}", PathDisplay(path))
         } else {
             f.write_str(self.name())
         }
@@ -1212,7 +1221,7 @@ impl Value {
             Self::Dict { .. } => Type::Dict,
             Self::Func(_) => Type::Func,
             Self::Type(_) => Type::Type,
-            Self::Obj(obj) => Type::Obj(obj.type_name().clone())
+            Self::Obj(obj) => Type::Obj(obj.type_path().clone())
         }
     }
 
@@ -1342,8 +1351,8 @@ impl Value {
         env: &Env,
     ) -> Result<Value> {
         match self {
-            Self::Type(Type::Obj(type_name)) => formula.construct(&type_name, arguments, env),
-            Self::Type(value_type) => formula.with_call_frame(CallName::Named { name: value_type.name_arc(), ty: None }, |formula| {
+            Self::Type(Type::Obj(type_path)) => formula.construct(&type_path, arguments, env),
+            Self::Type(value_type) => formula.with_call_frame(CallName::Named { namespace: crate::root(), name: value_type.name_arc(), ty: None }, |formula| {
                 expect_arity(value_type.name(), arguments, 1)?;
                 value_type.check_alloc(&arguments[0], formula)?;
                 match (&value_type, &arguments[0]) {
@@ -1364,26 +1373,27 @@ impl Value {
                 value_type.convert(&arguments[0], formula)
             }).with_context(|| format!("Conversion to `{value_type}` failed with {}", diagnostic_arguments(arguments))),
             Self::Func(function) => match function.as_ref() {
-                Function::Builtin { name, func, ty } => {
+                Function::Builtin { namespace, name, func, ty } => {
                     let result = formula
-                        .with_call_frame(CallName::Named { name: name.clone(), ty: ty.clone() }, |formula| func(arguments, formula, env))
+                        .with_call_frame(CallName::Named { namespace: namespace.clone(), name: name.clone(), ty: ty.clone() }, |formula| func(arguments, formula, env))
                         .with_context(|| {
                             format!(
-                                "Call to builtin `{name}` failed with {}",
+                                "Call to builtin `{}` failed with {}",
+                                BuiltinName(namespace, ty.as_ref(), name),
                                 diagnostic_arguments(arguments)
                             )
                         })?;
                     formula.restore_cached(&result, &mut RestoreCache::default())
                 },
-                Function::Deferred { name, ty } => {
-                    let func = formula.find_builtin(ty.as_ref(), name)?;
-                    Value::Func(Arc::new(Function::Builtin { name: name.clone(), ty: ty.clone(), func }))
+                Function::Deferred { namespace, name, ty } => {
+                    let func = formula.find_builtin(namespace, ty.as_ref(), name)?;
+                    Value::Func(Arc::new(Function::Builtin { namespace: namespace.clone(), name: name.clone(), ty: ty.clone(), func }))
                         .call(arguments, formula, env)
                 },
                 Function::User(closure) => formula.call_closure(closure, arguments, env, &mut RestoreCache::default()),
             },
             Self::Obj(obj) if obj.is_callable()? => {
-                let name = CallName::Named { name: obj.type_name().clone(), ty: None };
+                let name = CallName::Type(obj.type_path().clone());
                 let result = formula
                     .with_call_frame(name, |formula| obj.call(arguments, formula, env))
                     .with_context(|| format!("Call to an object of type `{}` failed with {}", obj.type_name(), diagnostic_arguments(arguments)))?;
@@ -2013,7 +2023,7 @@ impl Value {
     /// ```
     pub fn func(name: &str, func: fn(&[Value], &mut Engine, &Env) -> Result<Value>) -> (Arc<str>, Self) {
         let key: Arc<str> = Arc::from(name);
-        (key.clone(), Value::Func(Function::Builtin { ty: None, name: key, func: Arc::new(func) }.into()))
+        (key.clone(), Value::Func(Function::Builtin { namespace: crate::root(), ty: None, name: key, func: Arc::new(func) }.into()))
     }
 
     /// Renders the value on several lines, indented with tabs. `idt` is the current depth;

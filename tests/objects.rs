@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::{Arc, LazyLock};
 
 use formulas::{
-    BinaryOperator, Constructor, Engine, Env, Error, Index, LookupError, Message, Obj, ObjError, Properties,
+    BinaryOperator, Constructor, Engine, Env, Error, Index, LookupError, Message, Namespace, Obj, ObjError, Properties,
     RegistryError, Resolver, Result, Type, TypeObj, UnaryOperator, Value,
 };
 use indexmap::IndexMap;
@@ -56,11 +56,11 @@ static POINT_METHODS: LazyLock<Arc<IndexMap<Arc<str>, Value>>> = LazyLock::new(|
 static POINT_STATIC_METHODS: LazyLock<Arc<IndexMap<Arc<str>, Value>>> =
     LazyLock::new(|| Arc::new(IndexMap::from([Value::func("origin", |_, _, _| Ok(point(0, 0)))])));
 
-static POINT: LazyLock<Arc<str>> = LazyLock::new(|| Point::NAME.into());
+static POINT: LazyLock<Namespace> = LazyLock::new(Point::build_type_path);
 impl TypeObj for Point {
     const NAME: &'static str = "Point";
 
-    fn type_name(&self) -> &'static Arc<str> {
+    fn type_path(&self) -> &'static Namespace {
         &POINT
     }
 
@@ -190,11 +190,11 @@ impl fmt::Display for Scale {
     }
 }
 
-static SCALE: LazyLock<Arc<str>> = LazyLock::new(|| Scale::NAME.into());
+static SCALE: LazyLock<Namespace> = LazyLock::new(Scale::build_type_path);
 impl TypeObj for Scale {
     const NAME: &'static str = "Scale";
 
-    fn type_name(&self) -> &'static Arc<str> {
+    fn type_path(&self) -> &'static Namespace {
         &SCALE
     }
 
@@ -428,7 +428,7 @@ fn restoring_fails_for_unregistered_types() {
     env.insert("p", serde_json::from_str(&json).unwrap()).unwrap();
     let error = Engine::new(None).evaluate("p.x", &env).unwrap_err();
     assert!(
-        matches!(error.without_context(), Error::Registry(RegistryError::UnregisteredType(name)) if name.as_ref() == "Point"),
+        matches!(error.without_context(), Error::Registry(RegistryError::UnregisteredType(path)) if path.len() == 1 && path[0].as_ref() == "Point"),
         "{error:#}"
     );
 }
@@ -442,16 +442,16 @@ fn registration_refuses_reserved_and_duplicate_names() {
             f.write_str(Self::NAME)
         }
     }
-    static NAMED: LazyLock<[Arc<str>; 5]> = LazyLock::new(|| [
-        "int".into(),
-        "if".into(),
-        "args".into(),
-        "1st".into(),
-        "Point".into(),
+    static NAMED: LazyLock<[Namespace; 5]> = LazyLock::new(|| [
+        Named::<0>::build_type_path(),
+        Named::<1>::build_type_path(),
+        Named::<2>::build_type_path(),
+        Named::<3>::build_type_path(),
+        Named::<4>::build_type_path(),
     ]);
     impl<const N: usize> TypeObj for Named<N> {
         const NAME: &'static str = ["int", "if", "args", "1st", "Point"][N];
-        fn type_name(&self) -> &'static Arc<str> {
+        fn type_path(&self) -> &'static Namespace {
             &NAMED[N]
         }
         fn constructor() -> Constructor {
@@ -520,4 +520,101 @@ fn objects_work_without_allocating() {
     env.insert("q", point(3, 4)).unwrap();
     let ast = formulas::compile_expr("p.x + p[1] + (p == q) + (type(p) == Point)").unwrap();
     assert_eq!(engine.evalexpr(&ast, &env).unwrap(), Value::Int(9));
+}
+
+/// A type in the namespace `geo`, named like the root `Point`: the two stay distinct.
+#[derive(Debug, PartialEq)]
+struct GeoPoint {
+    id: i64,
+}
+
+impl fmt::Display for GeoPoint {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "geo::Point({})", self.id)
+    }
+}
+
+static GEO_POINT: LazyLock<Namespace> = LazyLock::new(GeoPoint::build_type_path);
+static GEO_POINT_METHODS: LazyLock<Arc<IndexMap<Arc<str>, Value>>> = LazyLock::new(|| {
+    Arc::new(IndexMap::from([Value::func("id", |arguments, _, _| match &arguments[0] {
+        Value::Obj(obj) => Ok(Value::Int(obj.cast::<GeoPoint>()?.id)),
+        other => Err(Error::Type(Message::Owned(format!("expected a geo::Point, got {other}")))),
+    })]))
+});
+static GEO_POINT_STATIC_METHODS: LazyLock<Arc<IndexMap<Arc<str>, Value>>> =
+    LazyLock::new(|| Arc::new(IndexMap::from([Value::func("unit", |_, _, _| Ok(Value::Obj(Obj::wrap(GeoPoint { id: 1 }))))])));
+
+impl TypeObj for GeoPoint {
+    const NAME: &'static str = "Point";
+    const NAMESPACE: &'static [&'static str] = &["geo"];
+    fn type_path(&self) -> &'static Namespace {
+        &GEO_POINT
+    }
+    fn constructor() -> Constructor {
+        Arc::new(|arguments, _, _| Ok(Value::Obj(Obj::wrap(GeoPoint { id: int(&arguments[0], "id")? }))))
+    }
+    fn resolver() -> Resolver {
+        Arc::new(|properties, _| Ok(Value::Obj(Obj::wrap(GeoPoint { id: int(&properties["id"], "id")? }))))
+    }
+    fn total_cmp(&self, rhs: &Self) -> Ordering {
+        self.id.cmp(&rhs.id)
+    }
+    fn ser(&self) -> Result<Properties> {
+        Ok(Properties::from([("id".into(), Value::Int(self.id))]))
+    }
+    fn method_registry() -> Arc<IndexMap<Arc<str>, Value>> {
+        GEO_POINT_METHODS.clone()
+    }
+    fn static_method_registry() -> Arc<IndexMap<Arc<str>, Value>> {
+        GEO_POINT_STATIC_METHODS.clone()
+    }
+    fn display(&self) -> String {
+        self.to_string()
+    }
+    fn display_raw(&self) -> String {
+        self.to_string()
+    }
+    fn repr(&self) -> Arc<str> {
+        self.to_string().into()
+    }
+    fn convert(&self, tp: &Type, _eng: &Engine) -> Result<Value> {
+        Err(Error::Type(Message::Owned(format!("Cannot convert a geo::Point to {tp}"))))
+    }
+    fn hash_properties(&self, state: &mut dyn Hasher) {
+        state.write_i64(self.id);
+    }
+}
+
+#[test]
+fn namespaced_types_live_beside_root_types() {
+    let mut engine = engine().register::<GeoPoint>().unwrap_or_else(|_| panic!("geo::Point registers"));
+    let env = Env::new();
+    let mut eval = |source: &str| engine.evaluate(source, &env).unwrap();
+    assert_eq!(eval("geo::Point(7).id()"), Value::Int(7));
+    assert_eq!(eval("geo::Point.unit().id()"), Value::Int(1));
+    assert_eq!(eval("Point(1, 2).x"), Value::Int(1));
+    assert_eq!(eval("type(geo::Point(7)) == geo::Point"), Value::Bool(true));
+    assert_eq!(eval("type(geo::Point(7)) == Point"), Value::Bool(false));
+    assert_eq!(eval("str(type(geo::Point(7)))"), Value::String("geo::Point".into()));
+    assert_eq!(eval("geo::Point(7) == geo::Point(7)"), Value::Bool(true));
+    // Root types sort before the types of a namespace with the same name.
+    assert_eq!(eval("[geo::Point(1), Point(0, 0)].sort()[0].x"), Value::Int(0));
+
+    let Value::Obj(obj) = eval("geo::Point(7)") else { unreachable!() };
+    assert_eq!(obj.type_name().as_ref(), "Point");
+    assert_eq!(obj.namespace().iter().map(|segment| segment.as_ref()).collect::<Vec<_>>(), ["geo"]);
+
+    let json = serde_json::to_string(&Value::Obj(obj)).unwrap();
+    assert!(json.contains(r#""namespace":["geo"]"#), "{json}");
+    let mut env = Env::new();
+    env.insert("p", serde_json::from_str(&json).unwrap()).unwrap();
+    assert_eq!(engine.evaluate("p.id()", &env).unwrap(), Value::Int(7));
+    let error = self::engine().evaluate("p.id()", &env).unwrap_err();
+    assert!(
+        matches!(error.without_context(), Error::Registry(RegistryError::UnregisteredType(path)) if path.len() == 2),
+        "{error:#}"
+    );
+    assert!(engine.has_type("geo::Point"));
+    assert!(!engine.has_type("geo::Missing"));
+    assert!(matches!(engine.add_type::<GeoPoint>(), Err(RegistryError::DuplicateType(_))));
 }

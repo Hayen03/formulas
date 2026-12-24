@@ -125,7 +125,11 @@ fn fixture() -> Env<'static> {
     set("twice", engine.evaluate("fn f, v -> f(f(v))", &empty).unwrap());
     // Resolves `countdown` from the caller's environment on each call.
     set("countdown", engine.evaluate("fn v -> 0 if v <= 0 else countdown(v - 1)", &empty).unwrap());
-    env
+    // A namespaced environment, kept as an owned parent by `solidified`.
+    let mut geo = Env::new();
+    geo.insert("origin", Value::Int(3)).unwrap();
+    let geo = geo.with_namespace(&["geo"]).unwrap();
+    Env::new().with_parent(&env).with_parent(&geo).solidified()
 }
 
 fn noalloc_engine() -> Engine {
@@ -283,6 +287,17 @@ mod builtins {
         list_identity_repeat: "xs * 1",
         string_identity_repeat: "s * 1",
         unchanged_trim: "s.trim()",
+        time_date: "time::date(2026, 12, 24, 18, 30)",
+        time_of_day: "time::date(2026, 12, 24) + time::time(18, 30)",
+        time_parts: "time::year(n) + time::month(n) + time::weekday(n) + time::yearday(n)",
+        time_duration: "time::hours(time::duration(1, 2, 30))",
+        time_add_months: "time::add_months(time::date(2026, 1, 31), 1)",
+        rooted_global: "::abs(n)",
+        rooted_path: "::time::year(n)",
+        path_beside_local: "let year = 1 for time::year(n) + year",
+        full_slice_with_path_separator: "xs[::]",
+        host_namespace: "geo::origin + n",
+        rooted_host_namespace: "::geo::origin",
     }
 }
 
@@ -351,6 +366,9 @@ mod refused {
         changed_trim: "' a '.trim()",
         rest_capture: "let [a, *rest] = xs for a",
         args_capture: "get_args(1, 2)",
+        time_fmtdt: "time::fmtdt(n, '%F')",
+        time_to_parts: "time::to_parts(n)",
+        stepped_slice: "xs[::2]",
     }
 }
 
@@ -376,6 +394,11 @@ mod errors {
         user_error: "error('boom')" => Error::User(_),
         recursion_limit: "countdown(100)" => Error::Limit(LimitError::Recursion { .. }) | Error::Limit(LimitError::ForbiddenAllocation(_)),
         negative_sqrt: "sqrt(-1)" => Error::InvalidArgument(_),
+        unknown_path: "time::missing" => Error::Lookup(LookupError::UnknownPath { .. }),
+        unknown_namespace: "missing::year(n)" => Error::Lookup(LookupError::UnknownPath { .. }),
+        shadowed_namespace: "let time = 1 for time::year(n)" => Error::Lookup(LookupError::ShadowedNamespace { .. }),
+        shadowed_host_namespace: "let geo = 1 for geo::origin" => Error::Lookup(LookupError::ShadowedNamespace { .. }),
+        invalid_date: "time::date(2026, 2, 30)" => Error::InvalidArgument(_),
     }
 
     /// The step budget is part of the real-time story: a runaway formula must stop

@@ -6,35 +6,35 @@
 
 use std::{cmp::Ordering, fmt, hash::Hasher, sync::{Arc, Mutex}};
 
-use formulas::{BinaryOperator, Constructor, Engine, Env, Error, Index, LookupError, Message, ObjError, Properties, Resolver, Result, Type, TypeObj, UnaryOperator, Value};
+use formulas::{BinaryOperator, Constructor, Engine, Env, Error, Index, LookupError, Message, Namespace, ObjError, PathDisplay, Properties, Resolver, Result, Type, TypeObj, UnaryOperator, Value};
 use indexmap::IndexMap;
 use pyo3::{prelude::*, types::{PyDict, PyTuple, PyType}};
 
 use crate::{errors::from_py_err, values::{ev_to_py, py_to_ev, wrap_callable}};
 
-/// The registered classes, with the name formulas use for them. Shared by every engine, so an
+/// The registered classes, with the path formulas use for them. Shared by every engine, so an
 /// instance converts the same way whichever engine receives it.
-static CLASSES: Mutex<Vec<(Py<PyType>, Arc<str>)>> = Mutex::new(Vec::new());
+static CLASSES: Mutex<Vec<(Py<PyType>, Namespace)>> = Mutex::new(Vec::new());
 
-/// Returns the formula name of the class of `value`, when that exact class is registered.
-pub fn registered_name(value: &Bound<'_, PyAny>) -> Option<Arc<str>> {
+/// Returns the formula path of the class of `value`, when that exact class is registered.
+pub fn registered_path(value: &Bound<'_, PyAny>) -> Option<Namespace> {
     let class = value.get_type();
     CLASSES.lock().unwrap()
         .iter()
         .find(|(registered, _)| registered.bind(value.py()).is(&class))
-        .map(|(_, name)| name.clone())
+        .map(|(_, path)| path.clone())
 }
 
-/// Remembers `class` under `name`, replacing an earlier name of the same class.
-pub fn remember(class: &Bound<'_, PyType>, name: Arc<str>) {
+/// Remembers `class` under `path`, replacing an earlier path of the same class.
+pub fn remember(class: &Bound<'_, PyType>, path: Namespace) {
     let mut classes = CLASSES.lock().unwrap();
     classes.retain(|(registered, _)| !registered.bind(class.py()).is(class));
-    classes.push((class.clone().unbind(), name));
+    classes.push((class.clone().unbind(), path));
 }
 
-/// Builds what the engine needs to register `class` under `name`: its constructor, its
+/// Builds what the engine needs to register `class` under `path`: its constructor, its
 /// resolver and its static methods (the public classmethods and staticmethods).
-pub fn class_type(py: Python<'_>, class: &Bound<'_, PyType>, name: &Arc<str>) -> PyResult<(Constructor, Resolver, Arc<IndexMap<Arc<str>, Value>>)> {
+pub fn class_type(py: Python<'_>, class: &Bound<'_, PyType>, path: &Namespace) -> PyResult<(Constructor, Resolver, Arc<IndexMap<Arc<str>, Value>>)> {
     let constructor: Constructor = {
         let class = class.clone().unbind();
         Arc::new(move |args, _, _| Python::attach(|py| {
@@ -68,7 +68,7 @@ pub fn class_type(py: Python<'_>, class: &Bound<'_, PyType>, name: &Arc<str>) ->
         let raw = getattr_static.call1((class, member.as_str()))?;
         if raw.is_instance(&classmethod)? || raw.is_instance(&staticmethod)? {
             let method = class.getattr(member.as_str())?.unbind();
-            let function = wrap_callable(&member, method, 1, Some(Type::Obj(name.clone())));
+            let function = wrap_callable(&member, method, 1, Some(Type::Obj(path.clone())));
             static_methods.insert(Arc::from(member), Value::Func(Arc::new(function)));
         }
     }
@@ -128,12 +128,12 @@ fn dunder<'py>(object: &Bound<'py, PyAny>, name: &str, argument: Option<Bound<'p
 #[derive(Debug)]
 pub struct PyObj {
     pub object: Py<PyAny>,
-    name: Arc<str>,
+    path: Namespace,
 }
 
 impl PyObj {
-    pub fn new(object: Py<PyAny>, name: Arc<str>) -> Self {
-        Self { object, name }
+    pub fn new(object: Py<PyAny>, path: Namespace) -> Self {
+        Self { object, path }
     }
 
     /// Runs `operation` on the Python object, turning a Python exception into a host error.
@@ -153,8 +153,8 @@ impl fmt::Display for PyObj {
 }
 
 impl TypeObj for PyObj {
-    /// Every Python class shares this Rust type; [`type_name`](TypeObj::type_name) gives the
-    /// registered name of the object's class.
+    /// Every Python class shares this Rust type; [`type_path`](TypeObj::type_path) gives the
+    /// registered path of the object's class.
     const NAME: &'static str = "PyObject";
 
     // The engine registers each class with its own constructor and resolver: see `class_type`.
@@ -165,10 +165,10 @@ impl TypeObj for PyObj {
         Arc::new(|_, _| Err(Error::InvalidOperation(Message::Static("Register Python classes with `Engine.register`"))))
     }
 
-    /// By class name, then with the class's `==` and `<`. Objects Python cannot hash or order
+    /// By class path, then with the class's `==` and `<`. Objects Python cannot hash or order
     /// fall back to their identity, so the order stays total.
     fn total_cmp(&self, rhs: &Self) -> Ordering {
-        self.name.cmp(&rhs.name).then_with(|| Python::attach(|py| {
+        self.path.cmp(&rhs.path).then_with(|| Python::attach(|py| {
             let (left, right) = (self.object.bind(py), rhs.object.bind(py));
             let identity = || (left.as_ptr() as usize).cmp(&(right.as_ptr() as usize));
             if left.is(right) || left.hash().is_err() || right.hash().is_err() {
@@ -216,7 +216,7 @@ impl TypeObj for PyObj {
                 return Ok(result);
             }
         }
-        Err(self.unsupported(op.symbol(), Message::Shared(self.name.clone()), Some(Message::Shared(rhs.type_name()))))
+        Err(self.unsupported(op.symbol(), Message::Shared(self.type_name().clone()), Some(Message::Shared(rhs.type_name()))))
     }
 
     fn try_binary_r(&self, op: BinaryOperator, lhs: &Value) -> Result<Value> {
@@ -237,7 +237,7 @@ impl TypeObj for PyObj {
                 return Ok(result);
             }
         }
-        Err(self.unsupported(op.symbol(), Message::Shared(lhs.type_name()), Some(Message::Shared(self.name.clone()))))
+        Err(self.unsupported(op.symbol(), Message::Shared(lhs.type_name()), Some(Message::Shared(self.type_name().clone()))))
     }
 
     fn try_unary(&self, op: UnaryOperator) -> Result<Value> {
@@ -253,7 +253,7 @@ impl TypeObj for PyObj {
                 return Ok(result);
             }
         }
-        Err(self.unsupported(op.symbol(), Message::Shared(self.name.clone()), None))
+        Err(self.unsupported(op.symbol(), Message::Shared(self.type_name().clone()), None))
     }
 
     fn truthy(&self) -> Result<bool> {
@@ -271,7 +271,7 @@ impl TypeObj for PyObj {
     /// A public attribute: one starting with `_` stays hidden from formulas. A callable
     /// attribute, such as a method, becomes a function.
     fn get_member(&self, member: Index) -> Result<Value> {
-        let unknown = |member| Error::Lookup(LookupError::UnknownMember { member, value: Message::Shared(self.name.clone()) });
+        let unknown = |member| Error::Lookup(LookupError::UnknownMember { member, value: Message::Shared(self.type_name().clone()) });
         let Index::String(name) = &member else {
             return Err(unknown(member));
         };
@@ -316,8 +316,8 @@ impl TypeObj for PyObj {
         })
     }
 
-    fn type_name(&self) -> &Arc<str> {
-        &self.name
+    fn type_path(&self) -> &Namespace {
+        &self.path
     }
 
     // A class's methods are attributes of its instances, and its static methods are
@@ -331,14 +331,14 @@ impl TypeObj for PyObj {
 
     fn display(&self) -> String {
         Python::attach(|py| self.object.bind(py).str().map(|text| text.to_string()))
-            .unwrap_or_else(|_| format!("<{} object>", self.name))
+            .unwrap_or_else(|_| format!("<{} object>", PathDisplay(&self.path)))
     }
     fn display_raw(&self) -> String {
         self.display()
     }
     fn repr(&self) -> Arc<str> {
         Python::attach(|py| self.object.bind(py).repr().map(|text| text.to_string()))
-            .unwrap_or_else(|_| format!("<{} object>", self.name))
+            .unwrap_or_else(|_| format!("<{} object>", PathDisplay(&self.path)))
             .into()
     }
 
@@ -350,7 +350,7 @@ impl TypeObj for PyObj {
             Type::Str => "str",
             Type::List => "list",
             Type::Dict => "dict",
-            _ => return Err(Error::Type(Message::Owned(format!("Cannot convert a {} to {}", self.name, tp.name())))),
+            _ => return Err(Error::Type(Message::Owned(format!("Cannot convert a {} to {}", PathDisplay(&self.path), tp)))),
         };
         self.with(|object| {
             let py = object.py();

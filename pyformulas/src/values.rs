@@ -35,7 +35,7 @@ impl Type {
                     Type::Dict => name == "dict",
                     Type::Func => name == "Function",
                     Type::Type => name == "Type",
-                    Type::Obj(type_name) => name == type_name.as_ref(),
+                    Type::Obj(path) => name == formulas::PathDisplay(path).to_string().as_str(),
                     _ => false,
                 };
             } else {
@@ -148,7 +148,7 @@ pub fn wrap_callable(name: &str, f: Py<PyAny>, skip: usize, ty: Option<formulas:
             py_to_ev(py, result).map_err(crate::errors::from_py_err)
         })
     };
-    formulas::Function::Builtin { name: Arc::from(name), ty, func: Arc::new(inner) }
+    formulas::Function::Builtin { namespace: formulas::root(), name: Arc::from(name), ty, func: Arc::new(inner) }
 }
 
 pub fn ev_to_py(py: Python<'_>, value: formulas::Value) -> PyResult<Py<PyAny>> {
@@ -195,8 +195,8 @@ pub fn py_to_ev<'py>(py: Python<'py>, value: Py<PyAny>) -> PyResult<formulas::Va
     let value = value.bind(py);
     // First, so a registered class keeps its instances whole even when it converts to a
     // number or a sequence.
-    if let Some(name) = crate::objects::registered_name(value) {
-        let object = crate::objects::PyObj::new(value.clone().unbind(), name);
+    if let Some(path) = crate::objects::registered_path(value) {
+        let object = crate::objects::PyObj::new(value.clone().unbind(), path);
         return Ok(formulas::Value::Obj(formulas::Obj::wrap(object)));
     }
     if let Ok(b) = value.cast::<PyBool>() {
