@@ -1,3 +1,4 @@
+use crate::err::IdentifierError;
 use indexmap::{IndexMap, IndexSet};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashSet};
@@ -5,24 +6,13 @@ use std::sync::Arc;
 use std::sync::LazyLock;
 
 use crate::builtins::GLOBAL_ENV;
-use crate::err::{Error, Result, bail};
+use crate::namespace::{Namespace, NamespaceId, namespace_eq_static};
+use crate::err::{Result, bail};
 use crate::utils::is_identifier;
 use crate::values::Value;
 
-/// Where the binding found by an environment lookup comes from.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum BindingOrigin {
-    /// Defined by the formula, or by an environment the host passed to the evaluation.
-    Local,
-    /// One of the engine globals: a built-in, or a value set with [`Engine::with_globals`](crate::Engine::with_globals).
-    /// Closures look these up when they run, and leave them uncaptured.
-    EngineGlobal,
-}
-
 /// The value map shared by every environment created empty. 
 static EMPTY_VARS: LazyLock<Arc<IndexMap<Arc<str>, Value>>> = LazyLock::new(|| Arc::new(IndexMap::new()));
-/// The origin map shared by every environment created empty.
-static EMPTY_ORIGINS: LazyLock<Arc<IndexMap<Arc<str>, BindingOrigin>>> = LazyLock::new(|| Arc::new(IndexMap::new()));
 
 /// Number of parents an environment holds without allocating. Evaluating a user function
 /// needs three (captures, globals, caller); a `let` frame needs one.
@@ -78,6 +68,12 @@ impl<'a> Parents<'a> {
 /// the bindings, and binding one name in a stack frame on top of an environment is free of
 /// allocation: `let` and function parameters rely on this in allocation-free evaluation.
 ///
+/// An environment may put its own bindings in a namespace ([`with_namespace`](Self::with_namespace)).
+/// Without one, they are free: plain names (`x`) read them. In the namespace `geo`, only the
+/// path `geo::x` reads them. In the root namespace, `&[]`, both `x` and `::x` read them.
+/// Local bindings, and the bindings of a free environment, shadow a namespace of the same
+/// name: `geo::x` then needs the rooted path `::geo::x`.
+///
 /// ```
 /// # use formulas::{Env, Value};
 /// let mut env = Env::new();
@@ -96,8 +92,14 @@ pub struct Env<'a> {
     local: Option<(&'a str, Value)>,
     /// This scope's own bindings. Shared, so cloning an environment shares them.
     pub vars: Arc<IndexMap<Arc<str>, Value>>,
-    /// Origins of direct global bindings. A name absent from it is a local binding.
-    origins: Arc<IndexMap<Arc<str>, BindingOrigin>>,
+    /// The namespace of this scope's own bindings: `None` when they are free.
+    namespace: Option<Namespace>,
+    /// Owned environments searched after this scope's own bindings and before `parent`: the
+    /// other namespaces of a [`solidified`](Self::solidified) environment.
+    owned: Option<Arc<[Env<'static>]>>,
+    /// unresolved bit; is true when the environment contains unresolved values.
+    /// Does not tell if a parent contains unresolved values.
+    unresolved: bool,
 }
 
 impl std::default::Default for Env<'_> {
@@ -106,10 +108,20 @@ impl std::default::Default for Env<'_> {
             parent: Parents::default(),
             local: None,
             vars: EMPTY_VARS.clone(),
-            origins: EMPTY_ORIGINS.clone(),
+            namespace: None,
+            owned: None,
+            unresolved: false,
         }
     }
 }
+
+/// The bindings of one namespace while an environment is flattened: each name with its value
+/// and its position in lookup order.
+type Group = (Option<Namespace>, IndexMap<Arc<str>, (Value, usize)>);
+
+/// The bindings of the namespaces other than the root, by namespace, as
+/// [`Env::into_engine_globals`] returns them.
+pub(crate) type NamespacedBindings = Vec<(Namespace, IndexMap<Arc<str>, Value>)>;
 
 impl<'a> Env<'a> {
     /// Creates an empty environment.
@@ -124,6 +136,7 @@ impl<'a> Env<'a> {
     pub(crate) fn frame(parent: &'a Env<'a>, name: &'a str, value: Value) -> Env<'a> {
         let mut frame = Env::new();
         frame.parent.push(parent);
+        frame.unresolved = !value.is_resolved();
         frame.local = Some((name, value));
         frame
     }
@@ -132,9 +145,10 @@ impl<'a> Env<'a> {
     ///
     /// # Errors
     ///
-    /// [`Error::InvalidIdentifier`] when a key is not a valid identifier
+    /// [`IdentifierError`] when a key is not a valid identifier
     /// (see [`is_identifier`](crate::is_identifier)).
-    pub fn from_index_map(values: &IndexMap<Arc<str>, Value>) -> Result<Env<'static>> {
+    pub fn from_index_map(values: &IndexMap<Arc<str>, Value>) -> Result<Env<'static>, IdentifierError> {
+        let unresolved = values.values().any(|value| !value.is_resolved());
         Ok(Env {
             parent: Parents::default(),
             local: None,
@@ -143,14 +157,16 @@ impl<'a> Env<'a> {
                     .iter()
                     .map(|(key, value)| {
                         if !is_identifier(key) {
-                            Err(Error::InvalidIdentifier { value: key.to_string() })
+                            Err(IdentifierError { name: key.clone() })
                         } else {
                             Ok((key.clone(), value.clone()))
                         }
                     })
-                    .collect::<Result<IndexMap<_, _>>>()?,
+                    .collect::<Result<IndexMap<_, _>, IdentifierError>>()?,
             ),
-            origins: EMPTY_ORIGINS.clone(),
+            namespace: None,
+            owned: None,
+            unresolved,
         })
     }
 
@@ -158,6 +174,7 @@ impl<'a> Env<'a> {
     /// are known identifiers, such as closure captures. Free of allocation.
     pub(crate) fn from_arc_unchecked(values: Arc<IndexMap<Arc<str>, Value>>) -> Env<'static> {
         let mut env = Env::new();
+        env.unresolved = values.values().any(|value| !value.is_resolved());
         env.vars = values;
         env
     }
@@ -166,50 +183,103 @@ impl<'a> Env<'a> {
     ///
     /// # Errors
     ///
-    /// [`Error::InvalidIdentifier`] when a key is not a valid identifier
+    /// [`IdentifierError`] when a key is not a valid identifier
     /// (see [`is_identifier`](crate::is_identifier)).
-    pub fn from_arc(values: Arc<IndexMap<Arc<str>, Value>>) -> Result<Env<'static>> {
+    pub fn from_arc(values: Arc<IndexMap<Arc<str>, Value>>) -> Result<Env<'static>, IdentifierError> {
         if let Some(key) = values.keys().find(|key| !is_identifier(key)) {
-            return Err(Error::InvalidIdentifier { value: key.to_string() });
+            return Err(IdentifierError { name: key.clone() });
         }
+        let unresolved = values.values().any(|value| !value.is_resolved());
         Ok(Env {
             parent: Parents::default(),
             local: None,
             vars: values,
-            origins: EMPTY_ORIGINS.clone(),
+            namespace: None,
+            owned: None,
+            unresolved,
         })
     }
 
-    /// Takes an owned snapshot and marks every visible binding, parents' included, as an
-    /// engine global. Done once, when the globals are installed.
-    pub(crate) fn into_engine_globals(self) -> Env<'static> {
-        let mut globals = self.solidified();
-        globals.origins = Arc::new(
-            globals
-                .vars
-                .keys()
-                .map(|name| (name.clone(), BindingOrigin::EngineGlobal))
-                .collect(),
-        );
-        globals
+    /// Puts this environment's own bindings in `namespace`, outermost segment first: only
+    /// paths in that namespace read them. `&[]` is the root namespace, which plain names read
+    /// too. Parents keep their own namespaces.
+    ///
+    /// # Errors
+    ///
+    /// [`IdentifierError`] when a segment is not a valid identifier
+    /// (see [`is_identifier`](crate::is_identifier)).
+    pub fn with_namespace(mut self, namespace: &[&str]) -> Result<Self, IdentifierError> {
+        if let Some(segment) = namespace.iter().find(|segment| !is_identifier(segment)) {
+            return Err(IdentifierError { name: (*segment).into() });
+        }
+        self.namespace = Some(crate::namespace::from_static(namespace));
+        Ok(self)
+    }
+
+    /// Returns the namespace of this environment's own bindings, or `None` when they are free.
+    pub fn namespace(&self) -> Option<&[NamespaceId]> {
+        self.namespace.as_deref()
+    }
+
+    /// Whether plain names read this scope's own bindings: free ones, and those of the root
+    /// namespace.
+    fn reads_plain(&self) -> bool {
+        self.namespace.as_ref().is_none_or(|namespace| namespace.is_empty())
+    }
+
+    /// Takes an owned snapshot of every visible binding, parents' included, for the engine
+    /// globals. The bindings plain names read, free or in the root namespace, become the root
+    /// namespace; the other namespaces are returned beside it, by namespace.
+    pub(crate) fn into_engine_globals(self) -> (Env<'static>, NamespacedBindings) {
+        if self.parent.is_empty() && self.owned.is_none() && self.local.is_none() && self.reads_plain() {
+            // Shares the bindings, so `GLOBAL_ENV` stays recognizable in error messages.
+            let mut root = Env::from_arc_unchecked(self.vars.clone());
+            root.namespace = Some(crate::root());
+            return (root, Vec::new());
+        }
+        let mut groups = Vec::new();
+        self.collect(&mut 0, &mut groups);
+        let mut plain: IndexMap<Arc<str>, (Value, usize)> = IndexMap::new();
+        let mut namespaced = Vec::new();
+        for (namespace, bindings) in groups {
+            match namespace {
+                Some(namespace) if !namespace.is_empty() => {
+                    namespaced.push((namespace, bindings.into_iter().map(|(name, (value, _))| (name, value)).collect()));
+                }
+                _ => {
+                    for (name, (value, order)) in bindings {
+                        match plain.get(&name) {
+                            Some((_, earlier)) if *earlier < order => {}
+                            _ => {
+                                plain.insert(name, (value, order));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        plain.sort_by_cached_key(|_, (_, order)| *order);
+        let mut root = Env::from_arc_unchecked(Arc::new(plain.into_iter().map(|(name, (value, _))| (name, value)).collect()));
+        root.namespace = Some(crate::root());
+        (root, namespaced)
     }
     /// Binds `key` to `value` in this environment, replacing any binding of the same name.
     ///
     /// # Errors
     ///
-    /// [`Error::InvalidIdentifier`] when `key` is not a valid identifier
+    /// [`IdentifierError`] when `key` is not a valid identifier
     /// (see [`is_identifier`](crate::is_identifier)).
-    pub fn insert(&mut self, key: impl Into<Arc<str>>, value: Value) -> Result<()> {
+    pub fn insert(&mut self, key: impl Into<Arc<str>>, value: Value) -> Result<(), IdentifierError> {
         let key: Arc<str> = key.into();
         if !is_identifier(&key) {
-            return Err(Error::InvalidIdentifier { value: key.to_string() });
+            return Err(IdentifierError { name: key.clone() });
         }
         if self.local.as_ref().is_some_and(|(name, _)| *name == key.as_ref()) {
             self.local = None;
         }
+        self.unresolved = self.unresolved || !value.is_resolved();
         let inner = Arc::make_mut(&mut self.vars);
         inner.insert(key.clone(), value);
-        Arc::make_mut(&mut self.origins).shift_remove(key.as_ref());
         Ok(())
     }
 
@@ -218,20 +288,19 @@ impl<'a> Env<'a> {
     ///
     /// # Errors
     ///
-    /// [`Error::InvalidIdentifier`] when a key is not a valid identifier; the environment is
+    /// [`IdentifierError`] when a key is not a valid identifier; the environment is
     /// then left unchanged.
-    pub fn extend(&mut self, values: &IndexMap<Arc<str>, Value>) -> Result<()> {
+    pub fn extend(&mut self, values: &IndexMap<Arc<str>, Value>) -> Result<(), IdentifierError> {
         let inner = Arc::make_mut(&mut self.vars);
-        let origins = Arc::make_mut(&mut self.origins);
         // Validate all keys before inserting any values.
         for key in values.keys() {
             if !is_identifier(key) {
-                return Err(Error::InvalidIdentifier { value: key.to_string() });
+                return Err(IdentifierError { name: key.clone() });
             }
         }
         for (key, value) in values {
             inner.insert(key.clone(), value.clone());
-            origins.shift_remove(key.as_ref());
+            self.unresolved = self.unresolved || !value.is_resolved();
         }
         if self.local.as_ref().is_some_and(|(name, _)| values.contains_key(*name)) {
             self.local = None;
@@ -239,31 +308,51 @@ impl<'a> Env<'a> {
         Ok(())
     }
 
-    /// Returns the value bound to `key`, searching this environment, then its parents.
+    /// Returns the value bound to the plain name `key`, searching this environment, then its
+    /// parents. Free bindings and those of the root namespace answer; other namespaces are
+    /// skipped.
     pub fn get(&self, key: &str) -> Option<&Value> {
-        self.get_binding(key).map(|(value, _)| value)
+        self.get_scoped(key).map(|(value, _)| value)
     }
 
-    /// Returns the value bound to `key` together with its origin, with the lookup order of
-    /// [`get`](Self::get).
-    pub(crate) fn get_binding(&self, key: &str) -> Option<(&Value, BindingOrigin)> {
-        if let Some((name, value)) = &self.local {
-            if *name == key {
-                return Some((value, BindingOrigin::Local));
+    /// Like [`get`](Self::get), also telling whether the binding is free (`true`) or in the
+    /// root namespace (`false`).
+    pub(crate) fn get_scoped(&self, key: &str) -> Option<(&Value, bool)> {
+        if self.reads_plain() {
+            let free = self.namespace.is_none();
+            if let Some((name, value)) = &self.local {
+                if *name == key {
+                    return Some((value, free));
+                }
+            }
+            if let Some(value) = self.vars.get(key) {
+                return Some((value, free));
             }
         }
-        if let Some(value) = self.vars.get(key) {
-            let origin = self
-                .origins
-                .get(key)
-                .copied()
-                .unwrap_or(BindingOrigin::Local);
-            Some((value, origin))
-        } else {
-            self.parent
-                .iter()
-                .find_map(|parent| parent.get_binding(key))
+        if let Some(found) = self.owned.iter().flat_map(|owned| owned.iter()).find_map(|owned| owned.get_scoped(key)) {
+            return Some(found);
         }
+        self.parent.iter().find_map(|parent| parent.get_scoped(key))
+    }
+
+    /// Returns the value bound to `name` in `namespace`, outermost segment first, searching
+    /// this environment, then its parents. Only bindings in exactly that namespace answer:
+    /// `&[]` reads the root namespace, as `::name` does.
+    pub fn get_path(&self, namespace: &[NamespaceId], name: &str) -> Option<&Value> {
+        if self.namespace.as_deref() == Some(namespace) {
+            if let Some((local, value)) = &self.local {
+                if *local == name {
+                    return Some(value);
+                }
+            }
+            if let Some(value) = self.vars.get(name) {
+                return Some(value);
+            }
+        }
+        if let Some(found) = self.owned.iter().flat_map(|owned| owned.iter()).find_map(|owned| owned.get_path(namespace, name)) {
+            return Some(found);
+        }
+        self.parent.iter().find_map(|parent| parent.get_path(namespace, name))
     }
 
     /// Lists the visible names, for an unknown-variable error.
@@ -287,13 +376,18 @@ impl<'a> Env<'a> {
     /// built-in globals, so that unknown-variable errors list the names the user defined.
     pub(crate) fn visible_names_for_error_inner(&self) -> HashSet<String> {
         let mut set = HashSet::new();
-        if let Some((name, _)) = &self.local {
-            set.insert(name.to_string());
-        }
-        if !Arc::ptr_eq(&self.vars, &GLOBAL_ENV.vars) {
-            for key in self.vars.keys() {
-                set.insert(key.to_string());
+        if self.reads_plain() {
+            if let Some((name, _)) = &self.local {
+                set.insert(name.to_string());
             }
+            if !Arc::ptr_eq(&self.vars, &GLOBAL_ENV.vars) {
+                for key in self.vars.keys() {
+                    set.insert(key.to_string());
+                }
+            }
+        }
+        for owned in self.owned.iter().flat_map(|owned| owned.iter()) {
+            set.extend(owned.visible_names_for_error_inner());
         }
         for parent in self.parent.iter() {
             set.extend(parent.visible_names_for_error_inner());
@@ -329,49 +423,110 @@ impl<'a> Env<'a> {
         self.parent.push(other);
         self
     }
-    /// Copies every visible binding into one owned environment without parents, keeping each
-    /// binding's origin.
+    /// Copies every visible binding into one owned environment without borrowed parents.
+    ///
+    /// Bindings of the same namespace merge into one environment, the first in lookup order
+    /// winning. The result holds those of this environment's namespace; each other namespace
+    /// becomes an owned parent, free bindings first, then the root namespace, then the others
+    /// in lookup order. A root-namespace environment with free bindings visible gives the free
+    /// ones instead, so that plain names keep finding the same bindings.
     pub fn solidified(&self) -> Env<'static> {
-        let own = Env {
-            parent: Parents::default(),
-            local: None,
-            vars: self.vars.clone(),
-            origins: self.origins.clone(),
-        };
-        let mut solidified = if self.parent.is_empty() {
-            own
-        } else {
-            let mut solidified = Env::new();
-            for parent in self.parent.iter().rev() {
-                solidified = solidified.expand(parent.solidified());
+        if self.parent.is_empty() && self.owned.is_none() && self.local.is_none() {
+            return Env {
+                parent: Parents::default(),
+                local: None,
+                vars: self.vars.clone(),
+                namespace: self.namespace.clone(),
+                owned: None,
+                unresolved: self.unresolved,
+            };
+        }
+        let mut groups = Vec::new();
+        self.collect(&mut 0, &mut groups);
+        let free = groups.iter().position(|(namespace, _)| namespace.is_none());
+        let root = groups.iter().position(|(namespace, _)| namespace.as_ref().is_some_and(|namespace| namespace.is_empty()));
+        // A free binding hidden behind an earlier root binding of the same name stays hidden.
+        if let (Some(free), Some(root)) = (free, root) {
+            let hidden = groups[free]
+                .1
+                .iter()
+                .filter(|(name, (_, order))| groups[root].1.get(*name).is_some_and(|(_, earlier)| earlier < order))
+                .map(|(name, _)| name.clone())
+                .collect::<Vec<_>>();
+            for name in hidden {
+                groups[free].1.shift_remove(&name);
             }
-            solidified.expand(own)
+        }
+        // `collect` puts this environment's own namespace first.
+        let top = match (free, root) {
+            (Some(free), Some(0)) if !groups[free].1.is_empty() => free,
+            _ => 0,
         };
-        if let Some((name, value)) = &self.local {
-            // can discard the result as frame names are valid identifiers.
-            let _ = solidified.insert(*name, value.clone());
+        let mut order = vec![top];
+        for index in free.into_iter().chain(root).chain(0..groups.len()) {
+            if !order.contains(&index) {
+                order.push(index);
+            }
+        }
+        let mut envs = order.into_iter().map(|index| {
+            let (namespace, bindings) = std::mem::take(&mut groups[index]);
+            let vars = bindings.into_iter().map(|(name, (value, _))| (name, value)).collect::<IndexMap<_, _>>();
+            let mut env = Env::from_arc_unchecked(Arc::new(vars));
+            env.namespace = namespace;
+            env
+        });
+        let mut solidified = envs.next().expect("this environment's own namespace is collected");
+        let owned = envs.collect::<Vec<_>>();
+        if !owned.is_empty() {
+            solidified.owned = Some(owned.into());
         }
         solidified
     }
 
+    /// Gathers the bindings visible from this environment, by namespace, in lookup order:
+    /// this environment's own namespace first.
+    fn collect(&self, order: &mut usize, groups: &mut Vec<Group>) {
+        let index = match groups.iter().position(|(namespace, _)| *namespace == self.namespace) {
+            Some(index) => index,
+            None => {
+                groups.push((self.namespace.clone(), IndexMap::new()));
+                groups.len() - 1
+            }
+        };
+        let own = self.local.iter().map(|(name, value)| (Arc::<str>::from(*name), value)).chain(self.vars.iter().map(|(name, value)| (name.clone(), value)));
+        for (name, value) in own {
+            *order += 1;
+            groups[index].1.entry(name).or_insert_with(|| (value.clone(), *order));
+        }
+        for owned in self.owned.iter().flat_map(|owned| owned.iter()) {
+            owned.collect(order, groups);
+        }
+        for parent in self.parent.iter() {
+            parent.collect(order, groups);
+        }
+    }
+
     /// Adds the bindings of `other` to this environment, replacing those of the same names,
     /// and puts `other`'s parents before this environment's own.
+    ///
+    /// When the two environments are in different namespaces, or either holds owned parents,
+    /// the result is an empty free environment owning both, flattened, `other` first.
     pub fn expand<'b: 'a>(mut self, other: Env<'b>) -> Env<'a> {
+        if self.namespace != other.namespace || self.owned.is_some() || other.owned.is_some() {
+            let mut expanded = Env::new();
+            expanded.owned = Some(Arc::from([other.solidified(), self.solidified()]));
+            return expanded;
+        }
         let mut parents = Parents::default();
         for parent in other.parent.iter().chain(self.parent.iter()) {
             parents.push(parent);
         }
         self.parent = parents;
         let inner = Arc::make_mut(&mut self.vars);
-        let origins = Arc::make_mut(&mut self.origins);
         for (key, value) in other.vars.iter() {
             inner.insert(key.clone(), value.clone());
-            if let Some(origin) = other.origins.get(key.as_ref()) {
-                origins.insert(key.clone(), *origin);
-            } else {
-                origins.shift_remove(key.as_ref());
-            }
         }
+        self.unresolved = self.unresolved || other.unresolved;
         self
     }
 
@@ -380,15 +535,71 @@ impl<'a> Env<'a> {
     /// visible binding, iterate over [`solidified`](Self::solidified).
     pub fn iter(&self) -> EnvIterator<'_> {
         // Only used on the engine globals, which have no frame binding: `local` is not listed.
-        let mut sources = vec![self.vars.iter()];
-        for parent in self.parent.iter() {
-            sources.push(parent.vars.iter());
+        // Only bindings plain names read are listed.
+        let mut sources = Vec::new();
+        for env in std::iter::once(self).chain(self.owned.iter().flat_map(|owned| owned.iter())).chain(self.parent.iter()) {
+            if env.reads_plain() {
+                sources.push(env.vars.iter());
+            }
         }
         EnvIterator {
             visited: BTreeSet::new(),
             sources,
         }
     }
+
+    /// Returns `false` when one of this environment's own bindings is unresolved (see
+    /// [`Value::is_resolved`]). Parents are not checked. O(1).
+    pub fn is_resolved(&self) -> bool {
+        !self.unresolved
+    }
+
+    /// Returns a copy with each own binding passed through `restore`, parents kept.
+    pub(crate) fn restore_with(&self, restore: &mut dyn FnMut(&Value) -> Result<Value>) -> Result<Env<'a>> {
+        let mut vars = IndexMap::with_capacity(self.vars.len());
+        for (name, value) in self.vars.iter() {
+            vars.insert(name.clone(), restore(value)?);
+        }
+        let local = match &self.local {
+            Some((name, value)) => Some((*name, restore(value)?)),
+            None => None,
+        };
+        Ok(Env {
+            parent: self.parent.clone(),
+            local,
+            vars: Arc::new(vars),
+            namespace: self.namespace.clone(),
+            owned: self.owned.clone(),
+            unresolved: false,
+        })
+    }
+
+    pub fn iter_all(&self) -> EnvIterator<'_> {
+        let mut sources = Vec::new();
+        for env in std::iter::once(self).chain(self.owned.iter().flat_map(|owned| owned.iter())).chain(self.parent.iter()) {
+            sources.push(env.vars.iter());
+        }
+        EnvIterator {
+            visited: BTreeSet::new(),
+            sources,
+        }
+    }
+
+    pub fn iter_namespace(&self, namespace: &[&str]) -> EnvIterator<'_> {
+        let mut sources = Vec::new();
+        for env in std::iter::once(self).chain(self.owned.iter().flat_map(|owned| owned.iter())).chain(self.parent.iter()) {
+            if let Some(ns) = &env.namespace {
+                if namespace_eq_static(ns, namespace) {
+                    sources.push(env.vars.iter());
+                }
+            }
+        }
+        EnvIterator {
+            visited: BTreeSet::new(),
+            sources,
+        }
+    }
+
 }
 
 /// Iterator over the bindings of an [`Env`], returned by [`Env::iter`].
@@ -558,7 +769,7 @@ impl BindingPattern {
     /// A type error when `value` is not a list. [`Error::InvalidArgument`] when the pattern has
     /// more than one rest capture, or the list has the wrong length.
     pub(crate) fn list_extra(&self, patterns: &[BindingPattern], value: &Value) -> Result<usize> {
-        let Value::List(values) = value else {
+        let Value::List { list: values, .. } = value else {
             bail!(Type,
                 "Pattern {self} requires a list, got {}",
                 value.diagnostic()
@@ -600,7 +811,7 @@ impl BindingPattern {
             }
             Self::List(patterns) => {
                 let extra = self.list_extra(patterns, &value)?;
-                let Value::List(values) = &value else {
+                let Value::List { list: values, .. } = &value else {
                     unreachable!("list_extra accepts only lists")
                 };
                 let required = values.len() - extra;
@@ -615,7 +826,7 @@ impl BindingPattern {
                         let end = index + values.len() - required;
                         if name != "_" {
                             // can discard the result as we know the name is a valid identifier.
-                            let _ = env.insert(name.as_str(), Value::List(values[index..end].into()));
+                            let _ = env.insert(name.as_str(), Value::list(values[index..end].into()));
                         }
                         index = end;
                     } else {

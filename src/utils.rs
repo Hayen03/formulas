@@ -1,9 +1,10 @@
+use crate::err::{ArithmeticError, IdentifierError, LookupError};
 use indexmap::IndexMap;
 use rand::{Rng, RngExt};
 use std::cmp::Ordering;
 use std::sync::Arc;
 
-use crate::{engine::Engine, err::{ArgumentCount, Error, Result, ResultContext, bail, error}, expr::Expr, func::{Closure, UserFunction, Function}, parser::{BinaryOperator, Parser, Tokenizer, compile_expr, is_reserved_binding}, values::{Key, Type, Value}};
+use crate::{engine::Engine, err::{ArgumentCount, Error, Result, ResultContext, bail, error}, expr::Expr, func::{Closure, UserFunction, Function}, parser::{BinaryOperator, Parser, Tokenizer, compile_expr, is_reserved_binding}, values::{Key, List, Type, Value}};
 
 /// Returns whether `s` is a valid variable name: non-empty, made of letters, digits and
 /// `_`, starting with a non-digit, and outside the reserved words
@@ -41,11 +42,11 @@ pub(crate) fn text_size_bound(value: &Value, limit: usize) -> usize {
         };
         let own = match value {
             Value::String(text) => text.len().saturating_add(2),
-            Value::List(values) => {
+            Value::List { list: values, .. } => {
                 stack.push(Box::new(values.iter()));
                 values.len().saturating_mul(2).saturating_add(2)
             }
-            Value::Dict(entries) => {
+            Value::Dict { dict: entries, .. } => {
                 stack.push(Box::new(entries.iter().flat_map(|(key, value)| [&key.0, value])));
                 entries.len().saturating_mul(4).saturating_add(2)
             }
@@ -69,7 +70,7 @@ pub(crate) fn try_i64_to_f64(value: i64) -> Result<f64> {
     if (MIN_SAFE_INT..=MAX_SAFE_INT).contains(&value) {
         Ok(value as f64)
     } else {
-        Err(Error::Overflow("int unrepresentable as a float".into()))
+        Err(Error::Arithmetic(ArithmeticError::Overflow("int unrepresentable as a float".into())))
     }
 }
 
@@ -115,13 +116,13 @@ pub(crate) fn expect_arity_between(name: &str, actual: usize, min: usize, max: u
 /// [`Error::NumericDomain`] when `modulo` is zero or negative, or `exponent` is negative.
 pub(crate) fn pow_mod(base: i64, exponent: i64, modulo: i64) -> Result<i64> {
     if modulo == 0 {
-        return Err(Error::NumericDomain("modulo by zero".into()));
+        return Err(Error::Arithmetic(ArithmeticError::NumericDomain("modulo by zero".into())));
     }
     if modulo < 0 {
-        return Err(Error::NumericDomain("modulo must be positive".into()));
+        return Err(Error::Arithmetic(ArithmeticError::NumericDomain("modulo must be positive".into())));
     }
     if exponent < 0 {
-        return Err(Error::NumericDomain("exponent must be nonnegative".into()));
+        return Err(Error::Arithmetic(ArithmeticError::NumericDomain("exponent must be nonnegative".into())));
     }
     if modulo == 1 {
         return Ok(0);
@@ -152,11 +153,11 @@ pub(crate) fn power_values(base: &Value, exponent: &Value, modulo: Option<&Value
                 return pow_mod(*base, *exponent, modulo).map(Value::Int);
             }
             let exponent = u32::try_from(*exponent)
-                .map_err(|_| error!(Overflow, "The exponent for pow is too large"))?;
+                .map_err(|_| error!(ArithmeticError::Overflow, "The exponent for pow is too large"))?;
             return base
                 .checked_pow(exponent)
                 .map(Value::Int)
-                .ok_or_else(|| error!(Overflow, "Numeric overflow in pow"));
+                .ok_or_else(|| error!(ArithmeticError::Overflow, "Numeric overflow in pow"));
         }
         if modulo.is_some() {
             return Err(Error::InvalidArgument("pow's modulo must be > 0".into()))
@@ -177,10 +178,10 @@ pub(crate) fn power_values(base: &Value, exponent: &Value, modulo: Option<&Value
         _ => bail!(Type, "pow exponent must be numeric"),
     };
     if base == 0.0 && exponent < 0.0 {
-        bail!(NumericDomain, "pow cannot raise zero to a negative power")
+        bail!(ArithmeticError::NumericDomain, "pow cannot raise zero to a negative power")
     }
     if base < 0.0 && exponent.fract() != 0.0 {
-        bail!(NumericDomain, "pow does not support complex results")
+        bail!(ArithmeticError::NumericDomain, "pow does not support complex results")
     }
     let result = base.powf(exponent);
     Ok(Value::Float(result))
@@ -199,7 +200,7 @@ pub(crate) fn sum_values(values: &[Value]) -> Result<Value> {
                 } else {
                     integer_total = integer_total
                         .checked_add(*value)
-                        .ok_or_else(|| error!(Overflow, "Numeric overflow in sum"))?;
+                        .ok_or_else(|| error!(ArithmeticError::Overflow, "Numeric overflow in sum"))?;
                 }
             }
             Value::Bool(value) => {
@@ -209,7 +210,7 @@ pub(crate) fn sum_values(values: &[Value]) -> Result<Value> {
                 } else {
                     integer_total = integer_total
                         .checked_add(value)
-                        .ok_or_else(|| error!(Overflow, "Numeric overflow in sum"))?;
+                        .ok_or_else(|| error!(ArithmeticError::Overflow, "Numeric overflow in sum"))?;
                 }
             }
             Value::Float(value) => {
@@ -245,7 +246,7 @@ pub(crate) fn mul_values(values: &[Value]) -> Result<Value> {
                 } else {
                     integer_total = integer_total
                         .checked_mul(*value)
-                        .ok_or_else(|| error!(Overflow, "Numeric overflow in mul"))?;
+                        .ok_or_else(|| error!(ArithmeticError::Overflow, "Numeric overflow in mul"))?;
                 }
             }
             Value::Bool(value) => {
@@ -255,7 +256,7 @@ pub(crate) fn mul_values(values: &[Value]) -> Result<Value> {
                 } else {
                     integer_total = integer_total
                         .checked_mul(value)
-                        .ok_or_else(|| error!(Overflow, "Numeric overflow in mul"))?;
+                        .ok_or_else(|| error!(ArithmeticError::Overflow, "Numeric overflow in mul"))?;
                 }
             }
             Value::Float(value) => {
@@ -301,7 +302,7 @@ pub(crate) fn indexof_object(haystack: &IndexMap<Key, Value>, needle: &Value) ->
 /// Pairs up the lists element by element: the result's `i`-th row is a list of the `i`-th
 /// element of every input. It stops at the shortest input, and an empty input list of lists
 /// gives an empty result.
-pub(crate) fn zip_arrays(arrays: &[Arc<[Value]>]) -> Value {
+pub(crate) fn zip_arrays(arrays: &[List]) -> Value {
     let mut res = Vec::new();
     let mut its = arrays.iter().map(|array| array.iter()).collect::<Vec<_>>();
     loop {
@@ -310,10 +311,10 @@ pub(crate) fn zip_arrays(arrays: &[Arc<[Value]>]) -> Value {
             if let Some(value) = it.next() {
                 row.push(value.clone());
             } else {
-                return Value::List(res.into());
+                return Value::list(res.into());
             }
         }
-        res.push(Value::List(row.into()));
+        res.push(Value::list(row.into()));
     }
 }
 
@@ -330,19 +331,19 @@ pub(crate) fn get_path(obj: &Value, path: &[&str], default: Option<Value>) -> Re
         return Ok(obj.clone());
     }
     match (obj, path[0].parse::<usize>()) {
-        (Value::List(values), Ok(index)) => {
+        (Value::List { list: values, .. }, Ok(index)) => {
             if let Some(value) = values.get(index) {
                 get_path(value, &path[1..], default)
             } else {
-                default.ok_or_else(|| Error::IndexOutOfBounds { index: index as i128, length: values.len() })
+                default.ok_or_else(|| Error::Lookup(LookupError::IndexOutOfBounds { index: index as i128, length: values.len() }))
             }
         }
-        (Value::Dict(values), Err(_)) => {
+        (Value::Dict { dict: values, .. }, Err(_)) => {
             let key = Key(Value::String(path[0].into())); 
             if let Some(value) = values.get(&key) {
                 get_path(value, &path[1..], default)
             } else {
-                default.ok_or_else(|| Error::UnknownKey { key: path[0].to_owned() })
+                default.ok_or_else(|| Error::Lookup(LookupError::UnknownKey { key: path[0].to_owned().into() }))
             }
         }
         _ => bail!(Type,
@@ -358,10 +359,10 @@ pub(crate) fn has_path(obj: &Value, path: &[&str]) -> bool {
         return true;
     }
     match (obj, path[0].parse::<usize>()) {
-        (Value::List(values), Ok(index)) => values
+        (Value::List { list: values, .. }, Ok(index)) => values
             .get(index)
             .is_some_and(|value| has_path(value, &path[1..])),
-        (Value::Dict(values), Err(_)) => values
+        (Value::Dict { dict: values, .. }, Err(_)) => values
             .get(&Key(Value::String(path[0].into())))
             .is_some_and(|value| has_path(value, &path[1..])),
         _ => false,
@@ -650,7 +651,7 @@ fn name_expression(name: &str) -> Result<Expr> {
         (None, "true") => Ok(Expr::Literal(Value::Bool(true))),
         (None, "false") => Ok(Expr::Literal(Value::Bool(false))),
         (None, "null") => Ok(Expr::Literal(Value::Null)),
-        (None, reserved) if is_reserved_binding(reserved) => Err(Error::InvalidIdentifier { value: reserved.to_string() }),
+        (None, reserved) if is_reserved_binding(reserved) => Err(IdentifierError { name: reserved.into() }.into()),
         (None, name) => Ok(Expr::Variable(name.into())),
     }
 }
@@ -658,37 +659,37 @@ fn name_expression(name: &str) -> Result<Expr> {
 /// Builds `parts.fmt()`, the expression that concatenates [`fmt_parts`] as text.
 pub(crate) fn fmt_call(parts: Vec<Value>) -> Expr {
     Expr::Call(
-        Arc::new(Expr::Get(Arc::new(Expr::Literal(Value::List(parts.into()))), "fmt".into())),
+        Arc::new(Expr::Get(Arc::new(Expr::Literal(Value::list(parts.into()))), "fmt".into())),
         Arc::from([]),
     )
 }
 
 /// Turns an iterable value into the rows bound to a comprehension's targets.
-pub(crate) fn comprehension_rows(iterable: Value, target_count: usize) -> Result<Arc<[Arc<[Value]>]>> {
+pub(crate) fn comprehension_rows(iterable: Value, target_count: usize) -> Result<Vec<List>> {
     match (iterable, target_count) {
-        (Value::List(values), 1) => Ok(values.iter().map(|value| vec![value.clone()].into()).collect::<Arc<[Arc<[Value]>]>>()),
-        (Value::List(values), _) => values
+        (Value::List { list: values, .. }, 1) => Ok(values.iter().map(|value| List::from([value.clone()])).collect::<Vec<List>>()),
+        (Value::List { list: values, .. }, _) => values
             .iter()
             .map(|value| match value {
-                Value::List(row) => Ok(row.clone()),
+                Value::List { list: row, .. } => Ok(row.clone()),
                 _ => bail!(Type, "List unpacking requires nested lists"),
             })
             .collect(),
-        (Value::Dict(values), 1) => Ok(values
+        (Value::Dict { dict: values, .. }, 1) => Ok(values
             .keys()
-            .map(|key| vec![key.0.clone()].into())
-            .collect::<Arc<[Arc<[Value]>]>>()),
-        (Value::Dict(values), 2) => Ok(values
+            .map(|key| List::from([key.0.clone()]))
+            .collect::<Vec<List>>()),
+        (Value::Dict { dict: values, .. }, 2) => Ok(values
             .iter()
-            .map(|(key, value)| vec![key.0.clone(), value.clone()].into())
-            .collect::<Arc<[Arc<[Value]>]>>()),
-        (Value::Dict(_), expected) => bail!(InvalidArgument,
+            .map(|(key, value)| List::from([key.0.clone(), value.clone()]))
+            .collect::<Vec<List>>()),
+        (Value::Dict { .. }, expected) => bail!(InvalidArgument,
             "A dictionary can be iterated with one variable (key) or two variables (key, value), not {expected}"
         ),
         (Value::String(value), 1) => Ok(value
             .chars()
-            .map(|character| vec![Value::String(Arc::from(character.to_string()))].into())
-            .collect::<Arc<[Arc<[Value]>]>>()),
+            .map(|character| List::from([Value::Char(character)]))
+            .collect::<Vec<List>>()),
         (Value::String(_), _) => {
             bail!(InvalidArgument, "A string can only be iterated with one variable")
         }
@@ -709,7 +710,7 @@ pub(crate) fn python_round(value: f64, digits: i64) -> Result<f64> {
     }
     let scaled = value * factor;
     if !scaled.is_finite() {
-        bail!(NumericDomain, "Cannot round this value")
+        bail!(ArithmeticError::NumericDomain, "Cannot round this value")
     }
     let rounded = scaled.round_ties_even();
     Ok(rounded / factor)
@@ -767,6 +768,11 @@ pub(crate) fn is_word(character: char) -> bool {
 }
 
 /// Slices a list or a string (by characters), with clamped, exclusive bounds.
+///
+/// A slice covering the whole value in order returns the value itself, shared, without
+/// allocating. Any other slice builds a new value, and fails with
+/// [`LimitError::ForbiddenAllocation`](crate::LimitError::ForbiddenAllocation) when the
+/// evaluation forbids allocations.
 pub(crate) fn slice_value(
     value: &Value,
     start: Option<i64>,
@@ -776,16 +782,11 @@ pub(crate) fn slice_value(
     if step == 0 {
         bail!(InvalidArgument, "A slice step cannot be zero");
     }
-    let characters;
     let length = match value {
-        Value::List(values) => {
-            characters = Vec::new();
-            values.len()
-        }
-        Value::String(text) => {
-            characters = text.chars().collect::<Vec<_>>();
-            characters.len()
-        }
+        Value::List { list, .. } => list.len(),
+        // ASCII text has one byte per character, which saves counting them.
+        Value::String(text) if text.is_ascii() => text.len(),
+        Value::String(text) => text.chars().count(),
         other => bail!(Type,
             "A slice requires a list or string, got {}",
             other.diagnostic()
@@ -802,35 +803,79 @@ pub(crate) fn slice_value(
             bound.clamp(0, length)
         }
     };
-    let mut index = start
+    let first = start
         .map(normalize)
         .unwrap_or(if reverse { length - 1 } else { 0 });
     let stop = end
         .map(normalize)
         .unwrap_or(if reverse { -1 } else { length });
-    let mut values = Vec::new();
-    let mut text = String::new();
-    while if reverse { index > stop } else { index < stop } {
-        match value {
-            Value::List(source) => values.push(source[index as usize].clone()),
-            Value::String(_) => text.push(characters[index as usize]),
-            _ => unreachable!(),
-        }
-        index += step as i128;
+    let stride = (step as i128).unsigned_abs();
+    let span = if reverse { first - stop } else { stop - first };
+    let count = if span > 0 { span.unsigned_abs().div_ceil(stride) as usize } else { 0 };
+
+    if step == 1 && count as i128 == length {
+        return Ok(value.clone());
     }
+    if crate::err::alloc_forbidden() {
+        return Err(Error::forbidden_allocation("Attempted to slice when allocations are not allowed"));
+    }
+    if count == 0 {
+        return Ok(match value {
+            Value::List { .. } => Value::List { list: List::from([]), unresolved: false },
+            _ => Value::String("".into()),
+        });
+    }
+    // The slice is not empty, so `first` is a valid position.
+    let first = first as usize;
+    let stride = stride.min(usize::MAX as u128) as usize;
+
     Ok(match value {
-        Value::List(_) => Value::List(values.into()),
-        _ => Value::String(text.into()),
+        Value::List { list, unresolved } => {
+            let items: List = if step == 1 {
+                list[first..first + count].into()
+            } else if reverse {
+                list[..=first].iter().rev().step_by(stride).take(count).cloned().collect()
+            } else {
+                list[first..].iter().step_by(stride).take(count).cloned().collect()
+            };
+            // A part of a resolved list is resolved.
+            if *unresolved { Value::list(items) } else { Value::List { list: items, unresolved: false } }
+        }
+        Value::String(text) if text.is_ascii() => {
+            let bytes = text.as_bytes();
+            let part: String = if step == 1 {
+                text[first..first + count].to_owned()
+            } else if reverse {
+                bytes[..=first].iter().rev().step_by(stride).take(count).map(|&byte| byte as char).collect()
+            } else {
+                bytes[first..].iter().step_by(stride).take(count).map(|&byte| byte as char).collect()
+            };
+            Value::String(part.into())
+        }
+        Value::String(text) => {
+            let part: String = if step == 1 {
+                let mut offsets = text.char_indices().map(|(offset, _)| offset).chain([text.len()]);
+                let from = offsets.nth(first).unwrap_or(text.len());
+                let to = offsets.nth(count - 1).unwrap_or(text.len());
+                text[from..to].to_owned()
+            } else if reverse {
+                text.chars().rev().skip(length as usize - 1 - first).step_by(stride).take(count).collect()
+            } else {
+                text.chars().skip(first).step_by(stride).take(count).collect()
+            };
+            Value::String(part.into())
+        }
+        _ => unreachable!("checked when measuring the length"),
     })
 }
 
 /// Turns a possibly negative index into a position in a collection of `length` elements.
-pub(crate) fn normalize_index(index: i64, length: usize) -> Result<usize> {
+pub(crate) fn normalize_index(index: i64, length: usize) -> std::result::Result<usize, LookupError> {
     let requested = index;
     let length = length as i64;
     let index = if index < 0 { length + index } else { index };
     if index < 0 || index >= length {
-        return Err(Error::IndexOutOfBounds { index: requested as i128, length: length as usize });
+        return Err(LookupError::IndexOutOfBounds { index: requested as i128, length: length as usize });
     }
     Ok(index as usize)
 }
@@ -847,6 +892,11 @@ pub(crate) fn evaluate_binary(
     right: Value,
     engine: &Engine,
 ) -> Result<Value> {
+    if (matches!(left, Value::Obj(_)) || matches!(right, Value::Obj(_)))
+        && let Some(result) = object_binary(*operator, &left, &right, engine)
+    {
+        return result;
+    }
     match operator {
         BinaryOperator::Add => left.checked_try_add(&right, engine),
         BinaryOperator::Subtract => {
@@ -858,7 +908,7 @@ pub(crate) fn evaluate_binary(
                 .to_f64()
                 .with_context(|| format!("The divisor is {}", right.diagnostic()))?;
             if divisor == 0.0 {
-                bail!(DivisionByZero,
+                bail!(ArithmeticError::DivisionByZero,
                     "Cannot divide {} by {}: division by zero",
                     left.diagnostic(),
                     right.diagnostic()
@@ -895,7 +945,7 @@ pub(crate) fn evaluate_binary(
         BinaryOperator::BitAnd => bitwise_binary(left, right, "&", |a, b| a & b, None),
         BinaryOperator::BitXor => bitwise_binary(left, right, "^", |a, b| a ^ b, None),
         BinaryOperator::BitOr => bitwise_binary(left, right, "|", |a, b| a | b, None),
-        BinaryOperator::Xor => Ok(Value::Bool(left.truthy() != right.truthy())),
+        BinaryOperator::Xor => Ok(Value::Bool(left.truthy()? != right.truthy()?)),
         BinaryOperator::And | BinaryOperator::Or | BinaryOperator::Coalesce => unreachable!("handled by short-circuit evaluation"),
         BinaryOperator::LeftShift => bitwise_binary(
             left, 
@@ -918,6 +968,46 @@ pub(crate) fn evaluate_binary(
             |a, b| if b > u32::MAX as i64 { 0 } else { (a as u64).unbounded_shr(b as u32) as i64 },
             Some(&|_, b| b >= 0),
         ),
+    }
+}
+
+/// Applies a binary operator with an object operand, through the operator methods of the
+/// objects' types ([`TypeObj`](crate::TypeObj)).
+///
+/// `a op b` asks `a`'s type first, then, when that type does not support the operation and
+/// `b` is an object of another type, `b`'s type as the right-hand operand. `x in c` asks the
+/// container `c`. `!=`, `!==` and `not in` ask for `==`, `===` and `in` and negate the
+/// truthiness of the answer.
+///
+/// Returns `None` when the built-in rules apply instead: for `xor`, which uses truthiness,
+/// for `in` with a container other than an object, and for `==` and `===` that no type
+/// defines, which then compare with [`TypeObj::total_cmp`](crate::TypeObj::total_cmp).
+fn object_binary(operator: BinaryOperator, left: &Value, right: &Value, engine: &Engine) -> Option<Result<Value>> {
+    let (positive, negate) = match operator {
+        BinaryOperator::NotEqual => (BinaryOperator::Equal, true),
+        BinaryOperator::StrictNotEqual => (BinaryOperator::StrictEqual, true),
+        BinaryOperator::NotIn => (BinaryOperator::In, true),
+        BinaryOperator::Xor => return None,
+        other => (other, false),
+    };
+    let result = match (positive, left, right) {
+        (BinaryOperator::In, needle, Value::Obj(container)) => container.try_binary_checked_r(positive, needle, engine),
+        (BinaryOperator::In, _, _) => return None,
+        (_, Value::Obj(a), Value::Obj(b)) => match a.try_binary_checked(positive, right, engine) {
+            Err(error) if error.is_unsupported_operation() && a.type_name_str() != b.type_name_str() => {
+                b.try_binary_checked_r(positive, left, engine)
+            }
+            other => other,
+        },
+        (_, Value::Obj(a), _) => a.try_binary_checked(positive, right, engine),
+        (_, _, Value::Obj(b)) => b.try_binary_checked_r(positive, left, engine),
+        _ => return None,
+    };
+    let equality = matches!(positive, BinaryOperator::Equal | BinaryOperator::StrictEqual);
+    match result {
+        Err(error) if equality && error.is_unsupported_operation() => None,
+        Ok(value) if negate => Some(value.truthy().map(|truthy| Value::Bool(!truthy))),
+        other => Some(other),
     }
 }
 
@@ -976,7 +1066,7 @@ pub(crate) fn range_values(args: &[&Value], formula: &mut Engine) -> Result<Valu
             }
         }
     }
-    Ok(Value::List(values.into()))
+    Ok(Value::list(values.into()))
 }
 /// Implements `list.pop(index)`: returns `[rest, popped]`, where `popped` is the element at
 /// `i` (the last one by default) and `rest` a new list without it. Lists are immutable, so
@@ -991,12 +1081,12 @@ pub(crate) fn pop_values(array: &[&Value], i: Option<usize>) -> Result<Value> {
     }
     let index = i.unwrap_or(array.len() - 1);
     if index >= array.len() {
-        return Err(Error::IndexOutOfBounds { index: index as i128, length: array.len() });
+        return Err(Error::Lookup(LookupError::IndexOutOfBounds { index: index as i128, length: array.len() }));
     }
     let mut values = array.iter().map(|v| (*v).clone()).collect::<Vec<_>>();
     let popped = values.remove(index);
-    Ok(Value::List(
-        vec![Value::List(values.into()), popped].into(),
+    Ok(Value::list(
+        vec![Value::list(values.into()), popped].into(),
     ))
 }
 
@@ -1010,7 +1100,7 @@ pub(crate) fn numeric_binary(
     match (&left, &right) {
         (Value::Int(left), Value::Int(right)) => int_operation(*left, *right)
             .map(Value::Int)
-            .ok_or_else(|| error!(Overflow, "Numeric overflow")),
+            .ok_or_else(|| error!(ArithmeticError::Overflow, "Numeric overflow")),
         _ => Ok(Value::Float(float_operation(
             left.to_f64()?,
             right.to_f64()?,
@@ -1030,14 +1120,14 @@ pub(crate) fn floor_divide(left: Value, right: Value) -> Result<Value> {
 /// On division by zero or overflow.
 pub(crate) fn checked_floor_div_mod(lhs: i64, rhs: i64) -> Result<(i64, i64)> {
     if rhs == 0 {
-        return Err(Error::DivisionByZero("Division by zero in floor divmod".into()));
+        return Err(Error::Arithmetic(ArithmeticError::DivisionByZero("Division by zero in floor divmod".into())));
     }
-    let mut q = lhs.checked_div(rhs).ok_or_else(|| Error::Overflow("Overflow on floor divmod".into()))?;
+    let mut q = lhs.checked_div(rhs).ok_or_else(|| Error::Arithmetic(ArithmeticError::Overflow("Overflow on floor divmod".into())))?;
     let mut r = lhs.wrapping_rem(rhs);
     if r != 0 && (r < 0) != (rhs < 0) {
         // errors should not occur here because we already checked for division by zero and used wrapping arithmetic.
-        q = q.checked_sub(1).ok_or_else(|| Error::Overflow("Overflow on floor divmod".into()))?;
-        r = r.checked_add(rhs).ok_or_else(|| Error::Overflow("Overflow on floor divmod".into()))?;
+        q = q.checked_sub(1).ok_or_else(|| Error::Arithmetic(ArithmeticError::Overflow("Overflow on floor divmod".into())))?;
+        r = r.checked_add(rhs).ok_or_else(|| Error::Arithmetic(ArithmeticError::Overflow("Overflow on floor divmod".into())))?;
     }
     Ok((q, r))
 }
@@ -1049,7 +1139,7 @@ pub(crate) fn checked_floor_div_mod(lhs: i64, rhs: i64) -> Result<(i64, i64)> {
 /// On division by zero.
 pub(crate) fn checked_floor_div_float(lhs: f64, rhs: f64) -> Result<(f64, f64)> {
     if rhs == 0.0 {
-        return Err(Error::DivisionByZero("Division by zero in floor divmod".into()));
+        return Err(Error::Arithmetic(ArithmeticError::DivisionByZero("Division by zero in floor divmod".into())));
     }
     let q = (lhs / rhs).floor();
     let mut r = lhs % rhs;
@@ -1120,16 +1210,17 @@ pub(crate) fn compare_values(left: &Value, right: &Value) -> Result<Ordering> {
 /// Formula membership, `in`.
 pub(crate) fn contains_value(container: &Value, needle: &Value) -> Result<bool> {
     match container {
-        Value::List(values) => Ok(values.iter().any(|value| values_equal(value, needle))),
+        Value::List { list: values, .. } => Ok(values.iter().any(|value| values_equal(value, needle))),
         Value::String(value) => match needle {
             Value::String(needle) => Ok(value.contains(needle.as_ref())),
+            Value::Char(needle) => Ok(value.contains(*needle)),
             _ => bail!(Type,
-                "Cannot search for {} in {}: a string can only contain another string",
+                "Cannot search for {} in {}: a string can only contain a string or a character",
                 needle.diagnostic(),
                 container.diagnostic()
             ),
         },
-        Value::Dict(values) => {
+        Value::Dict { dict: values, .. } => {
             Ok(values.contains_key(&Key(needle.clone())))
         },
         _ => bail!(Type,

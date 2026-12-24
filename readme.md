@@ -6,6 +6,7 @@ A small, sandboxed expression language for tabletop tools, embedded in Rust: dic
 2d6 + strength                          dice notation
 [x * 2 for x in range(5) if x % 2]      comprehensions
 fn a, b -> a ** 2 + b ** 2              first-class functions
+name[0].isupper()                       characters, written c'a'
 Level ${level + 1}                      text with substitutions, for Engine::format
 ```
 
@@ -39,7 +40,7 @@ fn main() -> formulas::Result<()> {
 
 ## Errors
 
-Every fallible function returns `formulas::Result`, with the single error type `formulas::Error`. Errors gather context as they pass through formulas and calls:
+Every fallible function returns `formulas::Result`, with the error type `formulas::Error`. Related variants are grouped: `Error::Limit(LimitError)`, `Error::Lookup(LookupError)`, `Error::Arithmetic(ArithmeticError)`, `Error::Conversion(ConversionError)`, `Error::Obj(ObjError)` and `Error::Registry(RegistryError)`. Functions that fail in one group only return that group's type, which `?` converts into `Error`. Errors gather context as they pass through formulas and calls:
 
 - `error.without_context()` returns the underlying variant, to match on;
 - `format!("{error:#}")` shows the full context chain;
@@ -64,15 +65,44 @@ let mut engine = Engine::new(None).with_globals(globals.with_parent(&GLOBAL_ENV)
 
 A built-in that builds large values calls `engine.charge_alloc(bytes)?` before allocating, or gets its vector from `engine.try_vec(capacity)?`. One that loops many times without evaluating formula code calls `engine.charge_steps(n)?`. Both keep custom built-ins under the resource limits below.
 
+## Namespaces
+
+Engine globals and custom types live in namespaces, and formulas reach them by path: `time::date(2026, 12, 24)`, `geo::Point(1, 2)`. The root namespace holds the built-ins and the bindings given to `with_globals`. `engine.add_global(&["geo"], "origin", value)?` binds a global in a namespace, creating it if needed; a built-in made with `Value::func` takes the namespace it is registered in, and serializes under it.
+
+An `Env` passed to an evaluation can hold namespaced bindings too: `env.with_namespace(&["geo"])?` puts its own bindings in `geo`, read as `geo::origin` only. A path looks in the environment's namespaced bindings first, then in the engine's, item by item. Bindings in the root namespace, `with_namespace(&[])`, are read both as `origin` and `::origin`. `solidified` keeps each namespace apart, as an owned parent.
+
+A free binding, local or from the environment, shadows a namespace of the same name: with `geo` bound, `geo::origin` is an error. A leading `::` starts from the root and skips free bindings: `::geo::origin`, or `::max(a, b)` when `max` is bound.
+
+Directly inside brackets, `::` separates slice bounds, as in `xs[::2]` and `xs[1::2]`. A path there goes in parentheses: `xs[(geo::origin)]`.
+
+The `time` namespace works with ints: an instant is milliseconds since 1970-01-01 00:00 UTC, and a duration is milliseconds too. Every function works in UTC.
+
+| Functions | Purpose |
+| --- | --- |
+| `date(y, m, d, h, mi, s, ms)`, `from_parts(dict)`, `time(h, mi, s, ms)` | Build an instant, or a time of day. Missing time parts count as 0. |
+| `duration(d, h, mi, s, ms)` | Build a duration; the parts are unbounded. |
+| `weeks`, `days`, `hours`, `minutes`, `seconds` | The whole units in a duration, rounded toward zero. |
+| `year`, `month`, `day`, `hour`, `minute`, `second`, `millisecond`, `weekday`, `yearday` | One part of an instant. `weekday` is 1 for Monday to 7 for Sunday. |
+| `date_of`, `time_of`, `to_parts` | The midnight, the time of day, or every part of an instant. |
+| `add_months`, `add_years` | Move by calendar months, clamping the day to the end of the month. |
+| `days_in_month(y, m)`, `is_leap_year(y)` | Calendar facts. |
+| `fmt(t, format)` | Format with `strftime`-like directives: `%Y-%m-%d %H:%M:%S`, `%L` for milliseconds, `%F`, `%T`, `%a`, `%B`, ... |
+
+## Custom types
+
+A Rust type that implements `TypeObj` becomes a formula type once registered: `Engine::new(None).register::<Point>()`, or `engine.add_type::<Point>()?`, which says why a type is refused. Formulas then call `Point(1, 2)` to construct one, read its members (`p.x`), call the methods it registers (`p.norm()`, `Point.origin()`) and apply operators to it. For `a + b` with an object operand, `a`'s type answers first, then `b`'s as the right-hand operand. `obj.cast::<Point>()` gets the Rust value back.
+
+Type names follow identifier rules and cannot be keywords or built-in type names. By convention they start with a capital letter. A binding with the same name shadows the type. `TypeObj::NAMESPACE` puts the type in a namespace: with `&["geo"]`, formulas call `geo::Point(1, 2)`. An object returns its type's path from `type_path`; build it once with `T::build_type_path()` and keep it, in a `LazyLock` for example.
+
 ## Resource limits
 
 A formula a few characters long can describe enormous work: `range(10**12)`, `'x' * 10**12`, or a recursive function that branches at every call. Each top-level evaluation is therefore bounded:
 
 | Limit | Set with | Default | Error |
 | --- | --- | --- | --- |
-| Call depth | `with_max_rec(n)` | 32 | `Error::RecursionLimit` |
-| Memory, in bytes | `with_max_alloc(n)` | disabled (`Engine::DEFAULT_MAX_ALLOC` is 128 MiB) | `Error::AllocationLimit` |
-| Steps | `with_max_steps(n)` | disabled (`Engine::DEFAULT_MAX_STEPS` is ten million) | `Error::StepLimit` |
+| Call depth | `with_max_rec(n)` | 32 | `LimitError::Recursion` |
+| Memory, in bytes | `with_max_alloc(n)` | disabled (`Engine::DEFAULT_MAX_ALLOC` is 128 MiB) | `LimitError::Memory` |
+| Steps | `with_max_steps(n)` | disabled (`Engine::DEFAULT_MAX_STEPS` is ten million) | `LimitError::Steps` |
 
 ```rust
 let engine = Engine::new(None)
@@ -101,8 +131,10 @@ It forwards to the system allocator (or to any allocator, with `TrackingAllocato
 
 ### Allocation-free evaluation
 
-`engine.evalexpr_noalloc(&expr, &env)`, or an engine built with `with_allow_alloc(false)`, evaluates a parsed formula with allocations forbidden: the first operation that needs the heap fails with `Error::ForbiddenAllocation`.
+`engine.evalexpr_noalloc(&expr, &env)`, or an engine built with `with_allow_alloc(false)`, evaluates a parsed formula with allocations forbidden: the first operation that needs the heap fails with `LimitError::ForbiddenAllocation`.
 
 ## Serialization
 
-`Value` implements serde, and `Expr` converts to and from `ExprSerializer`, which does too. Closures serialize with their captured values, and built-ins by name; a deserialized built-in resolves its name among the engine globals when it is called.
+`Value` implements serde, and `Expr` converts to and from `ExprSerializer`, which does too. Closures serialize with their captured values, built-ins by name and owner type, and objects by type name and properties.
+
+Deserializing needs no engine: built-ins and objects come back unresolved. Evaluation restores them as it reads them, once per evaluation, with the engine's globals and registered types. `engine.restore_value`, `restore_expr` and `restore_env` restore everything up front, which suits formulas evaluated often and evaluation without allocations.

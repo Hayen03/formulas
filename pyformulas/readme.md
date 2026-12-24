@@ -63,7 +63,8 @@ engine.eval("round", scene)                # 2: `scene` is unchanged
 | --- | --- |
 | `Env(*parents, **vars)` | New scope. Each parent is an `Env` or a `dict`. |
 | `env.child(vars=None, **kwargs)` | New scope with `env` as its only parent. |
-| `env[name]`, `name in env` | Looks the name up through the parents. Missing names raise `KeyError`. |
+| `env[name]`, `name in env` | Looks the name up through the parents, as a formula reads it: `"x"`, `"geo::x"`, `"::x"`. Missing names raise `KeyError`. |
+| `Env.namespaced(path, *parents, **vars)` | New scope whose own variables are in the namespace `path`: `Env.namespaced("geo", origin=0)` is read as `geo::origin`. `""` is the root namespace, read as `x` and `::x`. |
 | `env[name] = value`, `env.update(vars=None, **kwargs)` | Sets variables in this scope only. |
 | `env.parents` | The list of parents. It can't change after creation, so cycles are impossible. |
 | `Env.builtins` | The built-in functions, as a read-only scope. Setting a variable in it raises `TypeError`. |
@@ -80,12 +81,14 @@ Engine(seed=None, *, globals=None, builtins=True, max_steps=None, max_mem=None, 
 | --- | --- |
 | `seed` | Seed for dice and other random functions. Engines with the same seed roll the same results. `None` seeds from the OS. |
 | `globals` | An `Env` or `dict` visible to every evaluation, searched after the evaluation's own `env`. |
-| `builtins` | Put the built-in functions behind `globals`. With `False`, only `globals` is available, so even `max` is unknown. |
+| `builtins` | Put the built-in functions behind `globals`. With `False`, only `globals` is available, so even `max` and `time::date` are unknown. |
 | `max_steps` | Maximum work per evaluation. One step is one expression node, one function call or one die rolled. |
 | `max_mem` | Maximum memory per evaluation, in bytes. |
 | `max_rec` | Maximum depth of nested function calls. The default is 32. |
 
 `globals` is copied when the engine is created: later changes to that `Env` aren't seen by the engine. To change globals, create a new engine, or pass the variables through `env` instead.
+
+`engine.add_global(path, value)` binds a global in a namespace, creating it if needed: after `engine.add_global("geo::origin", 0)`, formulas read `geo::origin`. The date and time functions live in the `time` namespace: `time::date(2026, 12, 24)`, `time::fmt(t, "%F %T")`.
 
 ### Resource limits
 
@@ -133,6 +136,38 @@ engine.eval("advantage(3, max(1, 7))")
 - An exception raised by the function ends the evaluation, and `eval` or `fmt` raises that same exception again: a `ZeroDivisionError` stays a `ZeroDivisionError`. On Python 3.11 and later, a note on the exception says where in the formula it happened. A formula's `try` catches it, with the kind `"Host"`.
 - Wrapped functions don't count against `max_steps` or `max_mem`.
 
+## Python classes
+
+To make a Python class a formula type, register it with `engine.register(cls, name=None)`. Formulas call it to construct instances, and its instances pass through formulas whole:
+
+```python
+from dataclasses import dataclass
+
+@dataclass(frozen=True)
+class Point:
+    x: int
+    y: int
+
+    def __add__(self, other):
+        return Point(self.x + other.x, self.y + other.y)
+
+    @classmethod
+    def origin(cls):
+        return cls(0, 0)
+
+engine = Engine()
+engine.register(Point)
+engine.eval("Point(1, 2) + Point.origin()")  # Point(x=1, y=2)
+```
+
+- `name` defaults to `cls.__name__`. It must be an identifier, and not a keyword or a built-in type name. A path puts the type in a namespace: `engine.register(Point, "geo::Point")` makes formulas call `geo::Point(1, 2)`.
+- Operators call the dunder methods: `+` calls `__add__`, then the other operand's `__radd__` when that returns `NotImplemented`. `x in obj` calls `__contains__`, `obj[i]` and slices call `__getitem__`, and `if obj` calls `__bool__`.
+- `obj.name` reads a public attribute; a method becomes a function. Attributes starting with `_` stay hidden from formulas. Public classmethods and staticmethods are members of the type: `Point.origin()`.
+- `int(obj)`, `str(obj)` and the other built-in types call the Python type of the same name.
+- Equality, dictionary keys and sorting use `__eq__`, `__hash__` and `__lt__`. Objects Python can't hash are compared by identity.
+- Every engine recognizes the instances of a registered class, but only the engines that registered it can construct them.
+- Instances run Python code, so they allocate even when `allow_alloc` is `False`.
+
 ## Errors
 
 Formula errors raise `FormulaError`, or one of its subclasses:
@@ -169,12 +204,16 @@ except FormulaError as error:
 | int (64-bit) | `int`. A Python `int` outside the 64-bit range raises `OverflowError`. |
 | float | `float` |
 | string | `str` |
+| character (`c'a'`) | `Char`, built from Python as `Char("a")` or `Char(97)`. It compares with strings as the string holding only it: `Char("a") == "a"`. A Python `str` always becomes a formula string. |
 | list | `list`. Tuples are also accepted and become lists. |
 | dictionary | `dict` |
 | function | `Function` |
 | type (`int`, `str`, ...) | `Type` |
+| object of a registered class | that object |
+| object of a Rust type | `Object` |
 
 - **Results are copies.** Changing a returned list or dict doesn't affect the engine.
 - **`Function`** values returned by a formula (`engine.eval("max")`) can't be called from Python, but they can be passed back into a formula: `engine.eval("f(1, 2)", f=f)`.
 - **`Type`** values compare equal to the matching `Type` constant (`Type.INT`, `Type.FLOAT`, `Type.STRING`, `Type.BOOL`, `Type.NULL`, `Type.LIST`, `Type.DICT`, `Type.FUNC`, `Type.TYPE`) and to the matching Python type: `engine.eval("int") == int` is `True`.
+- **Instances of a registered class** (see [Python classes](#python-classes)) come back as the same objects.
 - **Other Python objects** raise `TypeError: Unsupported type`.

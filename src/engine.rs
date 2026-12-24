@@ -1,11 +1,12 @@
-use std::borrow::Cow;
+use crate::{Constructor, Namespace, NamespaceId, PathDisplay, Resolver, err::{ArithmeticError, LimitError, LookupError, RegistryError}, is_identifier, obj::Methods};
+use std::{borrow::Cow, collections::HashMap};
 use indexmap::IndexMap;
 use rand::{SeedableRng, RngExt};
 use rand_chacha::ChaCha8Rng;
 use smallvec::SmallVec;
 use std::sync::Arc;
 
-use crate::{builtins::GLOBAL_ENV, env::{BindingOrigin, BindingPattern, Env, format_patterns}, err::{ArgumentCount, Error, Result, ResultContext, bail}, expr::{Comprehension, Expr, Index}, func::{Closure, UserFunction, Function}, parser::{BinaryOperator, Parser, Tokenizer, UnaryOperator}, utils::{FmtPiece, comprehension_rows, evaluate_binary, fmt_pieces, full_formula, fully_wrapped_formula, slice_value, strip_formula_dollars, text_size_bound}, values::{Key, Type, Value, diagnostic_expression}};
+use crate::{BuiltinFn, builtins::GLOBAL_ENV, env::{BindingPattern, Env, format_patterns}, err::{ArgumentCount, Error, Result, ResultContext, bail}, expr::{Comprehension, Expr, Index}, func::{Closure, Function, UserFunction}, obj::{RegisteredObjType, TypeObj}, parser::{BinaryOperator, Parser, Tokenizer, UnaryOperator}, utils::{FmtPiece, comprehension_rows, evaluate_binary, fmt_pieces, full_formula, fully_wrapped_formula, strip_formula_dollars, text_size_bound}, values::{Dict, Key, List, Type, Value, diagnostic_arguments, diagnostic_expression}, restore::RestoreCache};
 
 /// Number of arguments a call holds on the stack, receiver included. A call with more
 /// arguments allocates, so it fails when allocations are forbidden.
@@ -14,15 +15,14 @@ pub const INLINE_ARGUMENTS: usize = 8;
 /// The evaluated arguments of one call. Held on the Rust stack up to [`INLINE_ARGUMENTS`].
 type Arguments = SmallVec<[Value; INLINE_ARGUMENTS]>;
 
-
 /// One entry of the engine's call stack. Cheap to create: a user function's name, such as
 /// `fn(a, b)`, is only formatted when an error displays it.
 #[derive(Clone, Debug)]
 pub(crate) enum CallName {
     /// A builtin or registered function.
-    Named(Arc<str>),
-    /// A type used as a conversion function, such as `int`.
-    Static(&'static str),
+    Named { namespace: Namespace, name: Arc<str>, ty: Option<Type> },
+    /// A registered type's constructor, or a callable object, by type path.
+    Type(Namespace),
     /// A user-defined function, named after its parameters.
     User(Option<Arc<[BindingPattern]>>),
 }
@@ -30,8 +30,8 @@ pub(crate) enum CallName {
 impl std::fmt::Display for CallName {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Named(name) => f.write_str(name),
-            Self::Static(name) => f.write_str(name),
+            Self::Named { namespace, name, ty } => crate::func::write_builtin_name(f, namespace, ty.as_ref(), name),
+            Self::Type(path) => write!(f, "{}", PathDisplay(path)),
             Self::User(parameters) => write!(
                 f,
                 "fn({})",
@@ -79,6 +79,12 @@ pub struct Engine {
     scope_depth: usize,
     /// Whether evaluation may allocate. See [`Engine::with_allow_alloc`].
     pub(crate) allow_alloc: bool,
+    /// Registry of object types, by namespace then by name.
+    /// Hold the (unique) path of the type as well as its constructor and resolver functions, and method registries.
+    pub(crate) obj_registry: HashMap<Namespace, HashMap<Arc<str>, RegisteredObjType>>,
+    /// Globals of the namespaces other than the root, by namespace then by name. The root's
+    /// globals are `globals`.
+    namespaces: HashMap<Namespace, IndexMap<Arc<str>, Value>>,
 }
 
 impl Engine {
@@ -104,7 +110,7 @@ impl Engine {
         };
         Self {
             rng,
-            globals: GLOBAL_ENV.clone().into_engine_globals(),
+            globals: GLOBAL_ENV.clone().into_engine_globals().0,
             call_stack: Vec::with_capacity(Self::DEFAULT_MAX_REC),
             max_rec: Self::DEFAULT_MAX_REC,
             capture_ignore: Arc::new([]),
@@ -115,11 +121,16 @@ impl Engine {
             steps: 0,
             scope_depth: 0,
             allow_alloc: true,
+            obj_registry: HashMap::new(),
+            namespaces: crate::builtins::GLOBAL_NAMESPACES.clone(),
         }
     }
 
-    /// Replaces the engine globals with a snapshot of every binding visible from `globals`,
-    /// parents included.
+    /// Replaces the engine globals of the root namespace with a snapshot of every binding
+    /// visible from `globals`, parents included, that plain names read: free ones and those of
+    /// the root namespace. The bindings of other namespaces are added to the engine's
+    /// namespaces, as [`add_global`](Self::add_global) adds them; the namespaces already there
+    /// are kept.
     ///
     /// Closures look globals up when they run, and leave them uncaptured. To keep the built-ins, give `globals` the parent
     /// [`GLOBAL_ENV`](crate::GLOBAL_ENV):
@@ -132,16 +143,33 @@ impl Engine {
     /// # Ok::<(), formulas::Error>(())
     /// ```
     pub fn with_globals(
-        self,
+        mut self,
         globals: Env<'static>,
     ) -> Self {
-        Self {
-            globals: globals.into_engine_globals(),
-            ..self
+        let (root, namespaced) = globals.into_engine_globals();
+        self.globals = root;
+        for (namespace, bindings) in namespaced {
+            for (name, value) in bindings {
+                self.insert_namespaced(namespace.clone(), name, value);
+            }
         }
+        self
+    }
+    /// Removes every global outside the root namespace, the built-in `time` functions included.
+    /// Custom types stay registered. With [`with_globals`](Self::with_globals) and no
+    /// [`GLOBAL_ENV`](crate::GLOBAL_ENV) parent, it gives an engine without any built-in:
+    ///
+    /// ```
+    /// # use formulas::{Engine, Env};
+    /// let mut engine = Engine::new(None).without_namespaces().with_globals(Env::new());
+    /// assert!(engine.evaluate("time::year(0)", &Env::new()).is_err());
+    /// ```
+    pub fn without_namespaces(mut self) -> Self {
+        self.namespaces.clear();
+        self
     }
     /// Sets the maximum depth of nested function calls, shared by built-in and user-defined
-    /// functions. Past it, a call fails with [`Error::RecursionLimit`]. The default is
+    /// functions. Past it, a call fails with [`LimitError::Recursion`](crate::LimitError::Recursion). The default is
     /// [`DEFAULT_MAX_REC`](Self::DEFAULT_MAX_REC).
     pub fn with_max_rec(mut self, max_rec: usize) -> Self {
         self.max_rec = max_rec;
@@ -155,11 +183,143 @@ impl Engine {
     /// Sets whether evaluation may allocate. The default is `true`.
     ///
     /// With `false`, [`evaluate`](Self::evaluate) fails, since parsing allocates, and
-    /// [`evalexpr`](Self::evalexpr) fails with [`Error::ForbiddenAllocation`] at the first
+    /// [`evalexpr`](Self::evalexpr) fails with [`LimitError::ForbiddenAllocation`](crate::LimitError::ForbiddenAllocation) at the first
     /// operation that needs the heap. See also [`evalexpr_noalloc`](Self::evalexpr_noalloc).
     pub fn with_allow_alloc(mut self, allow_alloc: bool) -> Self {
         self.allow_alloc = allow_alloc;
         self
+    }
+
+    /// Registers the object type `T`, for engine building: formulas can then call its path
+    /// (`T::NAME`, after `T::NAMESPACE`) to construct objects, and serialized objects of the
+    /// type restore. Returns `Err(self)`, unchanged, when [`add_type`](Self::add_type) refuses
+    /// the type.
+    pub fn register<T: TypeObj>(mut self) -> std::result::Result<Self, Self> {
+        match self.add_type::<T>() {
+            Ok(()) => Ok(self),
+            Err(_) => Err(self),
+        }
+    }
+
+    /// Registers an object type at runtime, with the given path (its namespace, then its name), constructor, resolver, methods, and static methods.
+    pub fn register_runtime(mut self, path: Namespace, constructor: Constructor, resolver: Resolver, methods: Methods, static_methods: Methods) -> std::result::Result<Self, Self> {
+        if self.registered_type(&path).is_some() {
+            return Err(self);
+        }
+        if crate::obj::check_type_path(&path).is_err() {
+            return Err(self);
+        }
+        let entry = RegisteredObjType {
+            path,
+            constructor,
+            resolver,
+            methods,
+            static_methods,
+        };
+        self.insert_type(entry);
+        Ok(self)
+    }
+
+    /// Registers the object type `T`: see [`register`](Self::register).
+    ///
+    /// # Errors
+    ///
+    /// [`RegistryError::ReservedName`] when `T::NAME` or a segment of `T::NAMESPACE` is not an
+    /// identifier ([`is_identifier`](crate::is_identifier)), or is `args`.
+    /// [`RegistryError::DuplicateType`] when a type with that path is registered already.
+    pub fn add_type<T: TypeObj>(&mut self) -> std::result::Result<(), RegistryError> {
+        let entry = RegisteredObjType::new::<T>();
+        crate::obj::check_type_path(&entry.path)?;
+        if self.registered_type(&entry.path).is_some() {
+            return Err(RegistryError::DuplicateType(entry.path));
+        }
+        self.insert_type(entry);
+        Ok(())
+    }
+
+    /// Returns `true` when a type is registered under `path`, written as in formulas:
+    /// `"Point"`, `"geo::Point"`.
+    pub fn has_type(&self, path: &str) -> bool {
+        crate::parse_path(path).is_some_and(|path| self.registered_type(&path).is_some())
+    }
+
+    /// Returns the type registered under `path`.
+    pub(crate) fn registered_type(&self, path: &[NamespaceId]) -> Option<&RegisteredObjType> {
+        let (name, namespace) = path.split_last()?;
+        self.obj_registry.get(namespace)?.get(name)
+    }
+
+    /// Adds a registered type to its namespace.
+    fn insert_type(&mut self, entry: RegisteredObjType) {
+        let (name, namespace) = entry.path.split_last().expect("a type path ends with the type's name");
+        let (name, namespace) = (name.clone(), Namespace::from(namespace));
+        self.obj_registry.entry(namespace).or_default().insert(name, entry);
+    }
+
+    /// Binds `value` to `name` in `namespace`, outermost segment first, for engine building.
+    /// Returns `Err(self)`, unchanged, when [`add_global`](Self::add_global) refuses it.
+    pub fn with_global(mut self, namespace: &[&str], name: &str, value: Value) -> std::result::Result<Self, Self> {
+        match self.add_global(namespace, name, value) {
+            Ok(()) => Ok(self),
+            Err(_) => Err(self),
+        }
+    }
+
+    /// Binds `value` to `name` in `namespace`, outermost segment first, creating the
+    /// namespace if needed and replacing a global of the same name. The root namespace, `&[]`,
+    /// holds the built-ins. Formulas read the global as `namespace::name`.
+    ///
+    /// A built-in that belongs to no namespace and no type, such as one made with
+    /// [`Value::func`], is given `namespace`, so that it serializes under it.
+    ///
+    /// # Errors
+    ///
+    /// [`RegistryError::ReservedName`] when `name` or a segment of `namespace` is not an
+    /// identifier ([`is_identifier`](crate::is_identifier)).
+    pub fn add_global(&mut self, namespace: &[&str], name: &str, value: Value) -> std::result::Result<(), RegistryError> {
+        for segment in namespace.iter().chain(std::iter::once(&name)) {
+            if !is_identifier(segment) {
+                return Err(RegistryError::ReservedName((*segment).into()));
+            }
+        }
+        if namespace.is_empty() {
+            self.globals.insert(name, value).map_err(|error| RegistryError::ReservedName(error.name))?;
+            return Ok(());
+        }
+        self.insert_namespaced(crate::namespace::from_static(namespace), name.into(), value);
+        Ok(())
+    }
+
+    /// Binds `value` to `name` in `namespace`, which is not the root, giving a built-in that
+    /// belongs to no namespace and no type `namespace`.
+    fn insert_namespaced(&mut self, namespace: Namespace, name: Arc<str>, value: Value) {
+        let tagged = match &value {
+            Value::Func(function) => match function.as_ref() {
+                Function::Builtin { namespace: home, name, ty: None, func } if home.is_empty() => Some(Value::Func(Arc::new(Function::Builtin {
+                    namespace: namespace.clone(),
+                    name: name.clone(),
+                    ty: None,
+                    func: func.clone(),
+                }))),
+                _ => None,
+            },
+            _ => None,
+        };
+        let value = tagged.unwrap_or(value);
+        self.namespaces.entry(namespace).or_default().insert(name, value);
+    }
+
+    /// Returns the global `name` of `namespace`, outermost segment first.
+    pub fn global(&self, namespace: &[NamespaceId], name: &str) -> Option<&Value> {
+        if namespace.is_empty() {
+            self.globals.get(name)
+        } else {
+            self.namespaces.get(namespace)?.get(name)
+        }
+    }
+
+    pub fn allow_allocations(&self) -> bool {
+        self.allow_alloc
     }
 
     /// Returns the engine's random number generator, for host built-ins that draw from the
@@ -181,7 +341,7 @@ impl Engine {
     /// Every operation whose result can outgrow its inputs (literals, comprehensions, `range`,
     /// `genlist`, concatenation, repetition, conversion to text, ...) computes the size of what
     /// it is about to build and checks it against the limit *before* allocating. Past the
-    /// limit, it fails with [`Error::AllocationLimit`].
+    /// limit, it fails with [`LimitError::Memory`](crate::LimitError::Memory).
     ///
     /// How memory is counted depends on the host:
     ///
@@ -192,7 +352,7 @@ impl Engine {
     ///   ignored. This also roughly bounds the total work of an evaluation.
     ///
     /// Collections are always reserved with `try_reserve`, so with or without the limit, a
-    /// request the system refuses fails with [`Error::AllocationFailed`]. The limit is still
+    /// request the system refuses fails with [`LimitError::AllocationFailed`](crate::LimitError::AllocationFailed). The limit is still
     /// needed on systems that overcommit memory and accept requests they cannot honour.
     ///
     /// The budget resets at the start of each outermost [`evaluate`](Self::evaluate),
@@ -232,7 +392,7 @@ impl Engine {
     /// branches at every level, or a fold that keeps replacing one value with another. Each
     /// expression node evaluated costs one step, each function entered costs one, and a
     /// built-in that loops (such as rolling dice) costs one per iteration. Past the limit,
-    /// evaluation fails with [`Error::StepLimit`].
+    /// evaluation fails with [`LimitError::Steps`](crate::LimitError::Steps).
     ///
     /// The count resets at the start of each outermost evaluation.
     ///
@@ -254,7 +414,7 @@ impl Engine {
 
     /// Runs `operation` as part of the current evaluation, or as a new top-level evaluation
     /// with fresh budgets when none is running.
-    fn scoped<T>(&mut self, operation: impl FnOnce(&mut Self) -> T) -> T {
+    pub(crate) fn scoped<T>(&mut self, operation: impl FnOnce(&mut Self) -> T) -> T {
         if self.scope_depth == 0 {
             self.alloc_used = 0;
             self.steps = 0;
@@ -283,15 +443,15 @@ impl Engine {
     ///
     /// # Errors
     ///
-    /// [`Error::AllocationLimit`] when the allocation would exceed the limit; nothing is
+    /// [`LimitError::Memory`](crate::LimitError::Memory) when the allocation would exceed the limit; nothing is
     /// charged then.
-    pub fn charge_alloc(&mut self, bytes: usize) -> Result<()> {
+    pub fn charge_alloc(&mut self, bytes: usize) -> std::result::Result<(), LimitError> {
         let Some(limit) = self.max_alloc else {
             return Ok(());
         };
         let used = self.allocated();
         if used.checked_add(bytes).is_none_or(|total| total > limit) {
-            return Err(Error::AllocationLimit { requested: bytes, used, limit });
+            return Err(LimitError::Memory { requested: bytes, used, limit });
         }
         // In live mode the allocation itself will raise the measured usage once it
         // happens, so there is nothing to record. In cumulative mode the charge *is*
@@ -310,18 +470,18 @@ impl Engine {
     ///
     /// # Errors
     ///
-    /// [`Error::StepLimit`] once the evaluation has taken more steps than allowed.
-    pub fn charge_steps(&mut self, count: u64) -> Result<()> {
+    /// [`LimitError::Steps`](crate::LimitError::Steps) once the evaluation has taken more steps than allowed.
+    pub fn charge_steps(&mut self, count: u64) -> std::result::Result<(), LimitError> {
         self.steps = self.steps.saturating_add(count);
         match self.max_steps {
-            Some(limit) if self.steps > limit => Err(Error::StepLimit { limit }),
+            Some(limit) if self.steps > limit => Err(LimitError::Steps { limit }),
             _ => Ok(()),
         }
     }
 
     /// Charges `count` values of type `T` against the memory limit, like
     /// [`charge_alloc`](Self::charge_alloc).
-    pub fn charge_items<T>(&mut self, count: usize) -> Result<()> {
+    pub fn charge_items<T>(&mut self, count: usize) -> std::result::Result<(), LimitError> {
         // An overflowing size can never fit, so treat it as "everything".
         let bytes = count.saturating_mul(size_of::<T>().max(1));
         self.charge_alloc(bytes)
@@ -332,15 +492,15 @@ impl Engine {
     ///
     /// # Errors
     ///
-    /// [`Error::AllocationLimit`] past the limit, or [`Error::AllocationFailed`] when the system
+    /// [`LimitError::Memory`](crate::LimitError::Memory) past the limit, or [`LimitError::AllocationFailed`](crate::LimitError::AllocationFailed) when the system
     /// allocator refuses the reservation, which can happen with the limit disabled too.
-    pub fn try_vec<T>(&mut self, capacity: usize) -> Result<Vec<T>> {
+    pub fn try_vec<T>(&mut self, capacity: usize) -> std::result::Result<Vec<T>, LimitError> {
         if !self.allow_alloc {
-            return Err(Error::ForbiddenAllocation(Some("Attempted to allocate a vector when allocations are not allowed")));
+            return Err(LimitError::ForbiddenAllocation(Some("Attempted to allocate a vector when allocations are not allowed")));
         }
         self.charge_items::<T>(capacity)?;
         let mut values = Vec::new();
-        values.try_reserve_exact(capacity).map_err(|_| Error::AllocationFailed {
+        values.try_reserve_exact(capacity).map_err(|_| LimitError::AllocationFailed {
             requested: capacity.saturating_mul(size_of::<T>()),
         })?;
         Ok(values)
@@ -348,27 +508,27 @@ impl Engine {
 
     /// Returns an empty string with room for `capacity` bytes, charged against the memory
     /// limit. Fails like [`try_vec`](Self::try_vec).
-    pub fn try_string(&mut self, capacity: usize) -> Result<String> {
+    pub fn try_string(&mut self, capacity: usize) -> std::result::Result<String, LimitError> {
         if !self.allow_alloc {
-            return Err(Error::ForbiddenAllocation(Some("Attempted to allocate a string when allocations are not allowed")));
+            return Err(LimitError::ForbiddenAllocation(Some("Attempted to allocate a string when allocations are not allowed")));
         }
         self.charge_alloc(capacity)?;
         let mut text = String::new();
         text.try_reserve_exact(capacity)
-            .map_err(|_| Error::AllocationFailed { requested: capacity })?;
+            .map_err(|_| LimitError::AllocationFailed { requested: capacity })?;
         Ok(text)
     }
 
     /// Returns an empty dictionary with room for `capacity` entries, charged against the
     /// memory limit. Fails like [`try_vec`](Self::try_vec).
-    pub fn try_map(&mut self, capacity: usize) -> Result<IndexMap<Key, Value>> {
+    pub fn try_map(&mut self, capacity: usize) -> std::result::Result<IndexMap<Key, Value>, LimitError> {
         if !self.allow_alloc {
-            return Err(Error::ForbiddenAllocation(Some("Attempted to allocate a map when allocations are not allowed")));
+            return Err(LimitError::ForbiddenAllocation(Some("Attempted to allocate a map when allocations are not allowed")));
         }
         // IndexMap stores each entry with its hash, hence the extra u64.
         self.charge_items::<(Key, Value, u64)>(capacity)?;
         let mut map = IndexMap::new();
-        map.try_reserve_exact(capacity).map_err(|_| Error::AllocationFailed {
+        map.try_reserve_exact(capacity).map_err(|_| LimitError::AllocationFailed {
             requested: capacity.saturating_mul(size_of::<(Key, Value, u64)>()),
         })?;
         Ok(map)
@@ -376,12 +536,12 @@ impl Engine {
 
     /// Charges one more element of a growing vector against the memory limit, then reserves
     /// room for it. Fails like [`try_vec`](Self::try_vec).
-    pub fn grow<T>(&mut self, values: &mut Vec<T>) -> Result<()> {
+    pub fn grow<T>(&mut self, values: &mut Vec<T>) -> std::result::Result<(), LimitError> {
         if !self.allow_alloc {
-            return Err(Error::ForbiddenAllocation(Some("Attempted to grow a vector when allocations are not allowed")));
+            return Err(LimitError::ForbiddenAllocation(Some("Attempted to grow a vector when allocations are not allowed")));
         }
         self.charge_items::<T>(1)?;
-        values.try_reserve(1).map_err(|_| Error::AllocationFailed {
+        values.try_reserve(1).map_err(|_| LimitError::AllocationFailed {
             requested: values.len().saturating_add(1).saturating_mul(size_of::<T>()),
         })
     }
@@ -393,7 +553,7 @@ impl Engine {
     /// stops as soon as the estimate exceeds what is left under the limit, so its work is
     /// bounded by the text it guards against. With the limit disabled, the walk is bounded by
     /// the largest string Rust can allocate.
-    pub fn charge_text(&mut self, value: &Value) -> Result<usize> {
+    pub fn charge_text(&mut self, value: &Value) -> std::result::Result<usize, LimitError> {
         let remaining = match self.max_alloc {
             Some(limit) => limit.saturating_sub(self.allocated()),
             None => isize::MAX as usize,
@@ -448,10 +608,10 @@ impl Engine {
             } else {
                 String::new()
             };
-            return Err(Error::RecursionLimit {
+            return Err(Error::Limit(LimitError::Recursion {
                 limit: self.max_rec,
                 call_chain,
-            });
+            }));
         }
 
         self.call_stack.push(name);
@@ -478,11 +638,11 @@ impl Engine {
     /// # Errors
     ///
     /// Any lexical, syntax or evaluation error, wrapped in context naming the formula.
-    /// [`Error::ForbiddenAllocation`] when the engine forbids allocations, since parsing
+    /// [`LimitError::ForbiddenAllocation`](crate::LimitError::ForbiddenAllocation) when the engine forbids allocations, since parsing
     /// allocates.
     pub fn evaluate(&mut self, expression: &str, env: &Env) -> Result<Value> {
         if !self.allow_alloc {
-            return Err(Error::ForbiddenAllocation(Some("Attempted to compile a formula when allocations are not allowed")));
+            return Err(Error::Limit(LimitError::ForbiddenAllocation(Some("Attempted to compile a formula when allocations are not allowed"))));
         }
         self.scoped(|engine| engine.evaluate_inner(expression, env))
     }
@@ -503,8 +663,9 @@ impl Engine {
         
         let globals = self.globals.clone();
         let env = env.clone().with_parent(&globals);
+        let cache = &mut RestoreCache::default();
         self
-            .evaluate_ast(&ast, &env)
+            .evaluate_ast(&ast, &env, cache)
             .with_context(|| format!("Error in formula '{expression}'"))
     }
     /// Resolves a host value that may hold a formula.
@@ -567,7 +728,7 @@ impl Engine {
     /// Propagates evaluation errors.
     pub fn resolve_bool(&mut self, value: &Value, env: &Env) -> Result<bool> {
         let resolved = self.resolve(value, env)?;
-        Ok(resolved.truthy())
+        resolved.truthy()
     }
     /// Expands the substitutions in `text`:
     ///
@@ -598,6 +759,7 @@ impl Engine {
         let env = &env.clone().with_parent(&globals);
         let mut output: Option<String> = None;
         let mut position = 0;
+        let mut restored = RestoreCache::default();
 
         for piece in fmt_pieces(&text) {
             let start = position;
@@ -627,8 +789,14 @@ impl Engine {
                     }
                     if let Some(value_type) = Type::from_name(name) {
                         Some(Cow::Owned(value_type.to_string()))
+                    } else if let Some(value) = env.get(name) {
+                        let value = self.restore_cached(value, &mut restored)?;
+                        Some(Cow::Owned(value.display_raw()))
                     } else {
-                        env.get(name).map(|value| Cow::Owned(value.display_raw()))
+                        self.obj_registry
+                            .get(&[][..])
+                            .and_then(|types| types.get(name))
+                            .map(|registered| Cow::Owned(registered.name().to_string()))
                     }
                 }
             };
@@ -641,9 +809,9 @@ impl Engine {
                         Some(output) => output,
                         None => output.insert(text[..start].to_owned()),
                     };
-                    output.try_reserve(replacement.len()).map_err(|_| Error::AllocationFailed {
+                    output.try_reserve(replacement.len()).map_err(|_| Error::Limit(LimitError::AllocationFailed {
                         requested: output.len().saturating_add(replacement.len()),
-                    })?;
+                    }))?;
                     output.push_str(&replacement);
                 }
             }
@@ -717,7 +885,17 @@ impl Engine {
     ///
     /// Propagates errors from the call.
     pub fn resolve_formula_bool(&mut self, value: &Value, env: &Env) -> Result<bool> {
-        Ok(self.resolve_formula(value, env)?.truthy())
+        self.resolve_formula(value, env)?.truthy()
+    }
+
+    /// Returns the binding of `name` visible from `env`, unless it is one of the engine
+    /// globals. The globals enter every lookup chain by reference, so a binding is a global
+    /// exactly when it is stored at the global's address: a local binding is told apart even
+    /// when its value equals a global's.
+    fn local_binding<'e>(&self, env: &'e Env, name: &str) -> Option<&'e Value> {
+        let value = env.get(name)?;
+        let global = self.globals.get(name).is_some_and(|global| std::ptr::eq(global, value));
+        (!global).then_some(value)
     }
 
     /// Creates a closure that copies the local values its body references.
@@ -728,19 +906,13 @@ impl Engine {
     fn close_function(&self, function: &UserFunction, env: &Env) -> Closure {
         let mut captures = IndexMap::new();
         for name in function.free_variables() {
-            let Some((value, origin)) = env.get_binding(name.as_ref()) else {
-                // An unresolved free name may be supplied dynamically by the call environment.
-                continue;
-            };
             if self.capture_ignore.contains(&name) {
                 // Skip capturing this variable as it is in the ignore list.
                 continue;
             }
-            match origin {
-                BindingOrigin::EngineGlobal => {}
-                BindingOrigin::Local => {
-                    captures.insert(name, value.clone());
-                }
+            // A free name bound nowhere may be supplied dynamically by the call environment.
+            if let Some(value) = self.local_binding(env, &name) {
+                captures.insert(name, value.clone());
             }
         }
         Closure {
@@ -749,111 +921,162 @@ impl Engine {
         }
     }
 
+    /// Reads the variable `name`: from `env`, then the engine globals, then the registered
+    /// object types and the built-in types. The value is restored if it needs to be: this is
+    /// where values from the host's environments enter an evaluation.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::UnknownVariable`] when no binding or type has that name.
+    fn lookup(&mut self, name: &Arc<str>, env: &Env, cache: &mut RestoreCache) -> Result<Value> {
+        if let Some(value) = env.get(name) {
+            return self.restore_cached(value, cache);
+        }
+        if let Some(value) = self.globals.get(name) {
+            let value = value.clone();
+            return self.restore_cached(&value, cache);
+        }
+        if let Some(registered) = self.registered_type(std::slice::from_ref(name)) {
+            return Ok(Value::Type(Type::Obj(registered.path.clone())));
+        }
+        if let Some(value_type) = Type::from_name(name) {
+            return Ok(Value::Type(value_type));
+        }
+        Err(Error::Lookup(LookupError::UnknownVariable {
+            name: name.clone(),
+            // Listing the visible names allocates: leave them out when that is forbidden.
+            available: if self.allow_alloc { env.visible_names_for_error() } else { String::new() },
+        }))
+    }
+
+    /// Reads a path: `a::b`, or `::a` and `::a::b` when `rooted`. The last segment names a
+    /// binding, global or type of the namespace the other segments name: first the bindings
+    /// of `env` in exactly that namespace, then the engine's globals, then its types. A path
+    /// without namespace segments reads the root namespace, skipping free bindings. The value
+    /// is restored if it needs to be.
+    ///
+    /// # Errors
+    ///
+    /// [`LookupError::ShadowedNamespace`] when the path is not rooted and its first segment is
+    /// a free binding, and [`LookupError::UnknownPath`] when nothing has the path.
+    fn lookup_path(&mut self, path: &Namespace, rooted: bool, env: &Env, cache: &mut RestoreCache) -> Result<Value> {
+        let (name, namespace) = path.split_last().expect("a path has at least one segment");
+        if !rooted && env.get_scoped(&path[0]).is_some_and(|(_, free)| free) {
+            return Err(Error::Lookup(LookupError::ShadowedNamespace { path: path.clone() }));
+        }
+        if let Some(value) = env.get_path(namespace, name) {
+            return self.restore_cached(value, cache);
+        }
+        if let Some(value) = self.global(namespace, name) {
+            let value = value.clone();
+            return self.restore_cached(&value, cache);
+        }
+        if let Some(registered) = self.registered_type(path) {
+            return Ok(Value::Type(Type::Obj(registered.path.clone())));
+        }
+        if namespace.is_empty() && let Some(value_type) = Type::from_name(name) {
+            return Ok(Value::Type(value_type));
+        }
+        Err(Error::Lookup(LookupError::UnknownPath { path: path.clone(), rooted }))
+    }
+
     /// Evaluates one parsed expression against the supplied environment.
-    fn evaluate_ast(&mut self, expression: &Expr, env: &Env) -> Result<Value> {
+    fn evaluate_ast(&mut self, expression: &Expr, env: &Env, cache: &mut RestoreCache) -> Result<Value> {
         // Every node visited is one step. All formula code goes through here, so loops,
         // comprehensions and recursion are all bounded by the step limit.
         self.charge_steps(1)?;
         match expression {
-            Expr::Literal(value) => Ok(value.clone()),
+            Expr::Literal(value) => self.restore_cached(value, cache),
             Expr::Variable(jkr) if jkr.as_ref() == "_" => Err(Error::InvalidJoker),
-            Expr::Variable(name) if Type::from_name(name).is_some() => {
-                Ok(Value::Type(Type::from_name(name).unwrap()))
-            }
-            Expr::Variable(name) => env
-                .get(name)
-                .cloned()
-                .ok_or_else(|| {
-                    Error::UnknownVariable {
-                        name: name.clone(),
-                        // Listing the visible names allocates: leave them out when forbidden.
-                        available: if crate::err::alloc_forbidden() {
-                            String::new()
-                        } else {
-                            env.visible_names_for_error()
-                        },
-                    }
-                }),
-            Expr::Let { bindings, body } => self.eval_let(bindings, body, env),
-            Expr::Array(values) => {
+            Expr::Variable(name) => self.lookup(name, env, cache),
+            Expr::Path { path, rooted } => self.lookup_path(path, *rooted, env, cache),
+            Expr::Let { bindings, body } => self.eval_let(bindings, body, env, cache),
+            Expr::List(values) => {
                 if !self.allow_alloc {
-                    return Err(Error::ForbiddenAllocation(Some("Attempted to use array when allocations are not allowed")));
+                    return Err(Error::Limit(LimitError::ForbiddenAllocation(Some("Attempted to use array when allocations are not allowed"))));
                 }
                 let mut array = self.try_vec(values.len())?;
                 for (index, value) in values.iter().enumerate() {
                     array.push(
-                        self.evaluate_ast(value, env)
+                        self.evaluate_ast(value, env, cache)
                             .with_context(|| format!("Evaluating list element {index}"))?,
                     );
                 }
-                Ok(Value::List(array.into()))
+                Ok(Value::list(array.into()))
             }
-            Expr::Object(entries) => {
+            Expr::Dict(entries) => {
                 if !self.allow_alloc {
-                    return Err(Error::ForbiddenAllocation(Some("Attempted to use object when allocations are not allowed")));
+                    return Err(Error::Limit(LimitError::ForbiddenAllocation(Some("Attempted to use object when allocations are not allowed"))));
                 }
                 let mut values = self.try_map(entries.len())?;
                 for (index, (key, value)) in entries.iter().enumerate() {
                     let key = self
-                        .evaluate_ast(key, env)
+                        .evaluate_ast(key, env, cache)
                         .with_context(|| format!("Evaluating dictionary key {index}"))?;
                     let resolved = self
-                        .evaluate_ast(value, env)
+                        .evaluate_ast(value, env, cache)
                         .with_context(|| format!("Evaluating the value associated with key `{key}`"))?;
                     values.insert(Key(key), resolved);
                 }
-                Ok(Value::Dict(Arc::from(values)))
+                Ok(Value::dict(Dict::from(values)))
             }
             Expr::ListComprehension {
                 value,
                 comprehension,
             } => {
                 if !self.allow_alloc {
-                    return Err(Error::ForbiddenAllocation(Some("Attempted to use list comprehension when allocations are not allowed")));
+                    return Err(Error::Limit(LimitError::ForbiddenAllocation(Some("Attempted to use list comprehension when allocations are not allowed"))));
                 }
-                let bindings = self.comprehension_bindings(comprehension, env)?;
+                let bindings = self.comprehension_bindings(comprehension, env, cache)?;
                 let mut values = Vec::new();
                 for local_env in bindings {
                     if let Some(filter) = &comprehension.filter {
-                        if !self.evaluate_ast(filter, &local_env)?.truthy() {
+                        if !self.evaluate_ast(filter, &local_env, cache)?.truthy()? {
                             continue;
                         }
                     }
-                    let value = self.evaluate_ast(value, &local_env)?;
+                    let value = self.evaluate_ast(value, &local_env, cache)?;
                     self.grow(&mut values)?;
                     values.push(value);
                 }
-                Ok(Value::List(Arc::from(values)))
+                Ok(Value::list(List::from(values)))
             }
-            Expr::ObjectComprehension {
+            Expr::DictComprehension {
                 key,
                 value,
                 comprehension,
             } => {
                 if !self.allow_alloc {
-                    return Err(Error::ForbiddenAllocation(Some("Attempted to use object comprehension when allocations are not allowed")));
+                    return Err(Error::Limit(LimitError::ForbiddenAllocation(Some("Attempted to use object comprehension when allocations are not allowed"))));
                 }
-                let bindings = self.comprehension_bindings(comprehension, env)?;
+                let bindings = self.comprehension_bindings(comprehension, env, cache)?;
                 let mut values = IndexMap::new();
                 for local_env in bindings {
                     if let Some(filter) = &comprehension.filter {
-                        if !self.evaluate_ast(filter, &local_env)?.truthy() {
+                        if !self.evaluate_ast(filter, &local_env, cache)?.truthy()? {
                             continue;
                         }
                     }
-                    let resolved_key = Key(self.evaluate_ast(key, &local_env)?);
-                    let resolved = self.evaluate_ast(value, &local_env)?;
+                    let resolved_key = Key(self.evaluate_ast(key, &local_env, cache)?);
+                    let resolved = self.evaluate_ast(value, &local_env, cache)?;
                     self.charge_items::<(Key, Value, u64)>(1)?;
-                    values.try_reserve(1).map_err(|_| Error::AllocationFailed {
+                    values.try_reserve(1).map_err(|_| Error::Limit(LimitError::AllocationFailed {
                         requested: values.len().saturating_add(1)
                             .saturating_mul(size_of::<(Key, Value, u64)>()),
-                    })?;
+                    }))?;
                     values.insert(resolved_key, resolved);
                 }
-                Ok(Value::Dict(Arc::from(values)))
+                Ok(Value::dict(Dict::from(values)))
             }
             Expr::Unary(operator, value) => {
-                let value = self.evaluate_ast(value, env)?;
+                let value = self.evaluate_ast(value, env, cache)?;
+                if let Value::Obj(obj) = &value {
+                    // `not` reads the object's truthiness; the other operators are its own.
+                    return match operator {
+                        UnaryOperator::Not => Ok(Value::Bool(!obj.truthy()?)),
+                        _ => obj.try_unary_checked(*operator, self),
+                    };
+                }
                 match operator {
                     UnaryOperator::Positive => match value {
                         Value::Int(_) | Value::Float(_) => Ok(value),
@@ -863,14 +1086,14 @@ impl Engine {
                         ),
                     },
                     UnaryOperator::Negative => match value {
-                        Value::Int(value) => Ok(Value::Int(value.checked_neg().ok_or_else(|| Error::Overflow("Overflow in integer negation".into()))?)),
+                        Value::Int(value) => Ok(Value::Int(value.checked_neg().ok_or_else(|| Error::Arithmetic(ArithmeticError::Overflow("Overflow in integer negation".into())))?)),
                         Value::Float(value) => Ok(Value::Float(-value)),
                         other => bail!(Type,
                             "Cannot apply unary operator - to {}: a number is required",
                             other.diagnostic()
                         ),
                     },
-                    UnaryOperator::Not => Ok(Value::Bool(!value.truthy())),
+                    UnaryOperator::Not => Ok(Value::Bool(!value.truthy()?)),
                     UnaryOperator::BitwiseNot => match value {
                         Value::Int(value) => Ok(Value::Int(!value)),
                         Value::Bool(value) => Ok(Value::Int(!(value as i64))),
@@ -882,41 +1105,41 @@ impl Engine {
                 }
             }
             Expr::Binary(left, BinaryOperator::And, right) => {
-                let left = self.evaluate_ast(left, env)?;
-                if left.truthy() {
-                    self.evaluate_ast(right, env)
+                let left = self.evaluate_ast(left, env, cache)?;
+                if left.truthy()? {
+                    self.evaluate_ast(right, env, cache)
                 } else {
                     Ok(left)
                 }
             }
             Expr::Binary(left, BinaryOperator::Or, right) => {
-                let left = self.evaluate_ast(left, env)?;
-                if left.truthy() {
+                let left = self.evaluate_ast(left, env, cache)?;
+                if left.truthy()? {
                     Ok(left)
                 } else {
-                    self.evaluate_ast(right, env)
+                    self.evaluate_ast(right, env, cache)
                 }
             }
             Expr::Binary(left, BinaryOperator::Coalesce, right) => {
-                let left = self.evaluate_ast(left, env)?;
+                let left = self.evaluate_ast(left, env, cache)?;
                 if matches!(left, Value::Null) {
-                    self.evaluate_ast(right, env)
+                    self.evaluate_ast(right, env, cache)
                 } else {
                     Ok(left)
                 }
             }
             Expr::Binary(left, operator, right) => {
-                let left = self.evaluate_ast(left, env)?;
-                let right = self.evaluate_ast(right, env)?;
+                let left = self.evaluate_ast(left, env, cache)?;
+                let right = self.evaluate_ast(right, env, cache)?;
                 self.charge_binary(operator, &left, &right)?;
                 evaluate_binary(operator, left, right, self)
             }
             Expr::CompareChain(first, comparisons) => {
-                let mut left = self.evaluate_ast(first, env)?;
+                let mut left = self.evaluate_ast(first, env, cache)?;
                 for (operator, right_expression) in comparisons.iter() {
-                    let right = self.evaluate_ast(right_expression, env)?;
+                    let right = self.evaluate_ast(right_expression, env, cache)?;
                     let result = evaluate_binary(operator, left.clone(), right.clone(), self)?;
-                    if !result.truthy() {
+                    if !result.truthy()? {
                         return Ok(Value::Bool(false));
                     }
                     left = right;
@@ -928,15 +1151,15 @@ impl Engine {
                 condition,
                 else_expression,
             } => {
-                if self.evaluate_ast(condition, env)?.truthy() {
-                    self.evaluate_ast(then_expression, env)
+                if self.evaluate_ast(condition, env, cache)?.truthy()? {
+                    self.evaluate_ast(then_expression, env, cache)
                 } else {
-                    self.evaluate_ast(else_expression, env)
+                    self.evaluate_ast(else_expression, env, cache)
                 }
             }
-            Expr::Function(_) if !self.allow_alloc => Err(Error::ForbiddenAllocation(Some(
+            Expr::Function(_) if !self.allow_alloc => Err(Error::Limit(LimitError::ForbiddenAllocation(Some(
                 "Attempted to create a function when allocations are not allowed",
-            ))),
+            )))),
             Expr::Function(function) => {
                 Ok(Value::Func(Arc::new(Function::User(
                     self.close_function(function, env),
@@ -945,13 +1168,13 @@ impl Engine {
             Expr::Call(callee, arguments) => {
                 // A method call also passes its receiver: keep room for it.
                 if !self.allow_alloc && arguments.len() >= INLINE_ARGUMENTS {
-                    return Err(Error::ForbiddenAllocation(Some(
+                    return Err(Error::Limit(LimitError::ForbiddenAllocation(Some(
                         "Attempted to call a function with too many arguments to fit inline when allocations are not allowed",
-                    )));
+                    ))));
                 }
                 let mut evaluated = Arguments::new();
                 for (index, argument) in arguments.iter().enumerate() {
-                    evaluated.push(self.evaluate_ast(argument, env).with_context(|| {
+                    evaluated.push(self.evaluate_ast(argument, env, cache).with_context(|| {
                         format!(
                             "Evaluating argument {} of call `{}`",
                             index + 1,
@@ -965,28 +1188,20 @@ impl Engine {
                 // methods. Only the latter receive the object as their leading argument.
                 if let Expr::Get(object, member) = callee.as_ref() {
                     let object = self
-                        .evaluate_ast(object, env)
+                        .evaluate_ast(object, env, cache)
                         .with_context(|| {
                             format!(
                                 "Resolving the receiver of `{}`",
                                 diagnostic_expression(callee)
                             )
                         })?;
-                    let idx = match member {
-                        Index::Int(i) => Value::Int(*i),
-                        Index::String(s) => Value::String(s.clone()),
-                    };
-                    return self.call_member(
-                        object,
-                        idx,
-                        &arguments,
-                        env,
-                    )
+                    return self.call_member(object, member, &arguments, env, cache)
                     .with_context(|| format!("Call `{}`", diagnostic_expression(callee)));
                 }
+                // `value[index](args)` calls the indexed value, without passing the receiver.
                 if let Expr::Index(object, member) = callee.as_ref() {
                     let object = self
-                        .evaluate_ast(object, env)
+                        .evaluate_ast(object, env, cache)
                         .with_context(|| {
                             format!(
                                 "Resolving the receiver of `{}`",
@@ -994,7 +1209,7 @@ impl Engine {
                             )
                         })?;
                     let member = self
-                        .evaluate_ast(member, env)
+                        .evaluate_ast(member, env, cache)
                         .with_context(|| {
                             format!(
                                 "Resolving the member of `{}`",
@@ -1002,28 +1217,23 @@ impl Engine {
                             )
                         })?;
                     return self
-                        .call_member(object, member, &arguments, env)
+                        .call_index(object, &member, &arguments, env, cache)
                         .with_context(|| format!("Call `{}`", diagnostic_expression(callee)));
                 }
 
-                self.evaluate_ast(callee, env)
+                let function = self.evaluate_ast(callee, env, cache)
                     .with_context(|| {
                         format!(
                             "Resolving function `{}`",
                             diagnostic_expression(callee)
                         )
-                    })?
-                    .call(&arguments, self, env)
+                    })?;
+                self.call_value(function, &arguments, env, cache)
                     .with_context(|| format!("Call `{}`", diagnostic_expression(callee)))
             }
             Expr::Get(object, property) => {
-                let resolved_object = self.evaluate_ast(object, env)?;
-                let idx = match property {
-                    Index::Int(i) => Value::Int(*i),
-                    Index::String(s) => Value::String(s.clone()),
-                };
-                resolved_object
-                    .get_member(&idx)
+                let resolved_object = self.evaluate_ast(object, env, cache)?;
+                self.member(&resolved_object, property, cache)
                     .with_context(|| {
                         format!(
                             "Accessing property `{property}` of {}",
@@ -1032,10 +1242,10 @@ impl Engine {
                     })
             }
             Expr::Index(object, index) => {
-                let resolved_object = self.evaluate_ast(object, env)?;
-                let resolved_index = self.evaluate_ast(index, env)?;
+                let resolved_object = self.evaluate_ast(object, env, cache)?;
+                let resolved_index = self.evaluate_ast(index, env, cache)?;
                 resolved_object
-                    .get_member(&resolved_index)
+                    .index(&resolved_index)
                     .with_context(|| {
                         format!(
                             "Indexing {} with {}",
@@ -1045,24 +1255,12 @@ impl Engine {
                     })
             }
             Expr::Slice { object, start, end, step } => {
-                if !self.allow_alloc {
-                    return Err(Error::ForbiddenAllocation(Some("Attempted to slice when allocations are not allowed")));
-                }
-                let object = self.evaluate_ast(object, env)?;
-                let mut bound = |expr: &Option<Arc<Expr>>| -> Result<Option<i64>> {
-                    match expr {
-                        None => Ok(None),
-                        Some(expr) => match self.evaluate_ast(expr, env)? {
-                            Value::Null => Ok(None),
-                            Value::Int(value) => Ok(Some(value)),
-                            other => bail!(Type, "A slice bound or step must be an integer or null, got {}", other.diagnostic()),
-                        },
-                    }
-                };
-                let start = bound(start)?;
-                let end = bound(end)?;
-                let step = bound(step)?.unwrap_or(1);
-                slice_value(&object, start, end, step)
+                let object = self.evaluate_ast(object, env, cache)?;
+                let start = start.as_ref().map(|start| self.evaluate_ast(&start, env, cache)).transpose()?;
+                let end = end.as_ref().map(|end| self.evaluate_ast(&end, env, cache)).transpose()?;
+                let step = step.as_ref().map(|step| self.evaluate_ast(&step, env, cache)).transpose()?;
+                // slice_value(&object, start, end, step)
+                object.slice(start, end, step)
             }
             Expr::Joker => Err(Error::InvalidJoker)
         }
@@ -1079,10 +1277,11 @@ impl Engine {
     /// Any evaluation error.
     pub fn evalexpr(&mut self, expression: &Expr, env: &Env) -> Result<Value> {
         let globals = self.globals.clone();
-        self.scoped(|engine| engine.evaluate_ast(expression, &env.clone().with_parent(&globals)))
+        let cache = &mut RestoreCache::default();
+        self.scoped(|engine| engine.evaluate_ast(expression, &env.clone().with_parent(&globals), cache))
     }
     /// Like [`evalexpr`](Self::evalexpr), with allocations forbidden for this call: the first
-    /// operation that needs the heap fails with [`Error::ForbiddenAllocation`].
+    /// operation that needs the heap fails with [`LimitError::ForbiddenAllocation`](crate::LimitError::ForbiddenAllocation).
     pub fn evalexpr_noalloc(&mut self, expression: &Expr, env: &Env) -> Result<Value> {
         let old = self.allow_alloc;
         self.allow_alloc = false;
@@ -1091,31 +1290,138 @@ impl Engine {
         result
     }
 
-    /// Calls a dictionary member or a registered method, passing the receiver first to a
-    /// method.
+    /// Calls `function`. A closure called from a formula shares the evaluation's restore
+    /// cache; other callables go through [`Value::call`].
+    fn call_value(&mut self, function: Value, arguments: &[Value], env: &Env, cache: &mut RestoreCache) -> Result<Value> {
+        if let Value::Func(callee) = &function {
+            if let Function::User(closure) = callee.as_ref() {
+                return self.call_closure(closure, arguments, env, cache);
+            }
+        }
+        function.call(arguments, self, env)
+    }
+
+    /// Calls a closure in a call frame of its own: see [`call_user_function`](Self::call_user_function).
+    pub(crate) fn call_closure(&mut self, closure: &Closure, arguments: &[Value], env: &Env, cache: &mut RestoreCache) -> Result<Value> {
+        // The name is only formatted if an error needs it.
+        let name = CallName::User(closure.definition.parameters.clone());
+        self.with_call_frame(name.clone(), |engine| engine.call_user_function(closure, arguments, env, &name, cache))
+            .with_context(|| format!("Function call failed with {}", diagnostic_arguments(arguments)))
+    }
+
+    /// Calls the constructor of the registered object type `type_name`, as calling the type
+    /// value `TypeName(args...)` does.
+    ///
+    /// # Errors
+    ///
+    /// [`RegistryError::UnregisteredType`](crate::RegistryError::UnregisteredType) when the engine does not know the type, and the
+    /// constructor's own errors.
+    pub(crate) fn construct(&mut self, type_path: &Namespace, arguments: &[Value], env: &Env) -> Result<Value> {
+        let constructor = match self.registered_type(type_path) {
+            Some(registered) => registered.constructor.clone(),
+            None => return Err(Error::Registry(RegistryError::UnregisteredType(type_path.clone()))),
+        };
+        let name = CallName::Type(type_path.clone());
+        let value = self
+            .with_call_frame(name, |engine| constructor(arguments, engine, env))
+            .with_context(|| format!("Constructing `{}` failed with {}", PathDisplay(type_path), diagnostic_arguments(arguments)))?;
+        self.restore_cached(&value, &mut RestoreCache::default())
+    }
+
+    /// Reads `object.member`. An object's own members come first, then the methods its type
+    /// registered; a registered type's static methods are members of the type value. Other
+    /// values use [`Value::get_member`].
+    fn member(&mut self, object: &Value, member: &Index, cache: &mut RestoreCache) -> Result<Value> {
+        match object {
+            Value::Obj(obj) => match obj.get_member(member.clone()) {
+                Ok(value) => self.restore_cached(&value, cache),
+                Err(error) if error.is_unknown_member() => self
+                    .registered_method(obj.type_path(), member, false)
+                    .ok_or(error),
+                Err(error) => Err(error),
+            },
+            Value::Type(Type::Obj(type_path)) => self
+                .registered_method(type_path, member, true)
+                .ok_or_else(|| Error::unknown_member(member, object)),
+            _ => object.get_member(member),
+        }
+    }
+
+    /// Returns the method `member` registered by the object type `type_path`: an instance
+    /// method, or a static method when `on_type`.
+    fn registered_method(&self, type_path: &[NamespaceId], member: &Index, on_type: bool) -> Option<Value> {
+        let Index::String(name) = member else {
+            return None;
+        };
+        let registered = self.registered_type(type_path)?;
+        let methods = if on_type { &registered.static_methods } else { &registered.methods };
+        methods.get(name).cloned()
+    }
+
+    /// Calls `object.member(arguments)`. A member stored in the value (a dictionary entry, an
+    /// object's own member) is called with the arguments alone; a method of the value's type
+    /// also receives the value as its first argument.
     fn call_member(
         &mut self,
         object: Value,
-        member: Value,
+        member: &Index,
         arguments: &[Value],
         env: &Env,
+        cache: &mut RestoreCache,
     ) -> Result<Value> {
-        if let Some(function) = object.direct_member(&member)? {
-            return function.call(arguments, self, env);
-        }
-
-        let function = object.get_member(&member)?;
+        let method = match &object {
+            Value::Obj(obj) => match obj.get_member(member.clone()) {
+                Ok(function) => {
+                    let function = self.restore_cached(&function, cache)?;
+                    return self.call_value(function, arguments, env, cache);
+                }
+                Err(error) if error.is_unknown_member() => self
+                    .registered_method(obj.type_path(), member, false)
+                    .ok_or(error)?,
+                Err(error) => return Err(error),
+            },
+            Value::Type(Type::Obj(type_path)) => self
+                .registered_method(type_path, member, true)
+                .ok_or_else(|| Error::unknown_member(member, &object))?,
+            Value::Dict { dict: entries, .. } => {
+                if let Some(function) = entries.get(&Key(member.clone().into())) {
+                    let function = function.clone();
+                    return self.call_value(function, arguments, env, cache);
+                }
+                object.get_member(member)?
+            }
+            _ => {
+                // A list element called by position, `functions.0(x)`, takes no receiver.
+                if let Ok(function) = object.index(&member.clone().into()) {
+                    return self.call_value(function, arguments, env, cache);
+                }
+                object.get_member(member)?
+            }
+        };
         if !self.allow_alloc && arguments.len() + 1 > INLINE_ARGUMENTS {
-            return Err(Error::ForbiddenAllocation(Some(
+            return Err(Error::Limit(LimitError::ForbiddenAllocation(Some(
                 "Attempted to call a method with too many arguments to fit inline when allocations are not allowed",
-            )));
+            ))));
         }
         let mut method_arguments = Arguments::new();
         method_arguments.push(object);
         method_arguments.extend(arguments.iter().cloned());
-        function.call(&method_arguments, self, env)
+        self.call_value(method, &method_arguments, env, cache)
     }
-    
+
+    /// Calls an indexed value, `object[index](args...)`. The receiver is not passed.
+    fn call_index(
+        &mut self,
+        object: Value,
+        index: &Value,
+        arguments: &[Value],
+        env: &Env,
+        cache: &mut RestoreCache,
+    ) -> Result<Value> {
+        let function = object.index(index)?;
+        self.call_value(function, arguments, env, cache)
+    }
+
     /// Evaluates one user-defined function in its captured lexical environment.
     ///
     /// Lookup order: parameters and `args`, then captured values, then engine globals, then the
@@ -1126,6 +1432,7 @@ impl Engine {
         arguments: &[Value],
         env: &Env,
         name: &CallName,
+        cache: &mut RestoreCache,
     ) -> Result<Value> {
         let function = &closure.definition;
         let parameters = function.parameters.as_deref().unwrap_or(&[]);
@@ -1148,17 +1455,17 @@ impl Engine {
             .with_parent(env);
         if function.uses_args {
             if !self.allow_alloc {
-                return Err(Error::ForbiddenAllocation(Some(
+                return Err(Error::Limit(LimitError::ForbiddenAllocation(Some(
                     "Attempted to call a function that reads `args` when allocations are not allowed",
-                )));
+                ))));
             }
             // can discard the result as we know "args" is a valid identifier.
-            let _ = local_env.insert("args", Value::List(arguments.to_vec().into()));
+            let _ = local_env.insert("args", Value::list(arguments.to_vec().into()));
         }
         // Each parameter binds in a frame of its own on top of `local_env`, so that calling a
         // function does not allocate.
         self.bind_parameters(parameters, arguments, &local_env, name, &mut |engine, env| {
-            engine.evaluate_ast(&function.body, env).with_context(|| {
+            engine.evaluate_ast(&function.body, env, cache).with_context(|| {
                 format!(
                     "In {name}, body `{}`",
                     diagnostic_expression(&function.body)
@@ -1194,17 +1501,17 @@ impl Engine {
 
     /// Evaluates `let bindings for body`. Each name binds in a frame of its own, held on the
     /// Rust stack, so that `let` does not allocate.
-    fn eval_let(&mut self, bindings: &[(BindingPattern, Expr)], body: &Expr, env: &Env) -> Result<Value> {
+    fn eval_let(&mut self, bindings: &[(BindingPattern, Expr)], body: &Expr, env: &Env, cache: &mut RestoreCache) -> Result<Value> {
         let Some(((pattern, value), rest)) = bindings.split_first() else {
-            return self.evaluate_ast(body, env).context("Evaluating the let body");
+            return self.evaluate_ast(body, env, cache).context("Evaluating the let body");
         };
         let value = self
-            .evaluate_ast(value, env)
+            .evaluate_ast(value, env, cache)
             .with_context(|| format!("Evaluating binding `let {pattern}`"))?;
         let mut in_body = false;
         let result = self.bind_then(pattern, value, env, &mut |engine, env| {
             in_body = true;
-            engine.eval_let(rest, body, env)
+            engine.eval_let(rest, body, env, cache)
         });
         if in_body {
             result
@@ -1233,7 +1540,7 @@ impl Engine {
             BindingPattern::Joker | BindingPattern::Name(_) => then(self, env),
             BindingPattern::List(patterns) => {
                 let extra = pattern.list_extra(patterns, &value)?;
-                let Value::List(values) = &value else {
+                let Value::List { list: values, .. } = &value else {
                     unreachable!("list_extra accepts only lists")
                 };
                 self.bind_list_then(patterns, values, extra, env, then)
@@ -1267,11 +1574,11 @@ impl Engine {
             }
             BindingPattern::Rest { rest: name } => {
                 if !self.allow_alloc {
-                    return Err(Error::ForbiddenAllocation(Some(
+                    return Err(Error::Limit(LimitError::ForbiddenAllocation(Some(
                         "Attempted to capture `*rest` when allocations are not allowed",
-                    )));
+                    ))));
                 }
-                let frame = Env::frame(env, name, Value::List(values[..extra].into()));
+                let frame = Env::frame(env, name, Value::list(values[..extra].into()));
                 self.bind_list_then(rest, &values[extra..], extra, &frame, then)
             }
             _ => self.bind_then(pattern, values[0].clone(), env, &mut |engine, env| {
@@ -1281,15 +1588,18 @@ impl Engine {
     }
 
     /// Charges the result of `+` and `*` on strings, lists and dictionaries before it is built.
-    fn charge_binary(&mut self, operator: &BinaryOperator, left: &Value, right: &Value) -> Result<()> {
+    fn charge_binary(&mut self, operator: &BinaryOperator, left: &Value, right: &Value) -> std::result::Result<(), LimitError> {
         match (operator, left, right) {
-            (BinaryOperator::Add, Value::String(a), Value::String(b)) => {
-                self.charge_alloc(a.len().saturating_add(b.len()))
+            (BinaryOperator::Add, Value::String(_) | Value::Char(_), Value::String(_) | Value::Char(_)) => {
+                let (mut left_buffer, mut right_buffer) = ([0; 4], [0; 4]);
+                let left = left.as_text(&mut left_buffer).map_or(0, str::len);
+                let right = right.as_text(&mut right_buffer).map_or(0, str::len);
+                self.charge_alloc(left.saturating_add(right))
             }
-            (BinaryOperator::Add, Value::List(a), Value::List(b)) => {
+            (BinaryOperator::Add, Value::List { list: a, .. }, Value::List { list: b, .. }) => {
                 self.charge_items::<Value>(a.len().saturating_add(b.len()))
             }
-            (BinaryOperator::Add, Value::Dict(a), Value::Dict(b)) => {
+            (BinaryOperator::Add, Value::Dict { dict: a, .. }, Value::Dict { dict: b, .. }) => {
                 self.charge_items::<(Key, Value, u64)>(a.len().saturating_add(b.len()))
             }
             (BinaryOperator::Multiply, Value::String(text), Value::Int(count))
@@ -1297,8 +1607,13 @@ impl Engine {
                 let count = usize::try_from(*count).unwrap_or(usize::MAX);
                 self.charge_alloc(text.len().saturating_mul(count))
             },
-            (BinaryOperator::Multiply, Value::List(a), Value::Int(count))
-            | (BinaryOperator::Multiply, Value::Int(count), Value::List(a)) if *count > 1 => {
+            (BinaryOperator::Multiply, Value::Char(character), Value::Int(count))
+            | (BinaryOperator::Multiply, Value::Int(count), Value::Char(character)) => {
+                let count = usize::try_from(*count).unwrap_or(0);
+                self.charge_alloc(character.len_utf8().saturating_mul(count))
+            },
+            (BinaryOperator::Multiply, Value::List { list: a, .. }, Value::Int(count))
+            | (BinaryOperator::Multiply, Value::Int(count), Value::List { list: a, .. }) if *count > 1 => {
                 let count = usize::try_from(*count).unwrap_or(usize::MAX);
                 self.charge_items::<Value>(a.len().saturating_mul(count))
             },
@@ -1311,8 +1626,9 @@ impl Engine {
         &mut self,
         comprehension: &Comprehension,
         env: &Env<'a>,
+        cache: &mut RestoreCache,
     ) -> Result<Vec<Env<'a>>> {
-        let iterable = self.evaluate_ast(&comprehension.iterable, env)?;
+        let iterable = self.evaluate_ast(&comprehension.iterable, env, cache)?;
         let rows = comprehension_rows(iterable, comprehension.targets.len())?;
         let pattern = if comprehension.targets.len() == 1 {
             comprehension.targets[0].clone()
@@ -1325,7 +1641,7 @@ impl Engine {
                 let value = if comprehension.targets.len() == 1 {
                     row[0].clone()
                 } else {
-                    Value::List(row.clone())
+                    Value::list(row.clone())
                 };
                 pattern.bind(value, &mut local_env)
                     .with_context(|| format!("Destructuring comprehension with {pattern}"))?;
@@ -1334,25 +1650,39 @@ impl Engine {
             .collect()
     }
 
-    /// Finds a built-in function by its registered name among the engine globals.
+    /// Finds a built-in by the name and type it was registered under: a global built-in when
+    /// `ty` is `None`, otherwise a method or static method of `ty`, for an object type among
+    /// the methods it registered.
     ///
     /// # Errors
     ///
-    /// [`Error::MissingBuiltin`] when no global built-in has that name.
-    pub(crate) fn find_builtin(&self, name: &str) -> Result<Arc<dyn Fn(&[Value], &mut Engine, &Env) -> Result<Value>>> {
-        for (_, builtin) in self.globals.iter() {
-            if let Value::Func(f) = builtin {
-                match f.as_ref() {
-                    Function::Builtin(builtin_name, code) if builtin_name.as_ref() == name => {
-                        return Ok(code.clone());
+    /// [`RegistryError::MissingBuiltin`](crate::RegistryError::MissingBuiltin) when no built-in has that name, and
+    /// [`RegistryError::UnregisteredType`](crate::RegistryError::UnregisteredType) for an object type the engine does not know.
+    pub(crate) fn find_builtin(&self, namespace: &Namespace, ty: Option<&Type>, name: &str) -> std::result::Result<Arc<BuiltinFn>, RegistryError> {
+        let missing = |reason: &'static str| RegistryError::MissingBuiltin { namespace: namespace.clone(), name: name.into(), ty: ty.cloned(), reason };
+        let registries: [Option<&IndexMap<Arc<str>, Value>>; 2] = match ty {
+            None => {
+                return match self.global(namespace, name) {
+                    Some(Value::Func(function)) => match function.as_ref() {
+                        Function::Builtin { func, .. } => Ok(func.clone()),
+                        _ => Err(missing("the global with this name is not a built-in")),
                     },
-                    Function::Deferred(builtin_name) if builtin_name.as_ref() == name => {
-                        return Err(Error::MissingBuiltin { name: name.to_string(), message: "The builtin exists but is not defined".into() });
-                    },
-                    _ => {},
+                    _ => Err(missing("no global built-in has this name")),
+                };
+            }
+            Some(Type::Obj(type_path)) => match self.registered_type(type_path) {
+                Some(registered) => [Some(&registered.methods), Some(&registered.static_methods)],
+                None => return Err(RegistryError::UnregisteredType(type_path.clone())),
+            },
+            Some(ty) => [ty.method_registry(), ty.static_method_registry()],
+        };
+        for registry in registries.into_iter().flatten() {
+            if let Some(Value::Func(function)) = registry.get(name) {
+                if let Function::Builtin { func, .. } = function.as_ref() {
+                    return Ok(func.clone());
                 }
             }
         }
-        Err(Error::MissingBuiltin { name: name.to_string(), message: "The builtin does not exist".into() })
+        Err(missing("the type has no method with this name"))
     }
 }

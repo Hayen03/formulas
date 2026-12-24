@@ -3,6 +3,7 @@ mod values;
 mod env;
 mod engine;
 mod errors;
+mod objects;
 
 use pyo3::prelude::*;
 
@@ -11,7 +12,7 @@ mod pyformulas {
     #[pymodule_export]
     pub use crate::expr::Expr;
     #[pymodule_export]
-    pub use crate::values::{Type, Function};
+    pub use crate::values::{Type, Function, Object, Char};
     #[pymodule_export]
     pub use crate::env::Env;
     #[pymodule_export]

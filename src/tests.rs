@@ -11,7 +11,7 @@ use crate::expr::ExprSerializer;
 fn type_names_are_literals_and_type_returns_types() {
     let mut engine = engine();
     let mut env = Env::new();
-    for name in ["bool", "int", "float", "str", "list", "dict", "func", "type"] {
+    for name in ["bool", "int", "float", "str", "char", "list", "dict", "func", "type"] {
         let expected = Value::Type(Type::from_name(name).unwrap());
         let _ = env.insert(name, Value::Int(99));
         let ast = Parser::new(Tokenizer::new(name).tokenize().unwrap()).parse().unwrap();
@@ -24,7 +24,7 @@ fn type_names_are_literals_and_type_returns_types() {
     for (source, expected) in [
         ("type(null)", Type::Null), ("type(false)", Type::Bool),
         ("type(1)", Type::Int), ("type(1.0)", Type::Float),
-        ("type('a')", Type::Str), ("type([])", Type::List),
+        ("type('a')", Type::Str), ("type(c'a')", Type::Char), ("type([])", Type::List),
         ("type({})", Type::Dict), ("type(fn -> 1)", Type::Func),
         ("type(sum)", Type::Func), ("type(int)", Type::Type),
         ("type(type)", Type::Type), ("type(type(null))", Type::Type),
@@ -43,7 +43,7 @@ fn type_names_are_literals_and_type_returns_types() {
 fn reserved_types_cannot_be_bound_but_can_be_property_names() {
     use crate::err::SyntaxError;
 
-    for name in ["bool", "int", "float", "str", "list", "dict", "func", "type"] {
+    for name in ["bool", "int", "float", "str", "char", "list", "dict", "func", "type"] {
         for source in [
             format!("let {name} = 1 for 0"), format!("fn {name} -> 0"),
             format!("let [*{name}] = [] for 0"), format!("[0 for {name} in []]"),
@@ -91,9 +91,9 @@ fn callable_types_convert_values_and_report_errors() {
 fn types_preserve_identity_ordering_and_serialization() {
     let mut engine = engine();
     for kind in [Type::Null, Type::Bool, Type::Int, Type::Float,
-        Type::Str, Type::List, Type::Dict, Type::Func, Type::Type] {
+        Type::Str, Type::Char, Type::List, Type::Dict, Type::Func, Type::Type] {
         let value = Value::Type(kind);
-        assert!(value.truthy());
+        assert!(value.truthy().unwrap());
         assert!(value.is_callable());
         assert_eq!(value.type_name().as_ref(), "type");
         assert!(value.strict_eq(&value.clone()));
@@ -102,13 +102,13 @@ fn types_preserve_identity_ordering_and_serialization() {
         assert_eq!(restored, value);
         assert_eq!(engine.evaluate(&value.to_string(), &Env::new()).unwrap(), value);
         let ast = Expr::Literal(value);
-        let saved = serde_json::to_string(&ExprSerializer::from(&ast)).unwrap();
+        let saved = serde_json::to_string(&ExprSerializer::try_from(&ast).unwrap()).unwrap();
         assert_eq!(Expr::try_from(serde_json::from_str::<ExprSerializer>(&saved).unwrap()).unwrap(), ast);
     }
     assert!(serde_json::from_str::<Value>(r#"{"Type":"imaginary"}"#).is_err());
     assert_eq!(engine.evaluate("int === type(1) and int != float", &Env::new()).unwrap(), Value::Bool(true));
     assert_eq!(engine.evaluate("[int, float, int].unique()", &Env::new()).unwrap(),
-        Value::List(vec![Value::Type(Type::Int), Value::Type(Type::Float)].into()));
+        Value::list(vec![Value::Type(Type::Int), Value::Type(Type::Float)].into()));
     assert_eq!(engine.evaluate("order(int, float)", &Env::new()).unwrap(), Value::Int(-1));
     assert_eq!(engine.evaluate("order(sum, int)", &Env::new()).unwrap(), Value::Int(-1));
 }
@@ -128,7 +128,7 @@ fn type_values_survive_closures_and_legacy_builtin_loading() {
     
     engine = engine.with_max_rec(0);
     let error = engine.evaluate("int(1)", &Env::new()).unwrap_err();
-    assert!(matches!(error.without_context(), Error::RecursionLimit { .. }));
+    assert!(matches!(error.without_context(), Error::Limit(LimitError::Recursion { .. })));
 }
 
 #[test]
@@ -144,7 +144,7 @@ fn jokers_are_expressions_but_cannot_be_evaluated() {
         let ast = Parser::new(Tokenizer::new(source).tokenize().unwrap()).parse().unwrap();
         let rendered = ast.to_string();
         assert_eq!(Parser::new(Tokenizer::new(&rendered).tokenize().unwrap()).parse().unwrap(), ast);
-        let json = serde_json::to_string(&ExprSerializer::from(&ast)).unwrap();
+        let json = serde_json::to_string(&ExprSerializer::try_from(&ast).unwrap()).unwrap();
         let restored = Expr::try_from(serde_json::from_str::<ExprSerializer>(&json).unwrap()).unwrap();
         assert_eq!(restored, ast);
         let error = engine.evaluate(source, &env).unwrap_err();
@@ -200,7 +200,7 @@ fn joker_patterns_preserve_serialization_and_discard_values() {
         ("[exists('_') for _ in [1, 2]]", "[false, false]"),
     ] {
         let ast = Parser::new(Tokenizer::new(source).tokenize().unwrap()).parse().unwrap();
-        let json = serde_json::to_string(&ExprSerializer::from(&ast)).unwrap();
+        let json = serde_json::to_string(&ExprSerializer::try_from(&ast).unwrap()).unwrap();
         let restored = Expr::try_from(serde_json::from_str::<ExprSerializer>(&json).unwrap()).unwrap();
         assert_eq!(restored, ast);
         let expected = engine.evaluate(expected, &Env::new()).unwrap();
@@ -374,7 +374,7 @@ fn pattern_bindings_preserve_closure_scope() {
     assert!(function.captures.contains_key("rows"));
     assert!(function.captures.contains_key("offset"));
     assert_eq!(closure.call(&[], &mut engine, &Env::new()).unwrap(),
-        Value::List(vec![Value::Int(16)].into()));
+        Value::list(vec![Value::Int(16)].into()));
 
     for (source, expected) in [
         ("let fs = [fn -> [head, tail] for [head, *tail] in [[1, 2], [3, 4, 5]]] for [fs[0](), fs[1]()]", "[[1, [2]], [3, [4, 5]]]"),
@@ -404,7 +404,7 @@ fn pattern_formatting_and_serialization_preserve_bindings() {
         let (partial, end) = parse_next(&format!("{source}, @suffix")).unwrap();
         assert_eq!(partial, ast);
         assert_eq!(end, source.chars().count());
-        let json = serde_json::to_string(&ExprSerializer::from(&ast)).unwrap();
+        let json = serde_json::to_string(&ExprSerializer::try_from(&ast).unwrap()).unwrap();
         let restored = Expr::try_from(serde_json::from_str::<ExprSerializer>(&json).unwrap()).unwrap();
         assert_eq!(restored, ast);
         let mut engine = engine();
@@ -412,19 +412,19 @@ fn pattern_formatting_and_serialization_preserve_bindings() {
             engine.evaluate(source, &Env::new()).unwrap());
     }
 
-    // Existing saved comprehensions use string targets, which must retain their shape.
+    // Saved comprehensions with plain name targets keep their shape.
     let saved = serde_json::json!({"ListComprehension": {
         "value": {"Variable": "a"},
         "comprehension": {
             "targets": ["a", "b"],
-            "iterable": {"Array": [{"Array": [{"Literal": {"Int": 1}}, {"Literal": {"Int": 2}}]}]},
+            "iterable": {"List": [{"List": [{"Literal": {"Int": 1}}, {"Literal": {"Int": 2}}]}]},
             "filter": null
         }
     }});
     let restored = Expr::try_from(serde_json::from_value::<ExprSerializer>(saved.clone()).unwrap()).unwrap();
-    assert_eq!(serde_json::to_value(ExprSerializer::from(&restored)).unwrap(), saved);
+    assert_eq!(serde_json::to_value(ExprSerializer::try_from(&restored).unwrap()).unwrap(), saved);
     assert_eq!(engine().evaluate(&restored.to_string(), &Env::new()).unwrap(),
-        Value::List(vec![Value::Int(1)].into()));
+        Value::list(vec![Value::Int(1)].into()));
 }
 
 #[test]
@@ -438,6 +438,10 @@ fn lexical_errors_have_kinds_and_character_positions() {
         ("0b102", 4, LexError::InvalidDigit { radix: 2 }),
         ("'abc", 0, LexError::UnterminatedString),
         ("'abc\\", 4, LexError::IncompleteEscape),
+        ("'\\u12", 1, LexError::IncompleteEscape),
+        ("'a\\u12'", 2, LexError::IncompleteEscape),
+        ("c'ab'", 0, LexError::InvalidChar { literal: "ab".into() }),
+        ("1 + c''", 4, LexError::InvalidChar { literal: String::new() }),
     ] {
         let error = Tokenizer::new(source).tokenize().unwrap_err();
         assert_eq!(error, Error::Lexical { position, kind }, "{source}");
@@ -512,21 +516,21 @@ fn evaluation_errors_are_matchable_without_parsing_messages() {
             .evaluate("1 / 0", &env)
             .unwrap_err()
             .without_context(),
-        Error::DivisionByZero(_)
+        Error::Arithmetic(ArithmeticError::DivisionByZero(_))
     ));
     assert!(matches!(
         engine
             .evaluate("pow(2, 63)", &env)
             .unwrap_err()
             .without_context(),
-        Error::Overflow(_)
+        Error::Arithmetic(ArithmeticError::Overflow(_))
     ));
     assert!(matches!(
         engine
             .evaluate("pow(-1, 0.5)", &env)
             .unwrap_err()
             .without_context(),
-        Error::NumericDomain(_)
+        Error::Arithmetic(ArithmeticError::NumericDomain(_))
     ));
     assert!(matches!(
         engine
@@ -541,28 +545,28 @@ fn evaluation_errors_are_matchable_without_parsing_messages() {
     ));
     assert!(matches!(
         engine.evaluate("missing_name", &env).unwrap_err().without_context(),
-        Error::UnknownVariable { name, .. } if name.as_ref() == "missing_name"
+        Error::Lookup(LookupError::UnknownVariable { name, .. }) if name.as_ref() == "missing_name"
     ));
     assert!(matches!(
         engine
             .evaluate("{}.missing", &env)
             .unwrap_err()
             .without_context(),
-        Error::UnknownMember { .. }
+        Error::Lookup(LookupError::UnknownMember { .. })
     ));
     assert!(matches!(
         engine.evaluate("{}.getpath('missing')", &env).unwrap_err().without_context(),
-        Error::UnknownKey { key } if key == "missing"
+        Error::Lookup(LookupError::UnknownKey { key }) if key == "missing"
     ));
     assert_eq!(
         engine
             .evaluate("[1][-2]", &env)
             .unwrap_err()
             .without_context(),
-        &Error::IndexOutOfBounds {
+        &Error::Lookup(LookupError::IndexOutOfBounds {
             index: -2,
             length: 1
-        }
+        })
     );
 }
 
@@ -606,7 +610,7 @@ fn numeric_conversion_errors_preserve_standard_sources() {
     use std::num::{IntErrorKind, ParseFloatError, ParseIntError};
 
     let error = Value::String("invalid".into()).to_i64().unwrap_err();
-    assert!(matches!(&error, Error::InvalidInteger { .. }));
+    assert!(matches!(&error, Error::Conversion(ConversionError::InvalidInteger { .. })));
     let source = error
         .source()
         .unwrap()
@@ -615,7 +619,7 @@ fn numeric_conversion_errors_preserve_standard_sources() {
     assert_eq!(source.kind(), &IntErrorKind::InvalidDigit);
 
     let error = Value::String("invalid".into()).to_f64().unwrap_err();
-    assert!(matches!(&error, Error::InvalidFloat { .. }));
+    assert!(matches!(&error, Error::Conversion(ConversionError::InvalidFloat { .. })));
     assert!(error.source().unwrap().is::<ParseFloatError>());
 
     let error = parse_next("999999999999999999999999").unwrap_err();
@@ -638,18 +642,18 @@ fn numeric_conversion_errors_preserve_standard_sources() {
 /// unknown name deserializes, and calling it fails with a typed error.
 #[test]
 fn unknown_builtins_fail_when_called() {
-    let function = Function::try_from(FunctionSerializer::Builtin("missing_builtin".into())).unwrap();
-    assert!(matches!(&function, Function::Deferred(name) if name.as_ref() == "missing_builtin"));
-    let value = serde_json::from_str::<Value>(r#"{"Func":{"Builtin":"missing_builtin"}}"#).unwrap();
+    let function = Function::try_from(FunctionSerializer::Builtin { namespace: Vec::new(), name: "missing_builtin".into(), ty: None }).unwrap();
+    assert!(matches!(&function, Function::Deferred { namespace, name, ty: None } if namespace.is_empty() && name.as_ref() == "missing_builtin"));
+    let value = serde_json::from_str::<Value>(r#"{"Func":{"Builtin":{"name":"missing_builtin","ty":null}}}"#).unwrap();
     let mut env = Env::new();
     let _ = env.insert("f", value);
     let error = engine().evaluate("f(1)", &env).unwrap_err();
     assert!(
-        matches!(error.without_context(), Error::MissingBuiltin { name, .. } if name == "missing_builtin"),
+        matches!(error.without_context(), Error::Registry(RegistryError::MissingBuiltin { name, .. }) if name.as_ref() == "missing_builtin"),
         "{error:#}"
     );
     // A known name resolves to the built-in.
-    let value = serde_json::from_str::<Value>(r#"{"Func":{"Builtin":"abs"}}"#).unwrap();
+    let value = serde_json::from_str::<Value>(r#"{"Func":{"Builtin":{"name":"abs","ty":null}}}"#).unwrap();
     let _ = env.insert("f", value);
     assert_eq!(engine().evaluate("f(-2)", &env).unwrap(), Value::Int(2));
 }
@@ -844,7 +848,7 @@ fn python_ternary_and_membership() {
     let _ = env.insert("chance", Value::Int(3));
     let _ = env.insert(
         "traits",
-        Value::List(vec![Value::String("danger".into())].into()),
+        Value::list(vec![Value::String("danger".into())].into()),
     );
     assert_eq!(
         engine
@@ -973,7 +977,7 @@ fn logical_xor_truthiness_precedence_and_evaluation() {
     ] {
         assert_eq!(engine.evaluate(source, &env).unwrap(), Value::Bool(expected), "{source}");
         let ast = Parser::new(Tokenizer::new(source).tokenize().unwrap()).parse().unwrap();
-        let serialized = serde_json::to_string(&ExprSerializer::from(&ast)).unwrap();
+        let serialized = serde_json::to_string(&ExprSerializer::try_from(&ast).unwrap()).unwrap();
         let restored = Expr::try_from(serde_json::from_str::<ExprSerializer>(&serialized).unwrap()).unwrap();
         assert_eq!(engine.evaluate(&restored.to_string(), &env).unwrap(), Value::Bool(expected), "roundtrip {source}");
     }
@@ -1178,7 +1182,7 @@ fn builtin_and_mixed_recursion_share_the_call_limit() {
         ("reenter()", "reenter"),
     ] {
         let error = engine.evaluate(source, &env).unwrap_err();
-        let Error::RecursionLimit { limit, call_chain } = error.without_context() else {
+        let Error::Limit(LimitError::Recursion { limit, call_chain }) = error.without_context() else {
             panic!("expected recursion limit for {source}: {error:#}");
         };
         assert_eq!(*limit, 8);
@@ -1210,7 +1214,7 @@ fn call_limit_counts_each_active_function_once_and_recovers_from_errors() {
     assert_eq!(engine.evaluate("(fn -> 7)()", &env).unwrap(), Value::Int(7));
     assert_eq!(engine.evaluate("abs(-7)", &env).unwrap(), Value::Int(7));
     let error = engine.evaluate("(fn -> abs(-7))()", &env).unwrap_err();
-    assert!(matches!(error.without_context(), Error::RecursionLimit { limit: 1, .. }));
+    assert!(matches!(error.without_context(), Error::Limit(LimitError::Recursion { limit: 1, .. })));
     for source in ["abs()", "(fn x -> x)()", "(fn [x] -> x)([])", "(fn -> missing)()"] {
         assert!(engine.evaluate(source, &env).is_err(), "{source}");
         assert_eq!(engine.evaluate("(fn -> 7)()", &env).unwrap(), Value::Int(7));
@@ -1220,7 +1224,7 @@ fn call_limit_counts_each_active_function_once_and_recovers_from_errors() {
     assert_eq!(engine.evaluate("7", &env).unwrap(), Value::Int(7));
     for source in ["abs(-7)", "(fn -> 7)()"] {
         let error = engine.evaluate(source, &env).unwrap_err();
-        assert!(matches!(error.without_context(), Error::RecursionLimit { limit: 0, .. }));
+        assert!(matches!(error.without_context(), Error::Limit(LimitError::Recursion { limit: 0, .. })));
     }
 }
 
@@ -1370,7 +1374,7 @@ fn closures_keep_snapshots_and_resolve_unbound_names() {
     assert_eq!(dynamic.clone().call(&[], &mut engine, &call_env).unwrap(), Value::Int(8));
     assert!(matches!(
         dynamic.call(&[], &mut engine, &Env::new()).unwrap_err().without_context(),
-        Error::UnknownVariable { name, .. } if name.as_ref() == "current"
+        Error::Lookup(LookupError::UnknownVariable { name, .. }) if name.as_ref() == "current"
     ));
 }
 
@@ -1381,7 +1385,7 @@ fn serialized_closures_preserve_definition_and_captures() {
     let _ = env.insert("offset", Value::Int(5));
     let Value::Func(function) = engine.evaluate("fn value -> value + offset", &env).unwrap()
         else { panic!("expected a function") };
-    let json = serde_json::to_value(FunctionSerializer::from(function.as_ref())).unwrap();
+    let json = serde_json::to_value(FunctionSerializer::try_from(function.as_ref()).unwrap()).unwrap();
     let fields = json["User"].as_object().unwrap();
     assert_eq!(fields.len(), 2);
     assert!(fields.contains_key("definition"));
@@ -1393,88 +1397,31 @@ fn serialized_closures_preserve_definition_and_captures() {
     );
 }
 
+/// A closure captures the local bindings it reads, even one whose value equals a global's,
+/// however the environment holding them was merged or flattened; it leaves the globals dynamic.
 #[test]
-fn binding_origins_survive_environment_merges() {
-    let mut local_values = IndexMap::new();
-    local_values.insert("x".into(), Value::Int(1));
-    local_values.insert("local_only".into(), Value::Int(2));
-    let local = Env::from_index_map(&local_values).unwrap();
-    let mut global = Env::new();
-    let _ = global.insert("x", Value::Int(1));
-    let _ = global.insert("engine_only", Value::Int(3));
-    let global = global.into_engine_globals();
-
-    for merged in [
-        Env::new().with_parent(&global).with_parent(&local),
-        Env::merge(&[&local, &global]),
-        local.merged(&global),
-        local.clone().expand(global.clone()),
-    ] {
-        for env in [merged.clone(), merged.solidified()] {
-            assert_eq!(env.get_binding("x").unwrap().1, BindingOrigin::EngineGlobal);
-            assert_eq!(
-                env.get_binding("engine_only").unwrap().1,
-                BindingOrigin::EngineGlobal
-            );
-            assert_eq!(
-                env.get_binding("local_only").unwrap().1,
-                BindingOrigin::Local
-            );
-        }
-    }
-    let reversed = Env::new()
-        .with_parent(&local)
-        .with_parent(&global)
-        .solidified();
-    assert_eq!(
-        reversed.get_binding("x").unwrap().1,
-        BindingOrigin::Local
-    );
-
-    // All visible names become engine globals when this environment is installed.
-    let installed = Env::new()
-        .with_parent(&local)
-        .with_parent(&global)
-        .into_engine_globals();
-    assert_eq!(
-        installed.get_binding("local_only").unwrap().1,
-        BindingOrigin::EngineGlobal
-    );
-    assert_eq!(
-        installed.get_binding("engine_only").unwrap().1,
-        BindingOrigin::EngineGlobal
-    );
-}
-
-#[test]
-fn assigning_equal_values_creates_local_bindings() {
+fn closures_capture_local_bindings_equal_to_globals() {
     let values = IndexMap::from([("x".into(), Value::Int(1))]);
-    let global = Env::from_index_map(&values).unwrap().into_engine_globals();
-    for operation in 0..4 {
-        let mut local = global.clone();
-        match operation {
-            0 => { let _ = local.insert("x", Value::Int(1)); },
-            1 => { let _ = local.extend(&values); },
-            2 => local = local.expand(Env::from_index_map(&values).unwrap()),
-            3 => local = local.expand(Env::from_arc(Arc::new(values.clone())).unwrap()),
+    let mut globals = Env::from_index_map(&values).unwrap();
+    globals.insert("engine_only", Value::Int(3)).unwrap();
+    let mut engine = Engine::new(None).with_globals(globals.with_parent(&GLOBAL_ENV));
+    let local = Env::from_index_map(&values).unwrap();
+    let captured = |engine: &mut Engine, env: &Env| -> Vec<String> {
+        match engine.evaluate("fn -> x + engine_only + max(1, 2)", env).unwrap() {
+            Value::Func(function) => match function.as_ref() {
+                Function::User(closure) => closure.captures.keys().map(|name| name.to_string()).collect(),
+                _ => unreachable!(),
+            },
             _ => unreachable!(),
         }
-        assert_eq!(local.get_binding("x").unwrap().1, BindingOrigin::Local);
-        assert_eq!(
-            global.get_binding("x").unwrap().1,
-            BindingOrigin::EngineGlobal
-        );
+    };
+    assert!(captured(&mut engine, &Env::new()).is_empty());
+    for env in [local.clone(), local.solidified(), Env::merge(&[&local]), Env::new().with_parent(&local)] {
+        assert_eq!(captured(&mut engine, &env), ["x"]);
     }
-    let local = Env::from_index_map(&values).unwrap();
-    assert_eq!(
-        global
-            .merged(&local)
-            .solidified()
-            .get_binding("x")
-            .unwrap()
-            .1,
-        BindingOrigin::Local
-    );
+    let mut shadowing = Env::new();
+    shadowing.insert("engine_only", Value::Int(3)).unwrap();
+    assert_eq!(captured(&mut engine, &shadowing), ["engine_only"]);
 }
 
 /// Verifies that globals remain global unless a lexical binding shadows their name.
@@ -1527,19 +1474,19 @@ fn registered_methods_and_higher_order_helpers() {
         engine
             .evaluate("[1, 2, 3].map(fn value -> value * 2)", &env)
             .unwrap(),
-        Value::List(vec![Value::Int(2), Value::Int(4), Value::Int(6)].into())
+        Value::list(vec![Value::Int(2), Value::Int(4), Value::Int(6)].into())
     );
     assert_eq!(
         engine
             .evaluate("[1, 2, 3, 4].filter(fn value -> value % 2 == 0)", &env)
             .unwrap(),
-        Value::List(vec![Value::Int(2), Value::Int(4)].into())
+        Value::list(vec![Value::Int(2), Value::Int(4)].into())
     );
     assert_eq!(
         engine
             .evaluate("[1, 2, 3].cumul(fn total, value -> total + value)", &env)
             .unwrap(),
-        Value::List(vec![Value::Int(1), Value::Int(3), Value::Int(6)].into())
+        Value::list(vec![Value::Int(1), Value::Int(3), Value::Int(6)].into())
     );
     assert_eq!(
         engine
@@ -1606,7 +1553,7 @@ fn format_compile_fmt_and_split_fmt_str_agree() {
     let mut env = Env::new();
     env.insert("x", Value::Int(5)).unwrap();
     env.insert("name", Value::String("Violet".into())).unwrap();
-    env.insert("items", Value::List(Arc::from([Value::String("a".into())]))).unwrap();
+    env.insert("items", Value::list(List::from([Value::String("a".into())]))).unwrap();
     let cases = [
         ("plain text", "plain text"),
         ("", ""),
@@ -1637,7 +1584,7 @@ fn compiled_formats_are_strict_where_format_is_lenient() {
     let compiled = compile_fmt("hi $bob").unwrap();
     assert!(matches!(
         engine.evalexpr(&compiled, &env).unwrap_err().without_context(),
-        Error::UnknownVariable { .. }
+        Error::Lookup(LookupError::UnknownVariable { .. })
     ));
 
     assert_eq!(engine.format("${1} and ${".into(), &env).unwrap().as_ref(), "1 and ${");
@@ -1677,14 +1624,14 @@ fn list_expressions_and_comprehensions() {
     let mut env = Env::new();
     let _ = env.insert(
         "nums",
-        Value::List(vec![Value::Int(1), Value::Int(2), Value::Int(3)].into()),
+        Value::list(vec![Value::Int(1), Value::Int(2), Value::Int(3)].into()),
     );
     let _ = env.insert(
         "pairs",
-        Value::List(
+        Value::list(
             vec![
-                Value::List(vec![Value::Int(1), Value::Int(4)].into()),
-                Value::List(vec![Value::Int(2), Value::Int(5)].into()),
+                Value::list(vec![Value::Int(1), Value::Int(4)].into()),
+                Value::list(vec![Value::Int(2), Value::Int(5)].into()),
             ]
             .into(),
         ),
@@ -1693,13 +1640,13 @@ fn list_expressions_and_comprehensions() {
         engine
             .evaluate("[0] + [i + 1 for i in nums if i > 1]", &env)
             .unwrap(),
-        Value::List(vec![Value::Int(0), Value::Int(3), Value::Int(4)].into())
+        Value::list(vec![Value::Int(0), Value::Int(3), Value::Int(4)].into())
     );
     assert_eq!(
         engine
             .evaluate("[key + val for key, val in pairs]", &env)
             .unwrap(),
-        Value::List(vec![Value::Int(5), Value::Int(7)].into())
+        Value::list(vec![Value::Int(5), Value::Int(7)].into())
     );
 }
 
@@ -1754,7 +1701,7 @@ fn let_expressions_are_scoped_and_sequential() {
         engine
             .evaluate("let x = 2 for let y = x + 1 for [x, y]", &env)
             .unwrap(),
-        Value::List(vec![Value::Int(2), Value::Int(3)].into())
+        Value::list(vec![Value::Int(2), Value::Int(3)].into())
     );
     assert_eq!(env.get("x"), Some(&Value::Int(20)));
     assert!(env.get("y").is_none());
@@ -1768,7 +1715,7 @@ fn dictionary_expressions_and_comprehensions() {
     numbers.insert(Key("one".into()), Value::Int(1));
     numbers.insert(Key("two".into()), Value::Int(2));
     let mut env = Env::new();
-    let _ = env.insert("nums", Value::Dict(numbers.into()));
+    let _ = env.insert("nums", Value::dict(numbers.into()));
 
     let mut expected_merge = IndexMap::new();
     expected_merge.insert(Key("a".into()), Value::Int(3));
@@ -1777,14 +1724,14 @@ fn dictionary_expressions_and_comprehensions() {
         engine
             .evaluate("{'a': 1} + {'b': 2, 'a': 3}", &env)
             .unwrap(),
-        Value::Dict(expected_merge.into())
+        Value::dict(expected_merge.into())
     );
 
     assert_eq!(
         engine
             .evaluate("{key: val + 1 for key, val in nums if val > 1}", &env)
             .unwrap(),
-        Value::Dict(IndexMap::from([(Key("two".into()), Value::Int(3),)]).into())
+        Value::dict(IndexMap::from([(Key("two".into()), Value::Int(3),)]).into())
     );
 }
 
@@ -1814,7 +1761,7 @@ fn dictionary_formulas_are_delimited_correctly() {
                 &Env::new(),
             )
             .unwrap(),
-        Value::Dict(
+        Value::dict(
             IndexMap::from([(
                 Key("formule".into()),
                 Value::String("${id == 'record' and target == $target}".into()),
@@ -1826,7 +1773,7 @@ fn dictionary_formulas_are_delimited_correctly() {
         engine
             .evaluate(r##"{"formule": "${id == "record"}"}"##, &Env::new(),)
             .unwrap(),
-        Value::Dict(
+        Value::dict(
             IndexMap::from([(
                 Key("formule".into()),
                 Value::String("${id == \"record\"}".into()),
@@ -1898,7 +1845,7 @@ fn many_dice_are_approximated_in_constant_time() {
     assert!((1_000_000_000_000..=6_000_000_000_000).contains(&total));
     // Sums whose possible values exceed i64 report an overflow instead of wrapping.
     let error = engine.evaluate("dice(4000000000000000000, 6)", &env).unwrap_err();
-    assert!(matches!(error.without_context(), Error::Overflow(_)), "{error:#}");
+    assert!(matches!(error.without_context(), Error::Arithmetic(ArithmeticError::Overflow(_))), "{error:#}");
 }
 
 /// The approximation keeps the mean and spread of the exact distribution.
@@ -1923,7 +1870,7 @@ fn assert_allocation_limit(engine: &mut Engine, source: &str) {
     let started = std::time::Instant::now();
     let error = engine.evaluate(source, &Env::new()).unwrap_err();
     assert!(
-        matches!(error.without_context(), Error::AllocationLimit { .. }),
+        matches!(error.without_context(), Error::Limit(LimitError::Memory { .. })),
         "{source}: {error:#}"
     );
     assert!(started.elapsed() < std::time::Duration::from_secs(2), "{source} was slow");
@@ -2011,7 +1958,7 @@ fn diagnostics_of_huge_values_are_bounded() {
     assert!(message.contains("[[0, 1, 2,") && message.contains('…'), "{message}");
     assert!(message.len() < 2000, "{} bytes", message.len());
     // Small values keep their complete representation.
-    assert_eq!(Value::List(vec![Value::from("a"), Value::Int(1)].into()).diagnostic(), "['a', 1] (type list)");
+    assert_eq!(Value::list(vec![Value::from("a"), Value::Int(1)].into()).diagnostic(), "['a', 1] (type list)");
 }
 
 /// The step limit stops formulas that run for a long time in little memory.
@@ -2024,7 +1971,7 @@ fn step_limit_stops_long_running_formulas() {
     let error = engine
         .evaluate("reduce(range(100000), fn acc, x -> acc + x, 0)", &env)
         .unwrap_err();
-    assert!(matches!(error.without_context(), Error::StepLimit { limit: 10_000 }), "{error:#}");
+    assert!(matches!(error.without_context(), Error::Limit(LimitError::Steps { limit: 10_000 })), "{error:#}");
     // The count resets with each top-level evaluation.
     assert_eq!(engine.evaluate("1 + 2", &env).unwrap(), Value::Int(3));
     assert!(engine.steps() > 0 && engine.steps() < 10);
@@ -2032,7 +1979,7 @@ fn step_limit_stops_long_running_formulas() {
     let mut engine = Engine::new(Some(1)).with_max_steps(50);
     assert!(matches!(
         engine.evaluate("dice(100, 6)", &env).unwrap_err().without_context(),
-        Error::StepLimit { .. }
+        Error::Limit(LimitError::Steps { .. })
     ));
     // ...while the approximation above DICE_EXACT_LIMIT is a single step.
     assert!(engine.evaluate("dice(1000000, 6)", &env).is_ok());
@@ -2053,7 +2000,7 @@ fn limits_can_be_disabled() {
     assert_eq!(engine.evaluate("len(range(10000)) + len(range(10000))", &env).unwrap(), Value::Int(20000));
     // ...but an allocation the system cannot satisfy is still an error, not a crash.
     let error = engine.evaluate("range(1000000000000000000)", &env).unwrap_err();
-    assert!(matches!(error.without_context(), Error::AllocationFailed { .. }), "{error:#}");
+    assert!(matches!(error.without_context(), Error::Limit(LimitError::AllocationFailed { .. })), "{error:#}");
 }
 
 /// The lib tests run without the tracking allocator, so the memory limit is cumulative.
@@ -2069,14 +2016,467 @@ fn without_the_tracker_memory_is_cumulative() {
 #[test]
 fn env_rejects_invalid_identifiers() {
     let mut env = Env::new();
-    let error = env.insert("1invalid", Value::Int(42)).unwrap_err();
-    assert!(matches!(error.without_context(), Error::InvalidIdentifier { .. }), "{error:#}");
-    let error = env.insert("invalid-char!", Value::Int(42)).unwrap_err();
-    assert!(matches!(error.without_context(), Error::InvalidIdentifier { .. }), "{error:#}");
-    let error = env.insert("", Value::Int(42)).unwrap_err();
-    assert!(matches!(error.without_context(), Error::InvalidIdentifier { .. }), "{error:#}");
-    let error = env.insert("hello world", Value::Int(42)).unwrap_err();
-    assert!(matches!(error.without_context(), Error::InvalidIdentifier { .. }), "{error:#}");
-    let error = env.insert("if", Value::Int(42)).unwrap_err();
-    assert!(matches!(error.without_context(), Error::InvalidIdentifier { .. }), "{error:#}");
+    for name in ["1invalid", "invalid-char!", "", "hello world", "if"] {
+        let error = env.insert(name, Value::Int(42)).unwrap_err();
+        assert_eq!(error.name.as_ref(), name);
+        assert!(matches!(Error::from(error), Error::InvalidIdentifier(_)));
+    }
+}
+
+#[test]
+fn time_constructors_count_milliseconds_since_the_epoch() {
+    let mut engine = engine();
+    let mut eval = |source: &str| engine.evaluate(source, &Env::new()).unwrap();
+    assert_eq!(eval("time::date(1970, 1, 1)"), Value::Int(0));
+    assert_eq!(eval("time::date(2000, 1, 1)"), Value::Int(946_684_800_000));
+    assert_eq!(eval("time::date(1969, 12, 31, 23, 59, 59, 999)"), Value::Int(-1));
+    assert_eq!(eval("time::date(2024, 2, 29)"), Value::Int(1_709_164_800_000));
+    assert_eq!(eval("time::date(1, 1, 1)"), Value::Int(-62_135_596_800_000));
+    assert_eq!(eval("time::time(23, 59, 59, 999)"), Value::Int(86_399_999));
+    assert_eq!(eval("time::date(2026, 12, 24) + time::time(18, 30) == time::date(2026, 12, 24, 18, 30)"), Value::Bool(true));
+    assert_eq!(
+        eval("time::from_parts({'year': 2026, 'month': 12, 'day': 24, 'hour': 18, 'minute': 30})"),
+        eval("time::date(2026, 12, 24, 18, 30)"),
+    );
+    assert_eq!(eval("time::from_parts({})"), Value::Int(0));
+    assert_eq!(eval("time::from_parts({'hour': 1})"), Value::Int(3_600_000));
+}
+
+#[test]
+fn time_constructors_refuse_invalid_parts() {
+    for source in [
+        "time::date(2023, 2, 29)",
+        "time::date(2026, 13, 1)",
+        "time::date(2026, 4, 31)",
+        "time::time(24)",
+        "time::time(12, 60)",
+        "time::date(2026, 1, 1, 0, 0, 0, 1000)",
+        "time::from_parts({'minutes': 3})",
+    ] {
+        let error = engine().evaluate(source, &Env::new()).unwrap_err();
+        assert!(matches!(error.without_context(), Error::InvalidArgument(_)), "{source}: {error:#}");
+    }
+    let error = engine().evaluate("time::date(400000000, 1, 1)", &Env::new()).unwrap_err();
+    assert!(matches!(error.without_context(), Error::Arithmetic(ArithmeticError::Overflow(_))), "{error:#}");
+    let error = engine().evaluate("time::date(2026, 1)", &Env::new()).unwrap_err();
+    assert!(matches!(error.without_context(), Error::Arity { .. }), "{error:#}");
+}
+
+#[test]
+fn time_reads_the_parts_of_instants() {
+    let mut engine = engine();
+    let mut eval = |source: &str| engine.evaluate(source, &Env::new()).unwrap();
+    // Expected values from Python's `datetime`.
+    let cases: [(i64, [i64; 9]); 4] = [
+        (1_798_137_005_250, [2026, 12, 24, 18, 30, 5, 250, 4, 358]),
+        (-1, [1969, 12, 31, 23, 59, 59, 999, 3, 365]),
+        (-62_135_596_800_000, [1, 1, 1, 0, 0, 0, 0, 1, 1]),
+        (1_709_186_828_009, [2024, 2, 29, 6, 7, 8, 9, 4, 60]),
+    ];
+    let names = ["year", "month", "day", "hour", "minute", "second", "millisecond", "weekday", "yearday"];
+    for (instant, expected) in cases {
+        for (name, part) in names.iter().zip(expected) {
+            assert_eq!(eval(&format!("time::{name}({instant})")), Value::Int(part), "time::{name}({instant})");
+        }
+        assert_eq!(eval(&format!("time::from_parts(time::to_parts({instant}))")), Value::Int(instant));
+        assert_eq!(eval(&format!("time::date_of({instant}) + time::time_of({instant})")), Value::Int(instant));
+    }
+    assert_eq!(eval("time::time_of(-1)"), Value::Int(86_399_999));
+    assert_eq!(eval("time::date_of(-1)"), Value::Int(-86_400_000));
+}
+
+#[test]
+fn time_builds_and_measures_durations() {
+    let mut engine = engine();
+    let mut eval = |source: &str| engine.evaluate(source, &Env::new()).unwrap();
+    assert_eq!(eval("time::duration(1)"), Value::Int(86_400_000));
+    assert_eq!(eval("time::duration(0, 36) == time::duration(1, 12)"), Value::Bool(true));
+    assert_eq!(eval("time::duration(1, 2, 3, 4, 5)"), Value::Int(93_784_005));
+    assert_eq!(eval("time::duration(0, -1, 30)"), Value::Int(-1_800_000));
+    assert_eq!(eval("time::weeks(time::duration(15))"), Value::Int(2));
+    assert_eq!(eval("time::days(time::duration(1, 23))"), Value::Int(1));
+    assert_eq!(eval("time::hours(time::duration(0, 0, 150))"), Value::Int(2));
+    assert_eq!(eval("time::minutes(time::duration(0, 0, 0, 59))"), Value::Int(0));
+    assert_eq!(eval("time::seconds(1999)"), Value::Int(1));
+    // Rounded toward zero.
+    assert_eq!(eval("time::hours(time::duration(0, 0, -90))"), Value::Int(-1));
+    assert_eq!(eval("time::date(2026, 12, 25) - time::date(2026, 12, 24) == time::duration(1)"), Value::Bool(true));
+    let error = engine.evaluate("time::duration(200000000000)", &Env::new()).unwrap_err();
+    assert!(matches!(error.without_context(), Error::Arithmetic(ArithmeticError::Overflow(_))), "{error:#}");
+}
+
+#[test]
+fn time_moves_by_calendar_months_and_years() {
+    let mut engine = engine();
+    let mut eval = |source: &str| engine.evaluate(source, &Env::new()).unwrap();
+    let same = |eval: &mut dyn FnMut(&str) -> Value, left: &str, right: &str| {
+        assert_eq!(eval(left), eval(right), "{left} == {right}");
+    };
+    same(&mut eval, "time::add_months(time::date(2026, 1, 31, 8), 1)", "time::date(2026, 2, 28, 8)");
+    same(&mut eval, "time::add_months(time::date(2024, 1, 31), 1)", "time::date(2024, 2, 29)");
+    same(&mut eval, "time::add_months(time::date(2026, 12, 24), 2)", "time::date(2027, 2, 24)");
+    same(&mut eval, "time::add_months(time::date(2026, 1, 15), -13)", "time::date(2024, 12, 15)");
+    same(&mut eval, "time::add_years(time::date(2024, 2, 29), 1)", "time::date(2025, 2, 28)");
+    same(&mut eval, "time::add_years(time::date(2024, 2, 29), 4)", "time::date(2028, 2, 29)");
+    assert_eq!(eval("time::days_in_month(2024, 2)"), Value::Int(29));
+    assert_eq!(eval("time::days_in_month(2100, 2)"), Value::Int(28));
+    assert_eq!(eval("time::days_in_month(2026, 4)"), Value::Int(30));
+    assert_eq!(eval("[time::is_leap_year(y) for y in [1900, 2000, 2024, 2026]]"), eval("[false, true, true, false]"));
+    let error = engine.evaluate("time::days_in_month(2026, 0)", &Env::new()).unwrap_err();
+    assert!(matches!(error.without_context(), Error::InvalidArgument(_)), "{error:#}");
+}
+
+#[test]
+fn time_parses_instants() {
+    let mut engine = engine();
+    for (input, format, expected) in [
+        ("1970-01-01", "%Y-%m-%d", 0),
+        ("1970-01-01T00:00:00Z", "%Y-%m-%dT%H:%M:%SZ", 0),
+        ("1970-01-01 00:00:00.1", "%Y-%m-%d %H:%M:%S.%L", 100),
+        ("1970-01-01T00:00:00.123456Z", "%Y-%m-%dT%H:%M:%S.%LZ", 123),
+        ("1969-12-31T23:59:59.999Z", "%Y-%m-%dT%H:%M:%S.%LZ", -1),
+        ("1970-01-01T01:30:00+01:30", "%Y-%m-%dT%H:%M:%S%:z", 0),
+        ("1969-12-31T22:30:00-01:30", "%Y-%m-%dT%H:%M:%S%:z", 0),
+        ("2024-02-29", "%Y-%m-%d", 1_709_164_800_000),
+    ] {
+        let source = format!("time::parse('{input}', '{format}')");
+        assert_eq!(engine.evaluate(&source, &Env::new()).unwrap(), Value::Int(expected), "{input}");
+    }
+    for input in ["", "é", "1970-1-01", "2023-02-29", "2024-13-01",
+        "1970-01-01T24:00:00", "1970-01-01T00:00:60Z",
+        "1970-01-01T00:00:00.Z", "1970-01-01T00:00:00+24:00",
+        "1970-01-01T00:00:00Zextra"] {
+        let source = format!("time::parse('{input}')");
+        let error = engine.evaluate(&source, &Env::new()).unwrap_err();
+        assert!(matches!(error.without_context(), Error::InvalidArgument(_)), "{input}: {error:#}");
+    }
+    let error = engine.evaluate("time::parse('9223372036854775807-01-01')", &Env::new()).unwrap_err();
+    assert!(matches!(error.without_context(), Error::Arithmetic(_)), "{error:#}");
+}
+
+#[test]
+fn time_formats_instants() {
+    let mut engine = engine();
+    let mut eval = |source: &str| engine.evaluate(source, &Env::new()).unwrap();
+    let all = "%Y|%y|%m|%d|%H|%I|%p|%M|%S|%L|%j|%u|%a|%A|%b|%B|%F|%T|%%";
+    // Expected values from Python's `strftime`, with `%L` added.
+    for (instant, expected) in [
+        (1_798_137_005_250i64, "2026|26|12|24|18|06|PM|30|05|250|358|4|Thu|Thursday|Dec|December|2026-12-24|18:30:05|%"),
+        (-1, "1969|69|12|31|23|11|PM|59|59|999|365|3|Wed|Wednesday|Dec|December|1969-12-31|23:59:59|%"),
+        (-62_135_596_800_000, "0001|01|01|01|00|12|AM|00|00|000|001|1|Mon|Monday|Jan|January|0001-01-01|00:00:00|%"),
+    ] {
+        assert_eq!(eval(&format!("time::fmt({instant}, '{all}')")), Value::String(expected.into()));
+    }
+    assert_eq!(eval("time::fmt(0, 'on %A, %d %B %Y at %H:%M')"), Value::String("on Thursday, 01 January 1970 at 00:00".into()));
+    for source in ["time::fmt(0, '%Q')", "time::fmt(0, 'ends with %')"] {
+        let error = engine.evaluate(source, &Env::new()).unwrap_err();
+        assert!(matches!(error.without_context(), Error::InvalidArgument(_)), "{source}: {error:#}");
+    }
+}
+
+#[test]
+fn paths_read_namespaces_and_the_root() {
+    let mut engine = engine();
+    engine.add_global(&["geo", "units"], "meter", Value::Int(1)).unwrap();
+    engine.add_global(&["geo"], "origin", Value::Int(1)).unwrap();
+    let mut eval = |source: &str| engine.evaluate(source, &Env::new()).unwrap();
+    assert_eq!(eval("geo::units::meter + geo::origin"), Value::Int(2));
+    assert_eq!(eval("::geo::origin"), Value::Int(1));
+    assert_eq!(eval("::time::year(0)"), Value::Int(1970));
+    assert_eq!(eval("::max(1, 2)"), Value::Int(2));
+    assert_eq!(eval("::int"), Value::Type(Type::Int));
+    // Only local bindings shadow a namespace; `::` reaches it past them.
+    assert_eq!(eval("let max = fn a, b -> 0 for ::max(1, 2)"), Value::Int(2));
+    assert_eq!(eval("let geo = 5 for ::geo::origin + geo"), Value::Int(6));
+    let error = engine.evaluate("let geo = 5 for geo::origin", &Env::new()).unwrap_err();
+    assert!(matches!(error.without_context(), Error::Lookup(LookupError::ShadowedNamespace { .. })), "{error:#}");
+    assert!(format!("{error:#}").contains("::geo::origin"), "{error:#}");
+    for source in ["geo::missing", "missing::origin", "::missing", "geo::units"] {
+        let error = engine.evaluate(source, &Env::new()).unwrap_err();
+        assert!(matches!(error.without_context(), Error::Lookup(LookupError::UnknownPath { .. })), "{source}: {error:#}");
+    }
+    let error = engine.evaluate("geo::1", &Env::new()).unwrap_err();
+    assert!(matches!(error.without_context(), Error::Syntax { kind: SyntaxError::ExpectedPathSegment { .. }, .. }), "{error:#}");
+}
+
+#[test]
+fn double_colons_inside_brackets_separate_slice_bounds() {
+    let mut engine = engine();
+    engine.add_global(&["geo"], "origin", Value::Int(1)).unwrap();
+    let mut env = Env::new();
+    env.insert("n", Value::Int(2)).unwrap();
+    let mut eval = |source: &str| engine.evaluate(source, &env).unwrap();
+    let list = |values: &[i64]| Value::list(values.iter().copied().map(Value::Int).collect::<Vec<_>>().into());
+    assert_eq!(eval("[1, 2, 3, 4][::2]"), list(&[1, 3]));
+    assert_eq!(eval("[1, 2, 3, 4][1::2]"), list(&[2, 4]));
+    assert_eq!(eval("[1, 2, 3, 4][::-1]"), list(&[4, 3, 2, 1]));
+    assert_eq!(eval("[1, 2, 3, 4][n::n]"), list(&[3]));
+    assert_eq!(eval("[10, 20][(geo::origin)]"), Value::Int(20));
+    assert_eq!(eval("[10, 20, 30][::(::geo::origin)]"), list(&[10, 20, 30]));
+    assert_eq!(eval("[10, 20, 30][[geo::origin][0]]"), Value::Int(20));
+    assert_eq!(eval("[10, 20, 30][abs(geo::origin)]"), Value::Int(20));
+    // A path in a slice bound displays in parentheses, so the text parses back the same.
+    for source in ["xs[(geo::origin)]", "xs[(geo::origin):]", "xs[::(::geo::origin)]"] {
+        let expression = compile_expr(source).unwrap();
+        assert_eq!(compile_expr(&expression.to_string()).unwrap(), expression, "{source} -> {expression}");
+    }
+}
+
+#[test]
+fn namespaced_builtins_serialize_under_their_path() {
+    let mut engine = engine();
+    let date = engine.evaluate("time::date", &Env::new()).unwrap();
+    assert_eq!(date.to_string(), "<builtin time::date>");
+    let json = serde_json::to_string(&date).unwrap();
+    assert!(json.contains(r#""namespace":["time"]"#), "{json}");
+    let mut env = Env::new();
+    env.insert("f", serde_json::from_str(&json).unwrap()).unwrap();
+    assert_eq!(engine.evaluate("f(1970, 1, 2)", &env).unwrap(), Value::Int(86_400_000));
+    // A host built-in takes the namespace it is registered in.
+    let (_, triple) = Value::func("triple", |arguments, _, _| Ok(Value::Int(arguments[0].to_i64()? * 3)));
+    engine.add_global(&["host"], "triple", triple).unwrap();
+    let triple = engine.evaluate("host::triple", &Env::new()).unwrap();
+    let json = serde_json::to_string(&triple).unwrap();
+    let mut env = Env::new();
+    env.insert("g", serde_json::from_str(&json).unwrap()).unwrap();
+    assert_eq!(engine.evaluate("g(2)", &env).unwrap(), Value::Int(6));
+    let error = Engine::new(None).evaluate("g(2)", &env).unwrap_err();
+    assert!(matches!(error.without_context(), Error::Registry(RegistryError::MissingBuiltin { .. })), "{error:#}");
+    assert!(format!("{error:#}").contains("host::triple"), "{error:#}");
+    let error = engine.add_global(&["bad name"], "x", Value::Null).unwrap_err();
+    assert!(matches!(error, RegistryError::ReservedName(_)));
+}
+
+/// Builds an environment from `(name, int)` pairs, in `namespace` when given.
+fn namespaced_env(namespace: Option<&[&str]>, values: &[(&str, i64)]) -> Env<'static> {
+    let values = values.iter().map(|(name, value)| (Arc::from(*name), Value::Int(*value))).collect::<IndexMap<_, _>>();
+    let env = Env::from_index_map(&values).unwrap();
+    match namespace {
+        Some(namespace) => env.with_namespace(namespace).unwrap(),
+        None => env,
+    }
+}
+
+#[test]
+fn environments_in_a_namespace_answer_only_their_paths() {
+    let mut engine = engine();
+    engine.add_global(&["geo"], "origin", Value::Int(100)).unwrap();
+    engine.add_global(&["geo"], "meter", Value::Int(10)).unwrap();
+    let free = namespaced_env(None, &[("x", 2)]);
+    let geo = namespaced_env(Some(&["geo"]), &[("origin", 1), ("x", 5)]);
+    let root = namespaced_env(Some(&[]), &[("x", 3), ("r", 4), ("max", 7), ("geo", 0)]);
+    let env = Env::new().with_parent(&free).with_parent(&geo).with_parent(&root);
+    let mut eval = |source: &str| engine.evaluate(source, &env);
+    for (source, expected) in [
+        ("geo::origin", 1),
+        ("geo::x", 5),
+        // The engine's `geo` answers what the environment's lacks.
+        ("geo::meter", 10),
+        ("x", 2),
+        ("::x", 3),
+        ("r + ::r", 8),
+        // The root namespace of the environment comes before the engine globals.
+        ("max", 7),
+        ("::max", 7),
+        // A root-namespace binding does not shadow a namespace.
+        ("geo + geo::origin", 1),
+    ] {
+        assert_eq!(eval(source).unwrap(), Value::Int(expected), "{source}");
+    }
+    let error = eval("origin").unwrap_err();
+    assert!(matches!(error.without_context(), Error::Lookup(LookupError::UnknownVariable { .. })), "{error:#}");
+    let error = eval("let geo = 1 for geo::origin").unwrap_err();
+    assert!(matches!(error.without_context(), Error::Lookup(LookupError::ShadowedNamespace { .. })), "{error:#}");
+    assert_eq!(eval("let geo = 1 for ::geo::origin + geo").unwrap(), Value::Int(2));
+    // A free host binding shadows a namespace like a local one.
+    let shadowing = namespaced_env(None, &[("geo", 1)]);
+    let env = Env::new().with_parent(&shadowing).with_parent(&geo);
+    let error = engine.evaluate("geo::origin", &env).unwrap_err();
+    assert!(matches!(error.without_context(), Error::Lookup(LookupError::ShadowedNamespace { .. })), "{error:#}");
+    assert_eq!(engine.evaluate("::geo::origin", &env).unwrap(), Value::Int(1));
+    let error = Env::new().with_namespace(&["bad name"]).unwrap_err();
+    assert_eq!(error.name.as_ref(), "bad name");
+}
+
+#[test]
+fn solidified_environments_keep_namespaces_and_lookups() {
+    let mut engine = engine();
+    let free = namespaced_env(None, &[("x", 1), ("f", 6)]);
+    let root = namespaced_env(Some(&[]), &[("x", 2), ("y", 3)]);
+    let geo = namespaced_env(Some(&["geo"]), &[("a", 4)]);
+    let geo_more = namespaced_env(Some(&["geo"]), &[("a", 40), ("b", 5)]);
+    let empty = Env::new();
+    let root_top = namespaced_env(Some(&[]), &[("z", 9)]);
+    let chains = [
+        Env::new().with_parent(&free).with_parent(&root).with_parent(&geo).with_parent(&geo_more),
+        // A root binding before a free one of the same name keeps hiding it.
+        Env::new().with_parent(&root).with_parent(&free).with_parent(&geo_more).with_parent(&geo),
+        empty.clone().with_parent(&geo).with_parent(&free).with_parent(&root),
+        // Solidifying a root-namespace environment with free bindings behind it.
+        root_top.clone().with_parent(&free).with_parent(&root).with_parent(&geo),
+        geo.clone().with_parent(&root).with_parent(&free),
+    ];
+    let sources = ["x", "::x", "y", "::y", "geo::a", "geo::b", "f", "z", "::z"];
+    for chain in &chains {
+        let solidified = chain.solidified();
+        for source in sources {
+            let expected = engine.evaluate(source, chain).map_err(|error| error.without_context().clone());
+            let found = engine.evaluate(source, &solidified).map_err(|error| error.without_context().clone());
+            match (&expected, &found) {
+                (Ok(expected), Ok(found)) => assert_eq!(expected, found, "{source} in {chain:?}"),
+                (Err(_), Err(_)) => {}
+                _ => panic!("{source}: {expected:?} before solidifying, {found:?} after"),
+            }
+        }
+    }
+    assert_eq!(chains[1].solidified().namespace(), None);
+    assert_eq!(geo.clone().with_parent(&geo_more).solidified().namespace().unwrap().len(), 1);
+    // Expanding with another namespace keeps both.
+    let expanded = free.clone().expand(geo.clone());
+    assert_eq!(engine.evaluate("x + geo::a", &expanded).unwrap(), Value::Int(5));
+}
+
+#[test]
+fn engine_globals_take_the_namespaces_they_are_given() {
+    let (_, triple) = Value::func("triple", |arguments, _, _| Ok(Value::Int(arguments[0].to_i64()? * 3)));
+    let mut geo = Env::new();
+    geo.insert("triple", triple).unwrap();
+    let geo = geo.with_namespace(&["geo"]).unwrap();
+    let free = namespaced_env(None, &[("k", 2)]);
+    let globals = Env::new().with_parent(&free).with_parent(&geo).with_parent(&GLOBAL_ENV).solidified();
+    let mut engine = Engine::new(None).with_globals(globals);
+    assert_eq!(engine.evaluate("geo::triple(k) + ::k + time::year(0)", &Env::new()).unwrap(), Value::Int(1978));
+    let triple = engine.evaluate("geo::triple", &Env::new()).unwrap();
+    assert!(serde_json::to_string(&triple).unwrap().contains(r#""namespace":["geo"]"#));
+    // A closure captures root-namespace host bindings, and leaves the engine globals dynamic.
+    let root = namespaced_env(Some(&[]), &[("r", 4)]);
+    let closure = engine.evaluate("fn -> r + k", &root).unwrap();
+    assert_eq!(closure.call(&[], &mut engine, &Env::new()).unwrap(), Value::Int(6));
+}
+
+#[test]
+fn characters_have_literals_and_convert_to_and_from_integers() {
+    let mut engine = engine();
+    let env = Env::new();
+    for (source, expected) in [
+        ("c'a'", Value::Char('a')),
+        ("c\"'\"", Value::Char('\'')),
+        ("c'\\n'", Value::Char('\n')),
+        ("c'\\u00e9'", Value::Char('é')),
+        ("char(97)", Value::Char('a')),
+        ("char('z')", Value::Char('z')),
+        ("char(c'z')", Value::Char('z')),
+        ("int(c'a')", Value::Int(97)),
+        ("str(c'a')", Value::String("a".into())),
+        ("len(c'a')", Value::Int(1)),
+        ("bool(c' ')", Value::Bool(true)),
+    ] {
+        assert_eq!(engine.evaluate(source, &env).unwrap(), expected, "{source}");
+    }
+    for source in ["char(-1)", "char(55296)", "char(1114112)", "char('')", "char('ab')"] {
+        let error = engine.evaluate(source, &env).unwrap_err();
+        assert!(matches!(error.without_context(), Error::Conversion(ConversionError::InvalidChar { .. })), "{source}: {error:#}");
+    }
+    // `c` stays a name when no quote follows it.
+    let mut named = Env::new();
+    let _ = named.insert("c", Value::Int(2));
+    assert_eq!(engine.evaluate("c + c", &named).unwrap(), Value::Int(4));
+    assert_eq!(Value::Char('\'').repr().as_ref(), "c'\\''");
+    assert_eq!(engine.evaluate(&Value::Char('\'').repr(), &env).unwrap(), Value::Char('\''));
+    assert_eq!(Value::Char('a').display(), "a");
+    assert_eq!(engine.format("${c'x'}!".into(), &env).unwrap().as_ref(), "x!");
+}
+
+#[test]
+fn strings_index_and_iterate_as_characters() {
+    let mut engine = engine();
+    let env = Env::new();
+    for (source, expected) in [
+        ("'abc'[0]", Value::Char('a')),
+        ("'abc'[-1]", Value::Char('c')),
+        ("'héllo'[1]", Value::Char('é')),
+        ("'héllo'.1", Value::Char('é')),
+        ("[x for x in 'ab']", Value::list(vec![Value::Char('a'), Value::Char('b')].into())),
+        ("list('ab')", Value::list(vec![Value::Char('a'), Value::Char('b')].into())),
+        ("'abc'[1:]", Value::String("bc".into())),
+    ] {
+        assert_eq!(engine.evaluate(source, &env).unwrap(), expected, "{source}");
+    }
+    // Formulas written for one-character strings keep working.
+    for source in [
+        "'abc'[0] == 'a'",
+        "'abc'[0].upper() == 'A'",
+        "'abc'[0] + 'bc' == 'abc'",
+        "[x for x in 'ab'] == ['a', 'b']",
+        "'abc'[0] in 'cat'",
+    ] {
+        assert_eq!(engine.evaluate(source, &env).unwrap(), Value::Bool(true), "{source}");
+    }
+}
+
+#[test]
+fn characters_compare_and_concatenate_with_strings() {
+    let mut engine = engine();
+    let env = Env::new();
+    for source in [
+        "c'a' == 'a' and 'a' == c'a'",
+        "c'a' != 'ab' and c'a' != c'b'",
+        "c'a' < c'b' and c'a' < 'ab' and 'b' > c'a'",
+        "c'a' + c'b' == 'ab'",
+        "c'a' + 'bc' == 'abc' and 'ab' + c'c' == 'abc'",
+        "c'-' * 3 == '---' and 2 * c'x' == 'xx'",
+        "'a-b'.replace(c'-', c'+') == 'a+b'",
+        "'a,b'.split(c',') == ['a', 'b']",
+        "'abc'.indexof(c'c') == 2 and indexof('abc', c'b') == 1",
+        "'abc'.startswith(c'a') and 'abc'.endswith(c'c')",
+        "['a', 'b'].join(c'/') == 'a/b'",
+        "c'ß'.upper() == 'SS' and c'É'.lower() == 'é'",
+    ] {
+        assert_eq!(engine.evaluate(source, &env).unwrap(), Value::Bool(true), "{source}");
+    }
+    assert_eq!(
+        engine.evaluate("['b', c'a', c'c', 'ab'].sort()", &env).unwrap(),
+        Value::list(vec![Value::Char('a'), "ab".into(), "b".into(), Value::Char('c')].into())
+    );
+    // Keys keep types apart, as `1` and `1.0` do.
+    assert!(!Value::Char('a').strict_eq(&"a".into()));
+    assert!(engine.evaluate("{'a': 1}[c'a']", &env).is_err());
+    assert_eq!(engine.evaluate("{c'a': 1}[c'a']", &env).unwrap(), Value::Int(1));
+    assert!(engine.evaluate("c'a' + 1", &env).is_err());
+}
+
+#[test]
+fn characters_and_strings_share_character_tests() {
+    let mut engine = engine();
+    let env = Env::new();
+    for (source, expected) in [
+        ("c'a'.isalpha()", true), ("c'1'.isalpha()", false),
+        ("c'7'.isdigit()", true), ("c'½'.isdigit()", false),
+        ("c'½'.isnumeric()", true), ("c'a'.isalnum()", true),
+        ("c'_'.isword()", true), ("c'-'.isword()", false),
+        ("c'\\t'.isspace()", true), ("c'A'.isupper()", true),
+        ("c'a'.islower()", true), ("c'é'.isascii()", false),
+        ("c'!'.ispunct()", true), ("c'a'.ispunct()", false),
+        ("'abc'.isalpha()", true), ("'ab1'.isalpha()", false),
+        ("''.isalpha()", false), ("''.isspace()", false),
+        ("'123'.isdigit()", true), ("'snake_case'.isword()", true),
+        ("'HI'.isupper()", true), ("'Hi'.isupper()", false),
+        ("' \\n'.isspace()", true), ("'été'.isascii()", false),
+    ] {
+        assert_eq!(engine.evaluate(source, &env).unwrap(), Value::Bool(expected), "{source}");
+    }
+}
+
+#[test]
+fn characters_serialize_apart_from_strings() {
+    for value in [Value::Char('a'), Value::Char('\''), Value::Char('🎲')] {
+        let json = serde_json::to_string(&value).unwrap();
+        let restored: Value = serde_json::from_str(&json).unwrap();
+        assert!(restored.strict_eq(&value), "{json}");
+    }
+    let text: Value = serde_json::from_str(&serde_json::to_string(&Value::String("a".into())).unwrap()).unwrap();
+    assert!(!text.strict_eq(&Value::Char('a')));
+    let ast = Expr::Literal(Value::Char('x'));
+    let saved = serde_json::to_string(&ExprSerializer::try_from(&ast).unwrap()).unwrap();
+    assert_eq!(Expr::try_from(serde_json::from_str::<ExprSerializer>(&saved).unwrap()).unwrap(), ast);
 }

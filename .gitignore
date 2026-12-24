@@ -7,3 +7,9 @@
 *.codex
 
 .env
+
+*__pycache__
+
+pyformulas/dist
+
+ignore

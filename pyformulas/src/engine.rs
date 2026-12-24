@@ -1,4 +1,6 @@
-use pyo3::{prelude::*, types::PyDict};
+use std::sync::Arc;
+
+use pyo3::{exceptions::PyValueError, prelude::*, types::{PyDict, PyType}};
 use typed_arena::Arena;
 
 use crate::{env::Env, errors::to_py_err, expr::Expr, values::ev_to_py};
@@ -25,6 +27,9 @@ impl Engine {
         allow_alloc: Option<bool>,
     ) -> PyResult<Self> {
         let mut inner = formulas::Engine::new(seed);
+        if !builtins {
+            inner = inner.without_namespaces();
+        }
         if globals.is_some() || !builtins {
             let user = Env::coerce(py, globals)?;
             let globals = if builtins {
@@ -49,6 +54,47 @@ impl Engine {
             inner = inner.with_allow_alloc(allow_alloc);
         }
         Ok(Self { inner })
+    }
+
+    /// `register(cls, name=None)`: makes the Python class `cls` a formula type, named `name`
+    /// or `cls.__name__`. `name` may be a path, such as `"geo::Point"`, to put the type in a
+    /// namespace. Formulas call it to construct instances, and its public classmethods and
+    /// staticmethods are members of the type.
+    #[pyo3(signature = (cls, name=None))]
+    pub fn register(&mut self, py: Python<'_>, cls: &Bound<'_, PyType>, name: Option<String>) -> PyResult<()> {
+        let name = match name {
+            Some(name) => name,
+            None => cls.name()?.to_string(),
+        };
+        let path = formulas::parse_path(&name)
+            .filter(|path| !path.is_empty() && path.iter().all(|segment| segment.as_ref() != "args"))
+            .ok_or_else(|| PyValueError::new_err(format!("`{name}` cannot name a formula type: each segment must be an identifier, and not a keyword or a built-in type")))?;
+        let (constructor, resolver, static_methods) = crate::objects::class_type(py, cls, &path)?;
+        // `register_runtime` takes the engine by value: lend it a placeholder meanwhile.
+        let engine = std::mem::replace(&mut self.inner, formulas::Engine::new(None));
+        match engine.register_runtime(path.clone(), constructor, resolver, Arc::default(), static_methods) {
+            Ok(engine) => {
+                self.inner = engine;
+                crate::objects::remember(cls, path);
+                Ok(())
+            }
+            Err(engine) => {
+                self.inner = engine;
+                Err(PyValueError::new_err(format!("A type named `{name}` is already registered")))
+            }
+        }
+    }
+
+    /// `add_global(path, value)`: binds `value` to the global `path`, such as `"geo::origin"`,
+    /// creating its namespace if needed. A path of one name binds a global of the root
+    /// namespace. Formulas read it as `geo::origin`.
+    pub fn add_global(&mut self, py: Python<'_>, path: &str, value: Py<PyAny>) -> PyResult<()> {
+        let invalid = || PyValueError::new_err(format!("`{path}` cannot name a global: each segment must be an identifier"));
+        let segments = formulas::parse_path(path).ok_or_else(invalid)?;
+        let (name, namespace) = segments.split_last().ok_or_else(invalid)?;
+        let namespace = namespace.iter().map(|segment| segment.as_ref()).collect::<Vec<_>>();
+        let value = crate::values::py_to_ev(py, value)?;
+        self.inner.add_global(&namespace, name, value).map_err(|error| PyValueError::new_err(error.to_string()))
     }
 
     /// `eval(expr, env=None, **vars)`: `expr` is a `str` or a compiled `Expr`;
