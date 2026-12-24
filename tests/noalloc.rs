@@ -22,7 +22,7 @@
 //! NOALLOC_TRACE=1 cargo test --test noalloc let_simple -- --nocapture
 //! ```
 
-use formulas::{ArithmeticError, LimitError, LookupError, Env, Error, Value, Engine, Parser, Tokenizer};
+use formulas::{ArithmeticError, ConversionError, LimitError, LookupError, Env, Error, Value, Engine, Parser, Tokenizer};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 
@@ -223,6 +223,7 @@ mod scalars {
         bool_literal: "True",
         null_literal: "null",
         string_literal: "'constant'",
+        char_literal: "c'a'",
         variable: "x",
         string_variable: "s",
         list_variable: "xs",
@@ -264,6 +265,9 @@ mod access {
         full_list_slice: "xs[:]",
         full_string_slice: "s[0:5:1]",
         clamped_full_slice: "xs[-10:10]",
+        string_index: "s[0]",
+        negative_string_index: "s[-1]",
+        string_index_equals_string: "s[0] == 'h'",
     }
 }
 
@@ -281,6 +285,14 @@ mod builtins {
         sum_function: "sum(xs)",
         dict_len: "d.len()",
         string_starts_with: "s.startswith('he')",
+        string_starts_with_char: "s.startswith(c'h')",
+        char_in_string: "c'e' in s",
+        char_order: "c'a' < c'b' and c'b' < 'c'",
+        char_from_int: "char(97)",
+        char_from_string: "char('a')",
+        int_from_char: "int(s[0])",
+        char_predicate: "c'a'.isalpha() and not c'a'.isdigit()",
+        string_predicate: "s.isalpha() and s.islower()",
         int_conversion: "int(x)",
         float_conversion: "float(n)",
         bool_conversion: "bool(n)",
@@ -355,10 +367,14 @@ mod refused {
         string_repeat_zero: "s * 0",
         list_slice: "xs[0:2]",
         string_slice: "s[1:3]",
-        string_index: "s[0]",
         closure_creation: "fn v -> v",
         to_str: "str(x)",
         str_to_list: "list(s)",
+        char_concat: "c'a' + c'b'",
+        char_string_concat: "s + c'!'",
+        char_repeat: "c'a' * 2",
+        char_upper: "c'a'.upper()",
+        char_to_str: "str(c'a')",
         range_call: "range(3)",
         eval_call: "eval('1')",
         map_call: "xs.map(double)",
@@ -399,6 +415,8 @@ mod errors {
         shadowed_namespace: "let time = 1 for time::year(n)" => Error::Lookup(LookupError::ShadowedNamespace { .. }),
         shadowed_host_namespace: "let geo = 1 for geo::origin" => Error::Lookup(LookupError::ShadowedNamespace { .. }),
         invalid_date: "time::date(2026, 2, 30)" => Error::InvalidArgument(_),
+        invalid_char_code: "char(-1)" => Error::Conversion(ConversionError::InvalidChar { .. }),
+        invalid_char_text: "char(s)" => Error::Conversion(ConversionError::InvalidChar { .. }),
     }
 
     /// The step budget is part of the real-time story: a runaway formula must stop

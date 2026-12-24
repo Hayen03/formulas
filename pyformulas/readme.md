@@ -204,6 +204,7 @@ except FormulaError as error:
 | int (64-bit) | `int`. A Python `int` outside the 64-bit range raises `OverflowError`. |
 | float | `float` |
 | string | `str` |
+| character (`c'a'`) | `Char`, built from Python as `Char("a")` or `Char(97)`. It compares with strings as the string holding only it: `Char("a") == "a"`. A Python `str` always becomes a formula string. |
 | list | `list`. Tuples are also accepted and become lists. |
 | dictionary | `dict` |
 | function | `Function` |

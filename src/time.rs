@@ -51,6 +51,8 @@ pub(crate) fn functions() -> IndexMap<Arc<str>, Value> {
         ("days_in_month", days_in_month_of),
         ("is_leap_year", is_leap_year_of),
         ("fmtdt", fmtdt),
+        ("now", now),
+        ("parse", parse),
     ] {
         let name: Arc<str> = name.into();
         let function = Function::Builtin { namespace: namespace.clone(), name: name.clone(), ty: None, func: Arc::new(func) };
@@ -554,4 +556,254 @@ pub fn fmtdt(
         written.expect("writing to a String cannot fail");
     }
     Ok(Value::String(output.into()))
+}
+
+pub fn now(
+    arguments: &[Value],
+    _formula: &mut Engine,
+    _env: &Env,
+) -> Result<Value> {
+    expect_arity("time::now", arguments, 0)?;
+    let instant = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("system time before UNIX EPOCH")
+        .as_millis() as i64;
+    Ok(Value::Int(instant))
+}
+
+pub fn parse(
+    arguments: &[Value],
+    _formula: &mut Engine,
+    _env: &Env,
+) -> Result<Value> {
+    expect_arity("time::parse", arguments, 2)?;
+    let Value::String(input) = &arguments[0] else {
+        bail!(Type, "time::parse requires a string as the first argument, got {}", arguments[0].diagnostic());
+    };
+    let Value::String(format) = &arguments[1] else {
+        bail!(Type, "time::parse requires a string as the second argument, got {}", arguments[1].diagnostic());
+    };
+    // Keep the cursor and fields on the stack; successful parsing needs no allocation.
+    struct Parser<'a> {
+        input: &'a [u8],
+        parts: [Option<i64>; 7],
+        yearday: Option<i64>,
+        weekday: Option<i64>,
+        hour12: Option<i64>,
+        pm: Option<i64>,
+        short_year: Option<i64>,
+    }
+
+    fn set(slot: &mut Option<i64>, value: i64) -> Result<()> {
+        if slot.is_some_and(|previous| previous != value) {
+            bail!(InvalidArgument, "time::parse: conflicting fields");
+        }
+        *slot = Some(value);
+        Ok(())
+    }
+
+    impl Parser<'_> {
+        fn literal(&mut self, literal: &[u8]) -> Result<()> {
+            let Some(rest) = self.input.strip_prefix(literal) else {
+                bail!(InvalidArgument, "time::parse: input does not match the format");
+            };
+            self.input = rest;
+            Ok(())
+        }
+
+        fn number(&mut self, width: usize) -> Result<i64> {
+            let Some(digits) = self.input.get(..width) else {
+                bail!(InvalidArgument, "time::parse: missing digits");
+            };
+            let mut value = 0i64;
+            for &digit in digits {
+                if !digit.is_ascii_digit() {
+                    bail!(InvalidArgument, "time::parse: expected digits");
+                }
+                let Some(next) = value.checked_mul(10).and_then(|n| n.checked_add((digit - b'0') as i64)) else {
+                    bail!(InvalidArgument, "time::parse: number is too large");
+                };
+                value = next;
+            }
+            self.input = &self.input[width..];
+            Ok(value)
+        }
+
+        fn name(&mut self, names: &[&str], short: bool) -> Result<i64> {
+            for (index, name) in names.iter().enumerate() {
+                let bytes = name.as_bytes();
+                let bytes = if short { &bytes[..3] } else { bytes };
+                if let Some(rest) = self.input.strip_prefix(bytes) {
+                    self.input = rest;
+                    return Ok(index as i64 + 1);
+                }
+            }
+            bail!(InvalidArgument, "time::parse: expected a calendar name");
+        }
+
+        fn format(&mut self, format: &[u8]) -> Result<()> {
+            let mut cursor = 0;
+            while cursor < format.len() {
+                if format[cursor] != b'%' {
+                    self.literal(&format[cursor..cursor + 1])?;
+                    cursor += 1;
+                    continue;
+                }
+                let Some(&directive) = format.get(cursor + 1) else {
+                    bail!(InvalidArgument, "time::parse: the format ends with a lone `%`");
+                };
+                cursor += 2;
+                match directive {
+                    b'Y' => {
+                        let negative = self.input.first() == Some(&b'-');
+                        if negative || self.input.first() == Some(&b'+') {
+                            self.input = &self.input[1..];
+                        }
+                        // Adjacent numeric fields use the formatter's minimum year width.
+                        let adjacent = format.get(cursor).is_some_and(u8::is_ascii_digit)
+                            || (format.get(cursor) == Some(&b'%')
+                                && format.get(cursor + 1).is_some_and(|d| b"YymdHIMSLju".contains(d)));
+                        let minimum = if negative { 3 } else { 4 };
+                        let width = if adjacent { minimum } else {
+                            self.input.iter().take_while(|b| b.is_ascii_digit()).count()
+                        };
+                        if width < minimum {
+                            bail!(InvalidArgument, "time::parse: year has too few digits");
+                        }
+                        let year = self.number(width)?;
+                        set(&mut self.parts[0], if negative { -year } else { year })?;
+                    }
+                    b'y' => {
+                        let value = self.number(2)?;
+                        set(&mut self.short_year, value)?;
+                    }
+                    b'm' | b'd' | b'H' | b'M' | b'S' | b'L' => {
+                        let index = match directive {
+                            b'm' => 1, b'd' => 2, b'H' => 3,
+                            b'M' => 4, b'S' => 5, _ => 6,
+                        };
+                        let value = self.number(if directive == b'L' { 3 } else { 2 })?;
+                        set(&mut self.parts[index], value)?;
+                    }
+                    b'I' => {
+                        let value = self.number(2)?;
+                        check_part("time::parse", "12-hour hour", value, 1, 12)?;
+                        set(&mut self.hour12, value)?;
+                    }
+                    b'p' => {
+                        let value = if self.input.starts_with(b"AM") { 0 } else { 1 };
+                        self.literal(if value == 0 { b"AM" } else { b"PM" })?;
+                        set(&mut self.pm, value)?;
+                    }
+                    b'j' => {
+                        let value = self.number(3)?;
+                        set(&mut self.yearday, value)?;
+                    }
+                    b'u' => {
+                        let value = self.number(1)?;
+                        check_part("time::parse", "weekday", value, 1, 7)?;
+                        set(&mut self.weekday, value)?;
+                    }
+                    b'a' | b'A' => {
+                        let value = self.name(&WEEKDAYS, directive == b'a')?;
+                        set(&mut self.weekday, value)?;
+                    }
+                    b'b' | b'B' => {
+                        let value = self.name(&MONTHS, directive == b'b')?;
+                        set(&mut self.parts[1], value)?;
+                    }
+                    b'F' => self.format(b"%Y-%m-%d")?,
+                    b'T' => self.format(b"%H:%M:%S")?,
+                    b'%' => self.literal(b"%")?,
+                    _ => bail!(InvalidArgument, "time::parse: unknown directive `%{}`", directive as char),
+                }
+            }
+            Ok(())
+        }
+    }
+
+    let mut parser = Parser {
+        input: input.as_bytes(), parts: [None; 7], yearday: None,
+        weekday: None, hour12: None, pm: None, short_year: None,
+    };
+    parser.format(format.as_bytes())?;
+    if !parser.input.is_empty() {
+        bail!(InvalidArgument, "time::parse: trailing input");
+    }
+    if let Some(short_year) = parser.short_year {
+        if let Some(year) = parser.parts[0] {
+            if year.rem_euclid(100) != short_year {
+                bail!(InvalidArgument, "time::parse: conflicting years");
+            }
+        } else {
+            // Conventional strptime pivot: 00..68 are 2000..2068, 69..99 are 1969..1999.
+            parser.parts[0] = Some(short_year + if short_year <= 68 { 2000 } else { 1900 });
+        }
+    }
+    if let Some(hour) = parser.hour12 {
+        set(&mut parser.parts[3], hour % 12 + parser.pm.unwrap_or(0) * 12)?;
+    } else if let Some(pm) = parser.pm {
+        if parser.parts[3].is_none_or(|hour| hour / 12 != pm) {
+            bail!(InvalidArgument, "time::parse: AM/PM requires a matching hour");
+        }
+    }
+    if let Some(ordinal) = parser.yearday {
+        let year = parser.parts[0].unwrap_or(1970);
+        check_part("time::parse", "day of year", ordinal, 1, if is_leap_year(year) { 366 } else { 365 })?;
+        let mut month = 1;
+        let mut day = ordinal;
+        while day > days_in_month(year, month) {
+            day -= days_in_month(year, month);
+            month += 1;
+        }
+        set(&mut parser.parts[1], month)?;
+        set(&mut parser.parts[2], day)?;
+    }
+    let parts = std::array::from_fn(|i| parser.parts[i].unwrap_or(PARTS[i].1));
+    let result = instant("time::parse", parts)?;
+    if let (Some(weekday), Value::Int(value)) = (parser.weekday, &result) {
+        if weekday_of(*value) != weekday {
+            bail!(InvalidArgument, "time::parse: weekday does not match the date");
+        }
+    }
+    Ok(result)
+}
+
+#[cfg(test)]
+mod parse_tests {
+    use super::*;
+
+    #[test]
+    fn formatted_dates_round_trip_and_reject_invalid_input() {
+        let mut engine = Engine::new(Some(1));
+        let env = Env::new();
+        for value in [0, -1, i64::MIN, i64::MAX, 1_704_067_200_123] {
+            for format in ["%F %T.%L", "%Y %j %I:%M:%S.%L %p %A %B %u %y %%", "%Y年%m月%d日 %H:%M:%S.%L"] {
+                let format = Value::String(format.into());
+                let text = fmtdt(&[Value::Int(value), format.clone()], &mut engine, &env).unwrap();
+                assert_eq!(parse(&[text, format], &mut engine, &env).unwrap(), Value::Int(value));
+            }
+        }
+        for (input, format, expected) in [
+            ("20240229", "%Y%m%d", 1_709_164_800_000),
+            ("12:00 AM", "%I:%M %p", 0),
+            ("12:00 PM", "%I:%M %p", 43_200_000),
+            ("69-01-01", "%y-%m-%d", -31_536_000_000),
+            ("", "", 0),
+        ] {
+            let args = [Value::String(input.into()), Value::String(format.into())];
+            assert_eq!(parse(&args, &mut engine, &env).unwrap(), Value::Int(expected));
+        }
+        for (input, format) in [
+            ("2023-02-29", "%F"), ("2024-367", "%Y-%j"),
+            ("24:00:00", "%T"), ("00 AM", "%I %p"),
+            ("1970-01-01 Friday", "%F %A"), ("1970-01-01x", "%F"),
+            ("1970/01/01", "%F"), ("1970-01", "%F"),
+            ("01 02", "%m %m"), ("", "%"), ("", "%Q"),
+            ("999999999999999999999999", "%Y"), ("é", "%m"),
+        ] {
+            let args = [Value::String(input.into()), Value::String(format.into())];
+            assert!(parse(&args, &mut engine, &env).is_err(), "{input:?} {format:?}");
+        }
+    }
 }

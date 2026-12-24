@@ -30,7 +30,7 @@ These expressions produce `36`, `[2, 4, 6]`, and `'yes'` respectively. Each line
 
 == Source and names
 
-Whitespace, including newlines, separates tokens and otherwise has no effect. Parentheses group an expression. There are no statement separators, comments, tuple literals, or general assignment statements. `//` is floor division; `#` begins a hexadecimal integer.
+Whitespace, including newlines, separates tokens and otherwise has no effect. Parentheses group an expression. There are no statement separators, comments, tuple literals, or general assignment statements. `//` is floor division; `#` begins a hexadecimal integer; `c` directly followed by a quote begins a character literal; `::` separates the segments of a path.
 
 Names are case-sensitive. Ordinary identifiers start with a letter or underscore and continue with letters, digits, or underscores; Unicode letters and digits are accepted. A variable reference may have a leading `$`: `score` and `$score` refer to the same binding. Variables come from the calling environment, local bindings, function parameters, or the default globals. An unknown name is an error.
 
@@ -39,12 +39,20 @@ The following words cannot be used as local binding names or function parameters
 ```text
 let for in if else and or xor not fn
 True False None true false null
-bool int float str list dict func type
+bool int float str char list dict func type
 ```
 
 Function parameters also cannot be named `args`. Builtin names such as `sum` and `range` are ordinary global bindings and can be shadowed. Dictionary property names may use keywords: `{'let': 1}.let` is valid.
 
 A complete formula may be written as `${expression}` for explicit evaluation with `eval`. Text substitution is described at the end of this reference.
+
+=== Namespaces and paths
+
+Globals and custom types may live in a namespace. A path names them by namespace, then name, joined with `::`: `time::year(t)` calls the global `year` of the namespace `time`, and `geo::Point` is the type `Point` of the namespace `geo`. Namespaces nest, as in `geo::units::meter`. Every segment is an identifier. The default globals live in the root namespace; the `time` functions live in `time`.
+
+A local binding shadows a namespace of the same name: inside `let time = 1 for time::year(t)`, the path is an error, since `time` names the binding. A leading `::` starts the path at the root and skips local bindings: `::time::year(t)` reaches the namespace, and `::abs(x)` reaches the global `abs` even when a local `abs` exists. Local bindings themselves are never in a namespace.
+
+Directly inside brackets, `::` separates slice bounds, as in `xs[::2]` and `xs[1::2]`. A path there needs parentheses: `xs[(geo::origin)]`. Parentheses, lists, dictionaries, and call arguments inside the brackets reset this rule.
 
 == Datatypes and literals
 
@@ -55,10 +63,12 @@ A complete formula may be written as `${expression}` for explicit evaluation wit
   [`int`], [Signed 64-bit integers, such as `42`, `-7`, `0xff`, `0b101`, `0o17`, and `#ff`.],
   [`float`], [64-bit floating-point numbers, such as `3.14` and `-0.5`.],
   [`str`], [Unicode strings in single or double quotes.],
+  [`char`], [Single Unicode scalar values: `c'a'` or `c"a"`.],
   [`list`], [Ordered values: `[1, 'two', null]`; empty list: `[]`.],
   [`dict`], [Key/value entries: `{'name': 'Ada', 'level': 3}`; empty dictionary: `{}`. Keys may be any value.],
   [`func`], [Builtin functions and `fn x -> x + 1`.],
   [`type`], [First-class type values, such as `int`, `list`, and `type` itself.],
+  [Custom types], [Objects of types the host registers, such as `Point(1, 2)` or `geo::Point(1, 2)`.],
 )
 
 Type names are reserved literals: the parser recognizes them independently of the environment. `type(42) == int` and `type(int) == type` are true; `type(42) == 'int'` is false. Types can be stored in lists and dictionaries, passed to functions, and captured by closures. Equality compares the represented type. Dictionary properties may still use type names, as in `{'int': 1}.int`.
@@ -87,7 +97,20 @@ Both quote styles produce the same type. Ordinary strings recognize `\n`, `\r`, 
 
 String literals are values; `$name` or `${...}` inside a string is not automatically evaluated. A quoted string consisting exactly of `${...}` has special delimiter handling: the entire contents are preserved, including inner quotes and backslashes. For example, `'${'ready'}'` is a string containing `${'ready'}`. See text formatting for explicit evaluation.
 
-String length, indexing, slicing, `indexof`, and iteration count Unicode scalar values, rather than bytes or visual grapheme clusters.
+String length, indexing, slicing, `indexof`, and iteration count Unicode scalar values, rather than bytes or visual grapheme clusters. Indexing and iteration give characters; slicing gives strings.
+
+=== Characters
+
+A character literal is `c` followed by a quoted string holding exactly one character, once escapes are read. It accepts the string escapes: `c'\n'`, `c'\''`, `c"'"`, and `c'\u00e9'` are characters. `c''` and `c'ab'` are errors. `c` followed by anything else stays an ordinary name.
+
+```text
+'café'[3]
+c'a' + c'b'
+int(c'a')
+char(97)
+```
+
+These return `c'é'`, `'ab'`, `97`, and `c'a'`. A character works with strings wherever it can stand for the string holding only it: `c'a' == 'a'` is true, `c'a' < 'b'` compares as text, `+` concatenates characters and strings into a string, and string methods that take text arguments, such as `split` and `replace`, accept characters. Strict equality and dictionary keys keep the two types apart: `c'a' === 'a'` is false, and `{'a': 1}[c'a']` is an unknown key.
 
 === Lists and dictionaries
 
@@ -105,17 +128,25 @@ Lists compare element by element for equality. Dictionaries compare their keys a
 
 Functions are first-class values. A serialized function loses its identity, so closures cannot be reliably persisted across sessions.
 
+=== Custom types
+
+The host can register custom types. Their objects are values like any other: they can be stored in collections, passed to functions, compared, and used as dictionary keys. Calling a type by its name builds an object, as in `Point(1, 2)`, with the arguments the type expects. Members, methods, operators, indexing, and calls on an object follow its type. `type(Point(1, 2))` is the type `Point`, displayed with its path when it has a namespace.
+
+A type name is an identifier or a path. By convention it starts with an uppercase letter, which keeps it apart from variables and functions. A local binding with the same name shadows a type in the root namespace; `::Point` reaches the type anyway.
+
 === Truthiness and conversion
 
-The false values are `null`, `false`, numeric zero (including `-0.0`), `''`, `[]`, and `{}`. All other values are true, including functions and types. `bool(value)` returns this truthiness.
+The false values are `null`, `false`, numeric zero (including `-0.0`), `''`, `[]`, and `{}`. All other values are true, including every character, functions, and types. An object's truthiness follows its type. `bool(value)` returns this truthiness.
 
-`int(value)` accepts integers, floats, booleans, and decimal integer strings. Floats truncate toward zero; out-of-range floats saturate at the integer limits, and NaN converts to zero. `true` converts to `1`, and `false` to `0`. A string such as `'3.5'` or `'0xff'` is not an integer conversion input.
+`int(value)` accepts integers, floats, booleans, characters, and decimal integer strings. A character gives its code point. Floats truncate toward zero; out-of-range floats saturate at the integer limits, and NaN converts to zero. `true` converts to `1`, and `false` to `0`. A string such as `'3.5'` or `'0xff'` is not an integer conversion input.
 
-`float(value)` accepts integers, floats, booleans, and floating-point strings, including exponent notation. Numeric string conversions do not strip surrounding whitespace. `null`, lists, dictionaries, functions, and types cannot be converted to numbers.
+`float(value)` accepts integers, floats, booleans, and floating-point strings, including exponent notation. Numeric string conversions do not strip surrounding whitespace. `null`, characters, lists, dictionaries, functions, and types cannot be converted to floats.
 
-`str(value)` returns the value as written in a formula: strings keep their quotes, booleans use lowercase names, builtin functions appear as `<builtin name>`, and user-defined functions as their definition. It is not a guaranteed round-trip serialization. Text formatting (see the last section) inserts strings without quotes.
+`char(value)` accepts a character unchanged, a string holding exactly one character, or an integer code point. Negative integers, surrogates (`0xD800` to `0xDFFF`), and integers above `0x10FFFF` are errors.
 
-`list(value)` accepts a list unchanged, splits a string into Unicode characters, or returns a dictionary's keys in insertion order. `dict(value)` accepts a dictionary unchanged or a list of `[key, value]` pairs. Duplicate keys keep their original position and use the last value. Other inputs raise a type error.
+`str(value)` returns the value as written in a formula: strings keep their quotes, booleans use lowercase names, builtin functions appear as `<builtin name>`, and user-defined functions as their definition. It is not a guaranteed round-trip serialization. A character is the exception: `str(c'a')` is the string `'a'`, holding only that character. Text formatting (see the last section) inserts strings and characters without quotes.
+
+`list(value)` accepts a list unchanged, splits a string into a list of characters, or returns a dictionary's keys in insertion order. `dict(value)` accepts a dictionary unchanged or a list of `[key, value]` pairs. Duplicate keys keep their original position and use the last value. Other inputs raise a type error.
 
 `func(value)` accepts an existing function unchanged; a callable type is not a function. `type(null)(value)` accepts only `null`. For example, `let convert = int for convert('42')` returns `42`, and `str(int)` returns `'int'`. Types require exactly one argument even as callbacks; callbacks that receive extra arguments need a wrapper such as `values.map(fn value -> int(value))`.
 
@@ -131,9 +162,9 @@ str(fn x -> x * 2)
 #reference(
   [*Expression*], [*Meaning*],
   [`+x`, `-x`], [Numeric identity and negation; accept integers or floats.],
-  [`a + b`], [Numeric addition; also concatenates two strings or two lists, or merges two dictionaries with right-hand values winning.],
+  [`a + b`], [Numeric addition; also concatenates two strings or two lists, or merges two dictionaries with right-hand values winning. A character concatenates with a character or a string into a string.],
   [`a - b`], [Subtraction. Two integers produce an integer; otherwise operands are converted with `float` semantics.],
-  [`a * b`], [Numeric multiplication; also repeats a string or list by a nonnegative integer, in either operand order.],
+  [`a * b`], [Numeric multiplication; also repeats a string or list by a nonnegative integer, in either operand order. A repeated character gives a string: `c'-' * 3` is `'---'`.],
   [`a / b`], [Division, always returning a float. Operands use `float` conversion semantics. A zero divisor is an error.],
   [`a // b`], [Division rounded down toward negative infinity. Two integers produce an integer; otherwise the result is a float.],
   [`a % b`], [Remainder; see the type-dependent sign rules below.],
@@ -158,7 +189,7 @@ The numeric results are `-3`, `2`, and `2.0`. String repetition gives `'ababab'`
 
 === Comparisons and membership
 
-`==`, `!=`, `<`, `<=`, `>`, and `>=` compare values. Integers, floats, and booleans can compare numerically, with booleans represented by `0` and `1`. Mixed integer/float comparisons preserve integer precision instead of rounding large integers to floats. Signed-zero comparisons are type-dependent: `0.0 == -0.0` is true, but `0 == -0.0` is false and `0 > -0.0` is true. Strings compare lexicographically, and lists use lexicographic element comparison. `null` compares equal to itself. Dictionaries and functions do not support ordered comparisons; incompatible ordered operands raise an error.
+`==`, `!=`, `<`, `<=`, `>`, and `>=` compare values. Integers, floats, and booleans can compare numerically, with booleans represented by `0` and `1`. Mixed integer/float comparisons preserve integer precision instead of rounding large integers to floats. Signed-zero comparisons are type-dependent: `0.0 == -0.0` is true, but `0 == -0.0` is false and `0 > -0.0` is true. Strings compare lexicographically, and lists use lexicographic element comparison. A character compares with characters and strings as the string holding only it, so `c'a' == 'a'` is true. `null` compares equal to itself. Dictionaries and functions do not support ordered comparisons; incompatible ordered operands raise an error.
 
 `===` tests strict equality, considering both type and value, recursively for lists and dictionaries. `!==` tests strict inequality. Strict equality for function values compares their identity, not just their behavior. Float strict equality still treats NaN as unequal to itself and the two signs of zero as equal.
 
@@ -169,7 +200,7 @@ Comparisons chain. `a < b <= c` checks each adjacent pair, evaluates the middle 
 `item in container` and `item not in container` test:
 
 - A list: equality with an element.
-- A string: substring presence; the item must be a string.
+- A string: substring presence; the item must be a string or a character.
 - A dictionary: key presence.
 
 ```text
@@ -276,13 +307,15 @@ Repetitions of binary operators associate left to right, except that comparisons
 === Values and postfix operations
 
 ```text
-primary    = scalar | type_literal | identifier | dice
+primary    = scalar | type_literal | identifier | path | dice
            | "(", expression, ")" | list | dictionary
            | let_expression | function_expression | "_";
-scalar     = integer | float | string
+path       = "::", identifier, {"::", identifier}
+           | identifier, "::", identifier, {"::", identifier} ;
+scalar     = integer | float | string | character
            | "true" | "True" | "false" | "False"
            | "null" | "None" ;
-type_literal = "bool" | "int" | "float" | "str"
+type_literal = "bool" | "int" | "float" | "str" | "char"
              | "list" | "dict" | "func" | "type" ;
 suffix     = "(", [arguments], ")"
            | ".", (identifier | integer)
@@ -299,7 +332,7 @@ dictionary = "{", "}"
 entry      = expression, ":", expression ;
 ```
 
-`identifier`, `integer`, `float`, and `string` denote the lexical forms described under source and literals. Numeric tokens are unsigned in spelling; signs are unary operators. `dice` denotes decimal digits, lowercase `d`, and decimal digits with no intervening whitespace, as in `2d6`; it is shorthand for a call to `dice`.
+`identifier`, `integer`, `float`, `string`, and `character` denote the lexical forms described under source and literals; `character` is a `c` directly followed by a `string`. Directly inside the brackets of a suffix, `::` counts as two slice colons, so a `path` there must be parenthesized. Numeric tokens are unsigned in spelling; signs are unary operators. `dice` denotes decimal digits, lowercase `d`, and decimal digits with no intervening whitespace, as in `2d6`; it is shorthand for a call to `dice`.
 
 An optional leading `$` is removed from identifiers before recognizing names or keywords. In expression positions, the literal words and `let`, `fn`, and unary `not` take precedence over variable references; after a dot, keywords are accepted as property names. A dotted integer must be nonnegative. Adjacent characters that form a single token stay together: use `0.5` for a float and `(1).abs()` to make an integer receiver unambiguous.
 
@@ -331,7 +364,7 @@ List and dictionary literals and list patterns allow trailing commas. Calls, fun
 
 == Indexing, slicing, and members
 
-Lists and strings use zero-based integer indexes. Negative indexes count from the end: `-1` is the last element. An out-of-range index is an error. Both also accept dotted nonnegative indexes, such as `[10, 20].0` or `'abc'.1`.
+Lists and strings use zero-based integer indexes. Negative indexes count from the end: `-1` is the last element. An out-of-range index is an error. Both also accept dotted nonnegative indexes, such as `[10, 20].0` or `'abc'.1`. An index into a string gives a character.
 
 Dictionary lookup accepts a key in brackets or a property name after a dot (if the name is a valid identifier). Use brackets for computed keys or names containing punctuation.
 
@@ -341,7 +374,7 @@ Dictionary lookup accepts a key in brackets or a property name after a dot (if t
 {'name': 'Ada'}.name
 ```
 
-These return `30`, `'é'`, and `'Ada'`.
+These return `30`, `c'é'`, and `'Ada'`.
 
 Lists and strings support `value[start:end:step]`. The end is exclusive. Any field can be omitted or set to `null`; other bounds must be integers. The default step is `1`, and zero is invalid. Negative bounds count from the end; out-of-range bounds are clamped. With a negative step, omitted start/end bounds traverse from the last element toward the beginning.
 
@@ -429,7 +462,7 @@ These produce `[0, 4, 16]`, `{'a': 2, 'b': 4}`, and `[3, 7]`.
   [*Source*], [*Loop targets*],
   [List], [One pattern receives each item. Multiple comma-separated patterns unpack each item as a list, with the same length and rest-capture rules as a bracketed list pattern.],
   [Dictionary], [One pattern receives each key; two patterns receive key and value, in insertion order. A value pattern can destructure a stored list.],
-  [String], [One pattern receives each Unicode scalar value as a string.],
+  [String], [One pattern receives each Unicode scalar value as a character.],
 )
 
 Comprehension targets support nested list patterns and rest captures, with `_` and `*_` available to discard components. Names must be unique across one comprehension's target patterns, except for `_`. A rest capture must be inside brackets or part of multiple comma-separated targets; use `[*all]` to capture an entire list. Shape mismatches raise an error, even if a filter would exclude that item. Bound names are available to the filter, output expressions, and functions created within the comprehension, and do not leak into the outer scope.
@@ -501,12 +534,12 @@ Random operations share one stream of draws. Reproducing results requires the sa
 
 #reference(
   [*Call*], [*Behavior*],
-  [`len(value)`], [Length of a list, dictionary, or string.],
+  [`len(value)`], [Length of a list, dictionary, or string. A character has length 1.],
   [`range(stop)`], [List of integers from zero up to, excluding, stop.],
   [`range(start, stop[, step])`], [Integer sequence with exclusive stop. Step defaults to 1, may be negative, and cannot be zero. Arguments use integer conversion.],
   [`zip(list, ...)`], [Rows of corresponding elements, stopping at the shortest list. Supply at least one list.],
   [`fromentries(pairs)`], [Build a dictionary from two-element lists `[key, value]`; later duplicates win.],
-  [`indexof(container, value)`], [First matching list index, string substring index in Unicode scalar values, or dictionary key whose value matches. Return `null` when absent.],
+  [`indexof(container, value)`], [First matching list index, string substring index in Unicode scalar values (the value is a string or a character), or dictionary key whose value matches. Return `null` when absent.],
   [`sum(list)`, `mul(list)`], [Numeric sum or product. Booleans count as 0/1; a float makes the result floating-point. Empty sum is 0; empty product is 1.],
   [`enum(list)`, `flatten(list)`], [Equivalent to the corresponding list methods.],
   [`map(list, f)`, `filter(list, f)`], [Equivalent to list `.map(f)` and `.filter(f)`.],
@@ -520,13 +553,55 @@ Random operations share one stream of draws. Reproducing results requires the sa
 
 `order` uses a total ordering between all possible values. Incompatible types are sorted by their types in this order:
 ```
-null < int, float and bool < string < list < dict < function < type
+null < int, float and bool < string and char < list < dict < function < type < object
 ```
-Booleans count as `0` and `1`. Numeric total ordering distinguishes negative zero from positive zero and places negative NaNs before negative infinity and positive NaNs after positive infinity. Mixed integer/float ordering preserves integer precision.
+Booleans count as `0` and `1`. Characters order among strings as the string holding only them. Objects order by type path, then as their type defines. Numeric total ordering distinguishes negative zero from positive zero and places negative NaNs before negative infinity and positive NaNs after positive infinity. Mixed integer/float ordering preserves integer precision.
 
 Lists compare length first, then compare corresponding elements by total ordering when lengths match. Dictionaries compare their entries in sorted-key order: each key is compared first, then its value; a shared entry prefix is followed by a length comparison. All functions tie in this ordering, even when they are unequal under `==` or `===`.
 
-Type values compare by the represented type in this order: `type(null)`, `bool`, `int`, `float`, `str`, `list`, `dict`, `func`, `type`.
+Type values compare by the represented type in this order: `type(null)`, `bool`, `int`, `float`, `str`, `char`, `list`, `dict`, `func`, `type`, then custom types by path.
+
+=== Date and time
+
+The `time` namespace holds date and time functions. An instant is an integer: milliseconds since the Unix epoch, 1970-01-01 00:00 UTC. A time of day and a duration are integers of milliseconds too, so instants and durations add and subtract with ordinary arithmetic. Every function works in UTC. Arguments use integer conversion.
+
+#reference(
+  [*Call*], [*Behavior*],
+  [`time::date(year, month, day[, hour, minute, second, millisecond])`], [The instant of that date and time. Omitted time parts count as 0. Every part must be in its range: months 1 to 12, days within the month, hours 0 to 23, minutes and seconds 0 to 59, milliseconds 0 to 999.],
+  [`time::from_parts(parts)`], [Like `time::date`, with the parts in a dictionary under the keys `'year'`, `'month'`, `'day'`, `'hour'`, `'minute'`, `'second'`, and `'millisecond'`. A missing key keeps its value in the epoch. Unknown keys are errors.],
+  [`time::to_parts(instant)`], [The parts of an instant, as the dictionary `time::from_parts` takes.],
+  [`time::time(hour[, minute, second, millisecond])`], [A time of day, in milliseconds since midnight, with the same ranges as `time::date`.],
+  [`time::duration(days[, hours, minutes, seconds, milliseconds])`], [A duration in milliseconds. The parts are unbounded and may be negative: `time::duration(0, 36)` is a day and a half.],
+  [`time::weeks(d)`, `time::days(d)`, `time::hours(d)`, `time::minutes(d)`, `time::seconds(d)`], [The whole units in a duration, rounded toward zero.],
+  [`time::year(t)`, `time::month(t)`, `time::day(t)`], [The year, the month (1 to 12), and the day of the month (from 1) of an instant.],
+  [`time::hour(t)`, `time::minute(t)`, `time::second(t)`, `time::millisecond(t)`], [The hour (0 to 23), minute, second, and millisecond of an instant.],
+  [`time::weekday(t)`, `time::yearday(t)`], [The ISO day of the week, 1 for Monday to 7 for Sunday, and the day of the year, from 1.],
+  [`time::date_of(t)`, `time::time_of(t)`], [The instant at midnight of the same day, and the time of day in milliseconds since midnight. Their sum is the instant.],
+  [`time::add_months(t, months)`, `time::add_years(t, years)`], [The instant that many calendar months or years later, or earlier for a negative count, at the same time of day. The day is clamped to the end of the month: `time::add_months(time::date(2026, 1, 31), 1)` is February 28th.],
+  [`time::days_in_month(year, month)`], [The number of days in that month, 28 to 31.],
+  [`time::is_leap_year(year)`], [Whether the year has a February 29th, in the proleptic Gregorian calendar.],
+  [`time::fmtdt(t, format)`], [The instant as text, following the directives below. Other text is copied as is.],
+)
+
+#reference(
+  [*Directive*], [*Gives*],
+  [`%Y`, `%y`], [The year with at least 4 digits, and the year in the century with 2 digits.],
+  [`%m`, `%d`], [The month and the day of the month, 2 digits.],
+  [`%H`, `%I`, `%p`], [The hour on 24 hours and on 12 hours, 2 digits, and `AM` or `PM`.],
+  [`%M`, `%S`, `%L`], [The minute and the second, 2 digits, and the millisecond, 3 digits.],
+  [`%j`, `%u`], [The day of the year, 3 digits, and the ISO weekday.],
+  [`%a`, `%A`, `%b`, `%B`], [The weekday and month names, short and full: `Thu`, `Thursday`, `Dec`, `December`.],
+  [`%F`, `%T`], [`%Y-%m-%d` and `%H:%M:%S`.],
+  [`%%`], [A literal `%`. Any other directive, or a `%` ending the format, is an error.],
+)
+
+```text
+time::date(2026, 12, 24) + time::time(18, 30)
+time::hours(time::duration(1, 2, 30))
+time::fmtdt(time::date(2026, 12, 24, 18, 30), '%A %d %B, %H:%M')
+```
+
+These return `1798137000000`, `26`, and `'Thursday 24 December, 18:30'`.
 
 === Evaluation and errors
 
@@ -617,7 +692,7 @@ Parentheses make numeric receivers clear: `(-3).abs()` and `(2.5).round()`. For 
 #reference(
   [*Method*], [*Behavior*],
   [`.len()`], [Number of Unicode scalar values.],
-  [`.indexof(text)`], [First substring's index in Unicode scalar values, or `null`.],
+  [`.indexof(text)`], [First substring's index in Unicode scalar values, or `null`. Text arguments of string methods may be strings or characters.],
   [`.lower()`, `.upper()`], [Unicode lowercase or uppercase conversion.],
   [`.trim()`], [Remove leading and trailing whitespace.],
   [`.replace(old, new)`], [Replace all occurrences of old with new. Both arguments are strings.],
@@ -629,9 +704,26 @@ Parentheses make numeric receivers clear: `(-3).abs()` and `(2.5).round()`. For 
   [`.zfill(width[, fill])`], [Left-pad to a character width. Fill defaults to `'0'` and must be one character; width must be nonnegative. Padding precedes any sign.],
   [`.slice(start, end)`], [Substring with exclusive end. Negative bounds count from the end; normalized bounds must be within the string and start must not exceed end. No step argument.],
   [`.fmt([bindings])`], [Format substitutions into a string using an optional dictionary of local bindings. Extra arguments are evaluated but ignored.],
+  [`.isalpha()`, `.isdigit()`, `.isnumeric()`, `.isalnum()`, `.isword()`, `.isspace()`, `.isupper()`, `.islower()`, `.isascii()`, `.ispunct()`], [Whether the string is not empty and every character passes the test of the same name; see character methods.],
 )
 
 String `.slice` validates bounds rather than clamping them like bracket slicing. Its arguments use integer conversion, while bracket bounds require integers or `null`.
+
+=== Character methods
+
+#reference(
+  [*Method*], [*Behavior*],
+  [`.lower()`, `.upper()`], [Unicode lowercase or uppercase conversion. Return a string, since a character may convert to several: `c'ß'.upper()` is `'SS'`.],
+  [`.isalpha()`, `.isalnum()`], [Whether the character is alphabetic, or alphabetic or numeric, following Unicode.],
+  [`.isdigit()`], [Whether the character is an ASCII digit, `0` to `9`.],
+  [`.isnumeric()`], [Whether the character is numeric, following Unicode: `c'½'.isnumeric()` is true.],
+  [`.isword()`], [Whether the character can appear in a name: alphanumeric or `_`.],
+  [`.isspace()`], [Whether the character is whitespace.],
+  [`.isupper()`, `.islower()`], [Whether the character is uppercase or lowercase.],
+  [`.isascii()`, `.ispunct()`], [Whether the character is ASCII, or ASCII punctuation.],
+)
+
+Other string methods do not apply to characters. Convert first, as in `str(c).trim()`.
 
 === List methods
 
@@ -729,11 +821,11 @@ Paths are strings such as `'people.0.name'`. Segments that parse as nonnegative 
 
 Formatting scans a string for substitutions:
 
-- `$name` inserts a visible variable as text. An unknown shorthand name remains unchanged in the text.
+- `$name` inserts a visible variable as text. An unknown shorthand name remains unchanged in the text. The name ends before `::`; use `${geo::origin}` for a path.
 - `${expression}` evaluates an expression and inserts the result as text. Nested dictionary braces and quoted strings are handled inside the delimiters. Evaluation errors propagate.
 - `$$` inserts one literal dollar sign and prevents that sign from starting a substitution.
 
-As text, a string is inserted without quotes; other values appear as written in a formula, and strings inside lists and dictionaries keep their quotes: `${['a', 1]}` gives `["a", 1]`.
+As text, a string or a character is inserted without quotes; other values appear as written in a formula, and strings inside lists and dictionaries keep their quotes: `${['a', 1]}` gives `["a", 1]`.
 
 Use a string's `.fmt()` method to format explicitly. Its optional dictionary adds or overrides bindings. Formatting always returns a string, even if the whole input is one substitution.
 

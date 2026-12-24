@@ -246,7 +246,8 @@ pub fn len(
         Value::List { list: values, .. } => Ok(Value::Int(values.len() as i64)),
         Value::Dict { dict: entries, .. } => Ok(Value::Int(entries.len() as i64)),
         Value::String(value) => Ok(Value::Int(value.chars().count() as i64)),
-        _ => bail!(Type, "len requires a list, dictionary, or string"),
+        Value::Char(_) => Ok(Value::Int(1)),
+        _ => bail!(Type, "len requires a list, dictionary, string, or character"),
     }
 }
 
@@ -403,8 +404,9 @@ pub fn indexof(
     match &arguments[0] {
         Value::List { .. } => array_indexof(arguments, formula, env),
         Value::String(haystack) => {
-            let Value::String(needle) = &arguments[1] else {
-                bail!(Type, "indexof requires a string to search for in a string")
+            let mut buffer = [0; 4];
+            let Some(needle) = arguments[1].as_text(&mut buffer) else {
+                bail!(Type, "indexof requires a string or a character to search for in a string")
             };
             Ok(indexof_str(haystack, needle))
         }
@@ -1825,9 +1827,9 @@ pub fn array_join(
         Value::List { list: values, .. } => values,
         _ => bail!(Type, "join requires a list as its first argument"),
     };
-    let separator = match &arguments[1] {
-        Value::String(s) => s,
-        _ => bail!(Type, "join requires a string as its second argument"),
+    let mut buffer = [0; 4];
+    let Some(separator) = arguments[1].as_text(&mut buffer) else {
+        bail!(Type, "join requires a string or a character as its second argument")
     };
     let mut size = separator.len().saturating_mul(values.len().saturating_sub(1));
     if !formula.allow_alloc {
@@ -2632,8 +2634,107 @@ pub static STR_METHODS: Lazy<IndexMap<Arc<str>, Value>> = Lazy::new(|| {
     build_dict(&mut map, "str", "zfill", string_zfill);
     build_dict(&mut map, "str", "fmt", string_fmt);
     build_dict(&mut map, "str", "slice", string_slice);
+    build_dict(&mut map, "str", "isalpha", string_isalpha);
+    build_dict(&mut map, "str", "isdigit", string_isdigit);
+    build_dict(&mut map, "str", "isnumeric", string_isnumeric);
+    build_dict(&mut map, "str", "isalnum", string_isalnum);
+    build_dict(&mut map, "str", "isword", string_isword);
+    build_dict(&mut map, "str", "isspace", string_isspace);
+    build_dict(&mut map, "str", "isupper", string_isupper);
+    build_dict(&mut map, "str", "islower", string_islower);
+    build_dict(&mut map, "str", "isascii", string_isascii);
+    build_dict(&mut map, "str", "ispunct", string_ispunct);
     map
 });
+
+// ---- Character Methods ----
+/// Methods of characters, called as `char.name(...)`: `upper`, `lower`, and the tests
+/// `isalpha`, `isdigit`, ... that strings share.
+pub static CHAR_METHODS: Lazy<IndexMap<Arc<str>, Value>> = Lazy::new(|| {
+    let mut map = IndexMap::new();
+    build_dict(&mut map, "char", "lower", char_lower);
+    build_dict(&mut map, "char", "upper", char_upper);
+    build_dict(&mut map, "char", "isalpha", char_isalpha);
+    build_dict(&mut map, "char", "isdigit", char_isdigit);
+    build_dict(&mut map, "char", "isnumeric", char_isnumeric);
+    build_dict(&mut map, "char", "isalnum", char_isalnum);
+    build_dict(&mut map, "char", "isword", char_isword);
+    build_dict(&mut map, "char", "isspace", char_isspace);
+    build_dict(&mut map, "char", "isupper", char_isupper);
+    build_dict(&mut map, "char", "islower", char_islower);
+    build_dict(&mut map, "char", "isascii", char_isascii);
+    build_dict(&mut map, "char", "ispunct", char_ispunct);
+    map
+});
+
+/// Returns the method's receiver as a character.
+///
+/// # Errors
+///
+/// A type error naming the method `name` when the receiver is not a character.
+fn char_argument(name: &str, arguments: &[Value]) -> Result<char> {
+    match arguments.first() {
+        Some(Value::Char(value)) => Ok(*value),
+        _ => bail!(Type, "{name} requires a character as its first argument"),
+    }
+}
+
+/// `char.lower()`: the character in lower case, as a string, following Unicode rules.
+pub fn char_lower(
+    arguments: &[Value],
+    _formula: &mut Engine,
+    _env: &Env,
+) -> Result<Value> {
+    expect_arity("lower", arguments, 1)?;
+    if !_formula.allow_alloc {
+        return Err(Error::Limit(LimitError::ForbiddenAllocation(Some("Attempted to use `lower` when allocations are not allowed"))));
+    }
+    Ok(Value::String(char_argument("lower", arguments)?.to_lowercase().collect::<String>().into()))
+}
+
+/// `char.upper()`: the character in upper case, as a string, following Unicode rules
+/// (`c'ß'.upper() == 'SS'`).
+pub fn char_upper(
+    arguments: &[Value],
+    _formula: &mut Engine,
+    _env: &Env,
+) -> Result<Value> {
+    expect_arity("upper", arguments, 1)?;
+    if !_formula.allow_alloc {
+        return Err(Error::Limit(LimitError::ForbiddenAllocation(Some("Attempted to use `upper` when allocations are not allowed"))));
+    }
+    Ok(Value::String(char_argument("upper", arguments)?.to_uppercase().collect::<String>().into()))
+}
+
+/// Defines a character test as the method `char.name()` and as `str.name()`. A string passes
+/// when it is not empty and every one of its characters passes.
+macro_rules! char_predicate {
+    ($char_fn:ident, $str_fn:ident, $name:literal, $description:literal, $test:expr) => {
+        #[doc = concat!("`char.", $name, "()`: whether the character is ", $description, ".")]
+        pub fn $char_fn(arguments: &[Value], _formula: &mut Engine, _env: &Env) -> Result<Value> {
+            expect_arity($name, arguments, 1)?;
+            Ok(Value::Bool(($test)(char_argument($name, arguments)?)))
+        }
+
+        #[doc = concat!("`str.", $name, "()`: whether the string is not empty and every character is ", $description, ".")]
+        pub fn $str_fn(arguments: &[Value], _formula: &mut Engine, _env: &Env) -> Result<Value> {
+            expect_arity($name, arguments, 1)?;
+            let value = string_argument($name, arguments)?;
+            Ok(Value::Bool(!value.is_empty() && value.chars().all($test)))
+        }
+    };
+}
+
+char_predicate!(char_isalpha, string_isalpha, "isalpha", "alphabetic", char::is_alphabetic);
+char_predicate!(char_isdigit, string_isdigit, "isdigit", "an ASCII digit, `0` to `9`", |c: char| c.is_ascii_digit());
+char_predicate!(char_isnumeric, string_isnumeric, "isnumeric", "numeric, following Unicode (`'½'` included)", char::is_numeric);
+char_predicate!(char_isalnum, string_isalnum, "isalnum", "alphabetic or numeric", char::is_alphanumeric);
+char_predicate!(char_isword, string_isword, "isword", "a word character: alphanumeric or `_`, as in names", crate::utils::is_word);
+char_predicate!(char_isspace, string_isspace, "isspace", "whitespace", char::is_whitespace);
+char_predicate!(char_isupper, string_isupper, "isupper", "upper case", char::is_uppercase);
+char_predicate!(char_islower, string_islower, "islower", "lower case", char::is_lowercase);
+char_predicate!(char_isascii, string_isascii, "isascii", "ASCII", |c: char| c.is_ascii());
+char_predicate!(char_ispunct, string_ispunct, "ispunct", "ASCII punctuation", |c: char| c.is_ascii_punctuation());
 
 /// Returns the method's receiver as a string.
 ///
@@ -2667,8 +2768,9 @@ pub fn string_indexof(
 ) -> Result<Value> {
     expect_arity("indexof", arguments, 2)?;
     let value = string_argument("indexof", arguments)?;
-    let Value::String(needle) = &arguments[1] else {
-        bail!(Type, "indexof requires a string argument")
+    let mut buffer = [0; 4];
+    let Some(needle) = arguments[1].as_text(&mut buffer) else {
+        bail!(Type, "indexof requires a string or a character argument")
     };
     Ok(indexof_str(value, needle))
 }
@@ -2735,23 +2837,24 @@ pub fn string_replace(
     if !formula.allow_alloc {
         return Err(Error::Limit(LimitError::ForbiddenAllocation(Some("Attempted to use `replace` when allocations are not allowed"))));
     }
-    let (Value::String(from), Value::String(to)) = (&arguments[1], &arguments[2])
+    let (mut from_buffer, mut to_buffer) = ([0; 4], [0; 4]);
+    let (Some(from), Some(to)) = (arguments[1].as_text(&mut from_buffer), arguments[2].as_text(&mut to_buffer))
     else {
-        bail!(Type, "replace requires two string arguments")
+        bail!(Type, "replace requires two string or character arguments")
     };
     if to.len() > from.len() {
         // An empty pattern matches between every character, and once more at the end.
         let matches = if from.is_empty() {
             value.chars().count() + 1
         } else {
-            value.matches(from.as_ref()).count()
+            value.matches(from).count()
         };
         formula.charge_alloc(
             value.len().saturating_add(matches.saturating_mul(to.len() - from.len())),
         )?;
     }
     Ok(Value::String(
-        value.replace(from.as_ref(), to.as_ref()).into(),
+        value.replace(from, to).into(),
     ))
 }
 
@@ -2767,12 +2870,13 @@ pub fn string_split(
     if !_formula.allow_alloc {
         return Err(Error::Limit(LimitError::ForbiddenAllocation(Some("Attempted to use `split` when allocations are not allowed"))));
     }
-    let Value::String(separator) = &arguments[1] else {
-        bail!(Type, "split requires a string separator")
+    let mut buffer = [0; 4];
+    let Some(separator) = arguments[1].as_text(&mut buffer) else {
+        bail!(Type, "split requires a string or a character separator")
     };
     Ok(Value::list(
         value
-            .split(separator.as_ref())
+            .split(separator)
             .map(|part| Value::String(part.into()))
             .collect(),
     ))
@@ -2786,10 +2890,11 @@ pub fn string_startswith(
 ) -> Result<Value> {
     expect_arity("startswith", arguments, 2)?;
     let value = string_argument("startswith", arguments)?;
-    let Value::String(prefix) = &arguments[1] else {
-        bail!(Type, "startswith requires a string prefix")
+    let mut buffer = [0; 4];
+    let Some(prefix) = arguments[1].as_text(&mut buffer) else {
+        bail!(Type, "startswith requires a string or a character prefix")
     };
-    Ok(Value::Bool(value.starts_with(prefix.as_ref())))
+    Ok(Value::Bool(value.starts_with(prefix)))
 }
 
 /// `str.endswith(suffix)`: whether the string ends with `suffix`.
@@ -2800,10 +2905,11 @@ pub fn string_endswith(
 ) -> Result<Value> {
     expect_arity("endswith", arguments, 2)?;
     let value = string_argument("endswith", arguments)?;
-    let Value::String(suffix) = &arguments[1] else {
-        bail!(Type, "endswith requires a string suffix")
+    let mut buffer = [0; 4];
+    let Some(suffix) = arguments[1].as_text(&mut buffer) else {
+        bail!(Type, "endswith requires a string or a character suffix")
     };
-    Ok(Value::Bool(value.ends_with(suffix.as_ref())))
+    Ok(Value::Bool(value.ends_with(suffix)))
 }
 
 /// `str.capitalize()`: the string with its first character in upper case and the rest
@@ -3527,6 +3633,12 @@ pub static T_STR_METHODS: Lazy<Arc<IndexMap<Arc<str>, Value>>> = Lazy::new(|| {
     let mut map = IndexMap::new();
     Arc::new(map)
 });
+/// Methods of the `char` type value. Empty.
+pub static T_CHAR_METHODS: Lazy<Arc<IndexMap<Arc<str>, Value>>> = Lazy::new(|| {
+    #[allow(unused_mut)]
+    let mut map = IndexMap::new();
+    Arc::new(map)
+});
 /// Methods of the `bool` type value. Empty.
 pub static T_BOOL_METHODS: Lazy<Arc<IndexMap<Arc<str>, Value>>> = Lazy::new(|| {
     #[allow(unused_mut)]
@@ -3570,6 +3682,7 @@ pub static T_METHODS: Lazy<IndexMap<Type, Arc<IndexMap<Arc<str>, Value>>>> = Laz
     map.insert(Type::Int, Arc::clone(&T_INT_METHODS));
     map.insert(Type::Float, Arc::clone(&T_FLOAT_METHODS));
     map.insert(Type::Str, Arc::clone(&T_STR_METHODS));
+    map.insert(Type::Char, Arc::clone(&T_CHAR_METHODS));
     map.insert(Type::Bool, Arc::clone(&T_BOOL_METHODS));
     map.insert(Type::List, Arc::clone(&T_LIST_METHODS));
     map.insert(Type::Dict, Arc::clone(&T_DICT_METHODS));

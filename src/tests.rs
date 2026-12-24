@@ -11,7 +11,7 @@ use crate::expr::ExprSerializer;
 fn type_names_are_literals_and_type_returns_types() {
     let mut engine = engine();
     let mut env = Env::new();
-    for name in ["bool", "int", "float", "str", "list", "dict", "func", "type"] {
+    for name in ["bool", "int", "float", "str", "char", "list", "dict", "func", "type"] {
         let expected = Value::Type(Type::from_name(name).unwrap());
         let _ = env.insert(name, Value::Int(99));
         let ast = Parser::new(Tokenizer::new(name).tokenize().unwrap()).parse().unwrap();
@@ -24,7 +24,7 @@ fn type_names_are_literals_and_type_returns_types() {
     for (source, expected) in [
         ("type(null)", Type::Null), ("type(false)", Type::Bool),
         ("type(1)", Type::Int), ("type(1.0)", Type::Float),
-        ("type('a')", Type::Str), ("type([])", Type::List),
+        ("type('a')", Type::Str), ("type(c'a')", Type::Char), ("type([])", Type::List),
         ("type({})", Type::Dict), ("type(fn -> 1)", Type::Func),
         ("type(sum)", Type::Func), ("type(int)", Type::Type),
         ("type(type)", Type::Type), ("type(type(null))", Type::Type),
@@ -43,7 +43,7 @@ fn type_names_are_literals_and_type_returns_types() {
 fn reserved_types_cannot_be_bound_but_can_be_property_names() {
     use crate::err::SyntaxError;
 
-    for name in ["bool", "int", "float", "str", "list", "dict", "func", "type"] {
+    for name in ["bool", "int", "float", "str", "char", "list", "dict", "func", "type"] {
         for source in [
             format!("let {name} = 1 for 0"), format!("fn {name} -> 0"),
             format!("let [*{name}] = [] for 0"), format!("[0 for {name} in []]"),
@@ -91,7 +91,7 @@ fn callable_types_convert_values_and_report_errors() {
 fn types_preserve_identity_ordering_and_serialization() {
     let mut engine = engine();
     for kind in [Type::Null, Type::Bool, Type::Int, Type::Float,
-        Type::Str, Type::List, Type::Dict, Type::Func, Type::Type] {
+        Type::Str, Type::Char, Type::List, Type::Dict, Type::Func, Type::Type] {
         let value = Value::Type(kind);
         assert!(value.truthy().unwrap());
         assert!(value.is_callable());
@@ -438,6 +438,10 @@ fn lexical_errors_have_kinds_and_character_positions() {
         ("0b102", 4, LexError::InvalidDigit { radix: 2 }),
         ("'abc", 0, LexError::UnterminatedString),
         ("'abc\\", 4, LexError::IncompleteEscape),
+        ("'\\u12", 1, LexError::IncompleteEscape),
+        ("'a\\u12'", 2, LexError::IncompleteEscape),
+        ("c'ab'", 0, LexError::InvalidChar { literal: "ab".into() }),
+        ("1 + c''", 4, LexError::InvalidChar { literal: String::new() }),
     ] {
         let error = Tokenizer::new(source).tokenize().unwrap_err();
         assert_eq!(error, Error::Lexical { position, kind }, "{source}");
@@ -2123,6 +2127,34 @@ fn time_moves_by_calendar_months_and_years() {
 }
 
 #[test]
+fn time_parses_instants() {
+    let mut engine = engine();
+    for (input, expected) in [
+        ("1970-01-01", 0),
+        ("1970-01-01T00:00:00Z", 0),
+        ("1970-01-01 00:00:00.1", 100),
+        ("1970-01-01T00:00:00.123456Z", 123),
+        ("1969-12-31T23:59:59.999Z", -1),
+        ("1970-01-01T01:30:00+01:30", 0),
+        ("1969-12-31T22:30:00-01:30", 0),
+        ("2024-02-29", 1_709_164_800_000),
+    ] {
+        let source = format!("time::parse('{input}')");
+        assert_eq!(engine.evaluate(&source, &Env::new()).unwrap(), Value::Int(expected), "{input}");
+    }
+    for input in ["", "é", "1970-1-01", "2023-02-29", "2024-13-01",
+        "1970-01-01T24:00:00", "1970-01-01T00:00:60Z",
+        "1970-01-01T00:00:00.Z", "1970-01-01T00:00:00+24:00",
+        "1970-01-01T00:00:00Zextra"] {
+        let source = format!("time::parse('{input}')");
+        let error = engine.evaluate(&source, &Env::new()).unwrap_err();
+        assert!(matches!(error.without_context(), Error::InvalidArgument(_)), "{input}: {error:#}");
+    }
+    let error = engine.evaluate("time::parse('9223372036854775807-01-01')", &Env::new()).unwrap_err();
+    assert!(matches!(error.without_context(), Error::Arithmetic(_)), "{error:#}");
+}
+
+#[test]
 fn time_formats_instants() {
     let mut engine = engine();
     let mut eval = |source: &str| engine.evaluate(source, &Env::new()).unwrap();
@@ -2320,4 +2352,131 @@ fn engine_globals_take_the_namespaces_they_are_given() {
     let root = namespaced_env(Some(&[]), &[("r", 4)]);
     let closure = engine.evaluate("fn -> r + k", &root).unwrap();
     assert_eq!(closure.call(&[], &mut engine, &Env::new()).unwrap(), Value::Int(6));
+}
+
+#[test]
+fn characters_have_literals_and_convert_to_and_from_integers() {
+    let mut engine = engine();
+    let env = Env::new();
+    for (source, expected) in [
+        ("c'a'", Value::Char('a')),
+        ("c\"'\"", Value::Char('\'')),
+        ("c'\\n'", Value::Char('\n')),
+        ("c'\\u00e9'", Value::Char('é')),
+        ("char(97)", Value::Char('a')),
+        ("char('z')", Value::Char('z')),
+        ("char(c'z')", Value::Char('z')),
+        ("int(c'a')", Value::Int(97)),
+        ("str(c'a')", Value::String("a".into())),
+        ("len(c'a')", Value::Int(1)),
+        ("bool(c' ')", Value::Bool(true)),
+    ] {
+        assert_eq!(engine.evaluate(source, &env).unwrap(), expected, "{source}");
+    }
+    for source in ["char(-1)", "char(55296)", "char(1114112)", "char('')", "char('ab')"] {
+        let error = engine.evaluate(source, &env).unwrap_err();
+        assert!(matches!(error.without_context(), Error::Conversion(ConversionError::InvalidChar { .. })), "{source}: {error:#}");
+    }
+    // `c` stays a name when no quote follows it.
+    let mut named = Env::new();
+    let _ = named.insert("c", Value::Int(2));
+    assert_eq!(engine.evaluate("c + c", &named).unwrap(), Value::Int(4));
+    assert_eq!(Value::Char('\'').repr().as_ref(), "c'\\''");
+    assert_eq!(engine.evaluate(&Value::Char('\'').repr(), &env).unwrap(), Value::Char('\''));
+    assert_eq!(Value::Char('a').display(), "a");
+    assert_eq!(engine.format("${c'x'}!".into(), &env).unwrap().as_ref(), "x!");
+}
+
+#[test]
+fn strings_index_and_iterate_as_characters() {
+    let mut engine = engine();
+    let env = Env::new();
+    for (source, expected) in [
+        ("'abc'[0]", Value::Char('a')),
+        ("'abc'[-1]", Value::Char('c')),
+        ("'héllo'[1]", Value::Char('é')),
+        ("'héllo'.1", Value::Char('é')),
+        ("[x for x in 'ab']", Value::list(vec![Value::Char('a'), Value::Char('b')].into())),
+        ("list('ab')", Value::list(vec![Value::Char('a'), Value::Char('b')].into())),
+        ("'abc'[1:]", Value::String("bc".into())),
+    ] {
+        assert_eq!(engine.evaluate(source, &env).unwrap(), expected, "{source}");
+    }
+    // Formulas written for one-character strings keep working.
+    for source in [
+        "'abc'[0] == 'a'",
+        "'abc'[0].upper() == 'A'",
+        "'abc'[0] + 'bc' == 'abc'",
+        "[x for x in 'ab'] == ['a', 'b']",
+        "'abc'[0] in 'cat'",
+    ] {
+        assert_eq!(engine.evaluate(source, &env).unwrap(), Value::Bool(true), "{source}");
+    }
+}
+
+#[test]
+fn characters_compare_and_concatenate_with_strings() {
+    let mut engine = engine();
+    let env = Env::new();
+    for source in [
+        "c'a' == 'a' and 'a' == c'a'",
+        "c'a' != 'ab' and c'a' != c'b'",
+        "c'a' < c'b' and c'a' < 'ab' and 'b' > c'a'",
+        "c'a' + c'b' == 'ab'",
+        "c'a' + 'bc' == 'abc' and 'ab' + c'c' == 'abc'",
+        "c'-' * 3 == '---' and 2 * c'x' == 'xx'",
+        "'a-b'.replace(c'-', c'+') == 'a+b'",
+        "'a,b'.split(c',') == ['a', 'b']",
+        "'abc'.indexof(c'c') == 2 and indexof('abc', c'b') == 1",
+        "'abc'.startswith(c'a') and 'abc'.endswith(c'c')",
+        "['a', 'b'].join(c'/') == 'a/b'",
+        "c'ß'.upper() == 'SS' and c'É'.lower() == 'é'",
+    ] {
+        assert_eq!(engine.evaluate(source, &env).unwrap(), Value::Bool(true), "{source}");
+    }
+    assert_eq!(
+        engine.evaluate("['b', c'a', c'c', 'ab'].sort()", &env).unwrap(),
+        Value::list(vec![Value::Char('a'), "ab".into(), "b".into(), Value::Char('c')].into())
+    );
+    // Keys keep types apart, as `1` and `1.0` do.
+    assert!(!Value::Char('a').strict_eq(&"a".into()));
+    assert!(engine.evaluate("{'a': 1}[c'a']", &env).is_err());
+    assert_eq!(engine.evaluate("{c'a': 1}[c'a']", &env).unwrap(), Value::Int(1));
+    assert!(engine.evaluate("c'a' + 1", &env).is_err());
+}
+
+#[test]
+fn characters_and_strings_share_character_tests() {
+    let mut engine = engine();
+    let env = Env::new();
+    for (source, expected) in [
+        ("c'a'.isalpha()", true), ("c'1'.isalpha()", false),
+        ("c'7'.isdigit()", true), ("c'½'.isdigit()", false),
+        ("c'½'.isnumeric()", true), ("c'a'.isalnum()", true),
+        ("c'_'.isword()", true), ("c'-'.isword()", false),
+        ("c'\\t'.isspace()", true), ("c'A'.isupper()", true),
+        ("c'a'.islower()", true), ("c'é'.isascii()", false),
+        ("c'!'.ispunct()", true), ("c'a'.ispunct()", false),
+        ("'abc'.isalpha()", true), ("'ab1'.isalpha()", false),
+        ("''.isalpha()", false), ("''.isspace()", false),
+        ("'123'.isdigit()", true), ("'snake_case'.isword()", true),
+        ("'HI'.isupper()", true), ("'Hi'.isupper()", false),
+        ("' \\n'.isspace()", true), ("'été'.isascii()", false),
+    ] {
+        assert_eq!(engine.evaluate(source, &env).unwrap(), Value::Bool(expected), "{source}");
+    }
+}
+
+#[test]
+fn characters_serialize_apart_from_strings() {
+    for value in [Value::Char('a'), Value::Char('\''), Value::Char('🎲')] {
+        let json = serde_json::to_string(&value).unwrap();
+        let restored: Value = serde_json::from_str(&json).unwrap();
+        assert!(restored.strict_eq(&value), "{json}");
+    }
+    let text: Value = serde_json::from_str(&serde_json::to_string(&Value::String("a".into())).unwrap()).unwrap();
+    assert!(!text.strict_eq(&Value::Char('a')));
+    let ast = Expr::Literal(Value::Char('x'));
+    let saved = serde_json::to_string(&ExprSerializer::try_from(&ast).unwrap()).unwrap();
+    assert_eq!(Expr::try_from(serde_json::from_str::<ExprSerializer>(&saved).unwrap()).unwrap(), ast);
 }

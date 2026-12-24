@@ -60,6 +60,8 @@ impl Type {
     #[classattr]
     pub const STRING: Self = Self { inner: formulas::Type::Str };
     #[classattr]
+    pub const CHAR: Self = Self { inner: formulas::Type::Char };
+    #[classattr]
     pub const BOOL: Self = Self { inner: formulas::Type::Bool };
     #[classattr]
     pub const NULL: Self = Self { inner: formulas::Type::Null };
@@ -75,6 +77,62 @@ impl Type {
 
 /// An object of a custom type defined in Rust ([`formulas::TypeObj`]). Python can hold it,
 /// compare and hash it, and pass it back into formulas.
+/// A formula character: `Char("a")` or `Char(97)`. Formulas give their characters back as
+/// `Char`, and take one wherever a character is expected.
+#[pyclass(frozen)]
+pub struct Char {
+    inner: char,
+}
+
+#[pymethods]
+impl Char {
+    #[new]
+    pub fn new(value: &Bound<'_, PyAny>) -> PyResult<Self> {
+        if let Ok(text) = value.extract::<String>() {
+            let mut characters = text.chars();
+            return match (characters.next(), characters.next()) {
+                (Some(inner), None) => Ok(Self { inner }),
+                _ => Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(format!("Char takes a string of one character, got {} characters", text.chars().count()))),
+            };
+        }
+        if !value.is_instance_of::<PyBool>() && let Ok(code) = value.extract::<i64>() {
+            return u32::try_from(code)
+                .ok()
+                .and_then(char::from_u32)
+                .map(|inner| Self { inner })
+                .ok_or_else(|| PyErr::new::<pyo3::exceptions::PyValueError, _>(format!("{code} is not a Unicode scalar value")));
+        }
+        Err(PyErr::new::<pyo3::exceptions::PyTypeError, _>("Char takes a string of one character or a code point"))
+    }
+    pub fn __str__(&self) -> String {
+        self.inner.to_string()
+    }
+    pub fn __repr__(&self) -> String {
+        format!("Char({:?})", self.inner.to_string())
+    }
+    /// The code point, as `int(c'a')` gives it in a formula.
+    pub fn __int__(&self) -> u32 {
+        self.inner as u32
+    }
+    /// Compares with characters and strings as the string holding only the character, as in
+    /// formulas: `Char("a") == "a"` and `Char("a") < "b"`.
+    pub fn __richcmp__(&self, other: &Bound<'_, PyAny>, op: pyo3::basic::CompareOp) -> PyResult<Py<PyAny>> {
+        let py = other.py();
+        let other = if let Ok(other) = other.extract::<PyRef<Char>>() {
+            other.inner.to_string()
+        } else if let Ok(text) = other.extract::<String>() {
+            text
+        } else {
+            return Ok(py.NotImplemented());
+        };
+        op.matches(self.inner.to_string().as_str().cmp(other.as_str())).into_py_any(py)
+    }
+    /// Hashes like the string holding only the character, since they are equal.
+    pub fn __hash__(&self, py: Python<'_>) -> PyResult<isize> {
+        pyo3::types::PyString::new(py, &self.inner.to_string()).hash()
+    }
+}
+
 #[pyclass(frozen)]
 pub struct Object {
     inner: formulas::Obj,
@@ -156,6 +214,7 @@ pub fn ev_to_py(py: Python<'_>, value: formulas::Value) -> PyResult<Py<PyAny>> {
         formulas::Value::Int(i) => i.into_py_any(py),
         formulas::Value::Float(f) => f.into_py_any(py),
         formulas::Value::String(s) => s.into_py_any(py),
+        formulas::Value::Char(c) => Ok(Py::new(py, Char { inner: c })?.into()),
         formulas::Value::Bool(b) => b.into_py_any(py),
         formulas::Value::Null => Ok(py.None()),
         formulas::Value::List { list: l, .. } => {
@@ -199,7 +258,9 @@ pub fn py_to_ev<'py>(py: Python<'py>, value: Py<PyAny>) -> PyResult<formulas::Va
         let object = crate::objects::PyObj::new(value.clone().unbind(), path);
         return Ok(formulas::Value::Obj(formulas::Obj::wrap(object)));
     }
-    if let Ok(b) = value.cast::<PyBool>() {
+    if let Ok(c) = value.extract::<PyRef<Char>>() {
+        Ok(formulas::Value::Char(c.inner))
+    } else if let Ok(b) = value.cast::<PyBool>() {
         Ok(formulas::Value::Bool(b.is_true()))
     } else if let Ok(i) = value.cast::<PyInt>() {
         if i.compare(i64::MAX)? == std::cmp::Ordering::Greater {

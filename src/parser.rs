@@ -142,6 +142,8 @@ pub enum Token {
     Float(f64),
     /// A string literal with its escapes already processed.
     String(String),
+    /// A character literal, `c'a'`.
+    Char(char),
     /// A name or keyword (`let`, `fn`, `if`, `in`, ...); the parser tells them apart.
     Identifier(String),
     Plus,
@@ -197,6 +199,7 @@ impl std::fmt::Display for Token {
             Token::Int(i) => write!(f, "{i}"),
             Token::Float(flt) => write!(f, "{flt}"),
             Token::String(s) => write!(f, "{s}"),
+            Token::Char(c) => write!(f, "c{c:?}"),
             Token::Identifier(ident) => write!(f, "{ident}"),
             Token::Plus => write!(f, "+"),
             Token::Minus => write!(f, "-"),
@@ -315,6 +318,9 @@ impl Tokenizer {
         }
         if character == '\'' || character == '"' {
             return self.string(character);
+        }
+        if character == 'c' && let Some(quote @ ('\'' | '"')) = self.chars.get(self.position + 1).copied() {
+            return self.character(quote);
         }
         if character == '$' {
             if self
@@ -607,7 +613,10 @@ impl Tokenizer {
                     '\'' => '\'',
                     '"' => '"',
                     'u' => {
-                        let hex_digits: String = self.chars[self.position..self.position + 4]
+                        let hex_digits: String = self
+                            .chars
+                            .get(self.position..self.position + 4)
+                            .ok_or_else(|| Error::Lexical { position: self.position - 2, kind: LexError::IncompleteEscape })?
                             .iter()
                             .collect();
                         self.position += 4;
@@ -627,6 +636,21 @@ impl Tokenizer {
             }
         }
         Err(Error::Lexical { position: quote_start, kind: LexError::UnterminatedString })
+    }
+
+    /// Tokenizes a character literal, `c'a'`: a string literal after `c` that holds exactly one
+    /// character once its escapes are read.
+    fn character(&mut self, quote: char) -> Result<Token> {
+        let start = self.position;
+        self.position += 1;
+        let Token::String(text) = self.string(quote)? else {
+            unreachable!("string literals tokenize as strings")
+        };
+        let mut characters = text.chars();
+        match (characters.next(), characters.next()) {
+            (Some(character), None) => Ok(Token::Char(character)),
+            _ => Err(Error::Lexical { position: start, kind: LexError::InvalidChar { literal: text } }),
+        }
     }
 
     /// Tokenizes an identifier or reserved keyword.
@@ -1229,6 +1253,7 @@ impl Parser {
             Token::Int(value) => Ok(Expr::Literal(Value::Int(value))),
             Token::Float(value) => Ok(Expr::Literal(Value::Float(value))),
             Token::String(value) => Ok(Expr::Literal(Value::String(value.into()))),
+            Token::Char(value) => Ok(Expr::Literal(Value::Char(value))),
             Token::Identifier(value) if value == "True" || value == "true" => {
                 Ok(Expr::Literal(Value::Bool(true)))
             }

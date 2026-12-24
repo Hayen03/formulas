@@ -32,8 +32,8 @@
 //!   globals and the resource limits.
 //! - [`Env`] holds variables. An environment refers to parent environments without
 //!   copying them.
-//! - [`Value`] is a formula value: null, bool, int, float, string, list, dictionary,
-//!   function or type. Collections are reference-counted and immutable, so cloning a value
+//! - [`Value`] is a formula value: null, bool, int, float, string, character, list,
+//!   dictionary, function or type. Collections are reference-counted and immutable, so cloning a value
 //!   is cheap.
 //! - [`Error`] is the single error type. Errors gather context as they pass through calls;
 //!   match on [`Error::without_context`] to reach the underlying variant.

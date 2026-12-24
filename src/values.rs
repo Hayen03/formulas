@@ -18,6 +18,8 @@ pub static FLOAT: Lazy<Arc<str>> = Lazy::new(|| Arc::from("float"));
 pub static BOOL: Lazy<Arc<str>> = Lazy::new(|| Arc::from("bool"));
 /// Interned name of the `str` type.
 pub static STR: Lazy<Arc<str>> = Lazy::new(|| Arc::from("str"));
+/// Interned name of the `char` type.
+pub static CHAR: Lazy<Arc<str>> = Lazy::new(|| Arc::from("char"));
 /// Interned name of the `list` type.
 pub static LIST: Lazy<Arc<str>> = Lazy::new(|| Arc::from("list"));
 /// Interned name of the `dict` type.
@@ -47,6 +49,8 @@ pub enum Type {
     Float,
     /// Immutable UTF-8 text.
     Str,
+    /// Single Unicode characters.
+    Char,
     /// Ordered sequences of values.
     List,
     /// Insertion-ordered maps from any value to a value.
@@ -70,6 +74,7 @@ impl Type {
             Self::Int => "int",
             Self::Float => "float",
             Self::Str => "str",
+            Self::Char => "char",
             Self::List => "list",
             Self::Dict => "dict",
             Self::Func => "func",
@@ -87,6 +92,7 @@ impl Type {
             Self::Int => INT.clone(),
             Self::Float => FLOAT.clone(),
             Self::Str => STR.clone(),
+            Self::Char => CHAR.clone(),
             Self::List => LIST.clone(),
             Self::Dict => DICT.clone(),
             Self::Func => FUNCTION.clone(),
@@ -104,6 +110,7 @@ impl Type {
             "int" => Some(Self::Int),
             "float" => Some(Self::Float),
             "str" => Some(Self::Str),
+            "char" => Some(Self::Char),
             "list" => Some(Self::List),
             "dict" => Some(Self::Dict),
             "func" => Some(Self::Func),
@@ -127,6 +134,21 @@ impl Type {
             (Self::Bool, _) => Ok(Value::Bool(value.truthy()?)),
             (Self::Obj(path), Value::Obj(obj)) if obj.type_path() == path => Ok(value.clone()),
             (_, Value::Obj(obj)) => obj.convert(self, eng),
+            (Self::Int, Value::Char(character)) => Ok(Value::Int(*character as i64)),
+            (Self::Str, Value::Char(character)) => Ok(Value::String(character.to_string().into())),
+            (Self::Char, Value::Char(_)) => Ok(value.clone()),
+            (Self::Char, Value::Int(code)) => u32::try_from(*code)
+                .ok()
+                .and_then(char::from_u32)
+                .map(Value::Char)
+                .ok_or_else(|| Error::Conversion(ConversionError::InvalidChar { value: value.diagnostic_message() })),
+            (Self::Char, Value::String(text)) => {
+                let mut characters = text.chars();
+                match (characters.next(), characters.next()) {
+                    (Some(character), None) => Ok(Value::Char(character)),
+                    _ => Err(Error::Conversion(ConversionError::InvalidChar { value: value.diagnostic_message() })),
+                }
+            }
             (Self::Int, _) => Ok(Value::Int(value.to_i64()?)),
             (Self::Float, _) => Ok(Value::Float(value.to_f64()?)),
             (Self::Str, _) => Ok(Value::String(value.to_string().into())),
@@ -135,7 +157,7 @@ impl Type {
             | (Self::Dict, Value::Dict { .. })
             | (Self::Func, Value::Func(_)) => Ok(value.clone()),
             (Self::List, Value::String(text)) => Ok(Value::List {
-                list: text.chars().map(|ch| Value::String(ch.to_string().into())).collect(),
+                list: text.chars().map(Value::Char).collect(),
                 unresolved: false,
             }),
             (Self::List, Value::Dict { dict: entries, unresolved }) => Ok(Value::List{
@@ -178,6 +200,7 @@ impl Type {
             Self::Bool => Some(&builtins::BOOL_METHODS),
             Self::Null => Some(&builtins::NULL_METHODS),
             Self::Str => Some(&builtins::STR_METHODS),
+            Self::Char => Some(&builtins::CHAR_METHODS),
             Self::List => Some(&builtins::LIST_METHODS),
             Self::Dict => Some(&builtins::DICT_METHODS),
             Self::Float => Some(&builtins::FLOAT_METHODS),
@@ -194,6 +217,7 @@ impl Type {
             Self::Bool => Some(&builtins::T_BOOL_METHODS),
             Self::Null => Some(&builtins::T_NULL_METHODS),
             Self::Str => Some(&builtins::T_STR_METHODS),
+            Self::Char => Some(&builtins::T_CHAR_METHODS),
             Self::List => Some(&builtins::T_LIST_METHODS),
             Self::Dict => Some(&builtins::T_DICT_METHODS),
             Self::Float => Some(&builtins::T_FLOAT_METHODS),
@@ -312,6 +336,10 @@ impl Value {
                 state.write_u8(9);
                 obj.hash(state);
             }
+            Value::Char(c) => {
+                state.write_u8(10);
+                c.hash(state);
+            }
         }
     }
 }
@@ -331,6 +359,19 @@ impl<T> From<T> for Key where Value: From<T> {
 }
 
 /// Compares an integer and a float exactly, over the whole range of both types.
+/// Returns `true` when `text` holds exactly the character `c`.
+pub(crate) fn is_single_char(text: &str, c: char) -> bool {
+    let mut chars = text.chars();
+    chars.next() == Some(c) && chars.next().is_none()
+}
+
+/// Compares the character `c`, as the string holding only it, with `text`.
+fn cmp_char_str(c: char, text: &str) -> Ordering {
+    let mut buffer = [0; 4];
+    let single: &str = c.encode_utf8(&mut buffer);
+    single.cmp(text)
+}
+
 fn cmp_int_float(i: i64, f: f64) -> Ordering {
     // Every i64 becomes a finite float, so rounding cannot
     // affect its position relative to infinities or NaNs.
@@ -374,6 +415,8 @@ pub enum Value {
     Float(f64),
     /// Immutable text, shared: cloning the value shares the characters.
     String(Arc<str>),
+    /// A single Unicode character, written `c'a'`. Indexing or iterating a string gives its characters.
+    Char(char),
     /// An immutable list. Operations that "modify" a list build a new one.
     List {
         list: List,
@@ -392,7 +435,8 @@ pub enum Value {
     Obj(Obj),
 }
 /// Formula equality (`==`): numbers compare by value across `int`, `float` and `bool`
-/// (so `1 == 1.0 == true`), NaN differs from itself, lists and dictionaries compare element
+/// (so `1 == 1.0 == true`), a character equals the string holding only it (`c'a' == "a"`),
+/// NaN differs from itself, lists and dictionaries compare element
 /// by element, and functions compare by definition. Values of other mixed types differ.
 ///
 /// For the stricter equality of dictionary keys, see [`Value::total_strict_eq`].
@@ -414,6 +458,8 @@ impl PartialEq for Value {
             (Value::Bool(false), Value::Float(b)) => *b == 0.0,
             (Value::Float(a), Value::Int(b)) => cmp_int_float(*b, *a) == Ordering::Equal,
             (Value::String(a), Value::String(b)) => a == b,
+            (Value::Char(a), Value::Char(b)) => a == b,
+            (Value::Char(a), Value::String(b)) | (Value::String(b), Value::Char(a)) => is_single_char(b, *a),
             (Value::List { list: a, .. }, Value::List { list: b, .. }) => a == b,
             (Value::Dict { dict: a, .. }, Value::Dict { dict: b, .. }) => a == b,
             (Value::Obj(a), Value::Obj(b)) => a.total_cmp(b) == Ordering::Equal,
@@ -424,7 +470,7 @@ impl PartialEq for Value {
     }
 }
 /// Formula ordering (`<`, `<=`, ...): numbers, booleans included, compare by value,
-/// strings by Unicode scalar values, lists lexicographically, `null` equals `null`, and
+/// strings and characters by Unicode scalar values (a character as the string holding only it), lists lexicographically, `null` equals `null`, and
 /// types in declaration order. Dictionaries, functions and mixed types give `None`, which
 /// the comparison operators report as a type error. For a total order, see
 /// [`Value::total_cmp`].
@@ -436,6 +482,9 @@ impl PartialOrd for Value {
             (Value::Int(a), Value::Float(b)) => cmp_int_float(*a, *b).into(),
             (Value::Float(a), Value::Int(b)) => cmp_int_float(*b, *a).reverse().into(),
             (Value::String(a), Value::String(b)) => a.partial_cmp(b),
+            (Value::Char(a), Value::Char(b)) => a.partial_cmp(b),
+            (Value::Char(a), Value::String(b)) => Some(cmp_char_str(*a, b)),
+            (Value::String(a), Value::Char(b)) => Some(cmp_char_str(*b, a).reverse()),
             (Value::Bool(a), Value::Bool(b)) => a.partial_cmp(b),
             (Value::Null, Value::Null) => Some(Ordering::Equal),
             (Value::Type(a), Value::Type(b)) => a.partial_cmp(b),
@@ -594,7 +643,8 @@ impl PartialEq<Value> for str {
         other == self
     }
 }
-/// A readable rendering close to formula syntax: strings in double quotes, unescaped;
+/// A readable rendering close to formula syntax: strings in double quotes and characters as
+/// `c'a'`, unescaped;
 /// floats with a decimal point (`2.0`); `inf`, `-inf` and `nan` by name; lists as `[a, b]`
 /// and dictionaries as `{"key": value}`.
 ///
@@ -622,6 +672,7 @@ impl std::fmt::Display for Value {
                 }
             },
             Value::String(value) => write!(f, "\"{}\"", value),
+            Value::Char(value) => write!(f, "c'{}'", value),
             Value::List { list: values, .. } => {
                 let strings: Vec<String> = values.iter().map(|v| v.to_string()).collect();
                 write!(f, "[{}]", strings.join(", "))
@@ -713,6 +764,7 @@ pub enum ValueSerializer {
     /// Negative float infinity.
     NegInf,
     String(String),
+    Char(char),
     List(Box<[ValueSerializer]>),
     /// A dictionary as an ordered list of key/value pairs, so non-string keys survive formats
     /// whose maps take string keys only.
@@ -745,6 +797,7 @@ impl TryFrom<&Value> for ValueSerializer {
                 ValueSerializer::Float(*f)
             },
             Value::String(s) => ValueSerializer::String(s.to_string()),
+            Value::Char(c) => ValueSerializer::Char(*c),
             Value::List { list: arr, .. } => {
                 let serialized_arr: Box<[ValueSerializer]> =
                     arr.iter().map(ValueSerializer::try_from).collect::<Result<Box<[ValueSerializer]>>>()?;
@@ -782,6 +835,7 @@ impl TryFrom<ValueSerializer> for Value {
             ValueSerializer::NegInf => Value::Float(f64::NEG_INFINITY),
             ValueSerializer::Type(value_type) => Value::Type(value_type),
             ValueSerializer::String(s) => Value::String(Arc::from(s)),
+            ValueSerializer::Char(c) => Value::Char(c),
             ValueSerializer::List(arr) => {
                 let deserialized_arr: List =
                     arr.into_vec().into_iter().map(Value::try_from).collect::<Result<Vec<Value>, crate::err::Error>>()?.into();
@@ -878,6 +932,10 @@ impl std::hash::Hash for ValueSerializer {
             ValueSerializer::Func(_) => {
                 state.write_u8(11);
             }
+            ValueSerializer::Char(value) => {
+                state.write_u8(13);
+                value.hash(state);
+            }
             ValueSerializer::Obj(obj) => {
                 state.write_u8(12);
                 obj.name.hash(state);
@@ -892,7 +950,7 @@ impl std::hash::Hash for ValueSerializer {
 /// A total order over serialized values, used to sort and deduplicate them.
 ///
 /// Values of different kinds are ordered by kind:
-/// `null < bool < -inf < finite floats < +inf < nan < int < str < list < dict < func < type < obj`.
+/// `null < bool < -inf < finite floats < +inf < nan < int < str < char < list < dict < func < type < obj`.
 /// Within a kind: numbers by value, strings lexicographically, lists first by length and
 /// then element by element, dictionaries by their sorted entries. All functions are equal.
 /// Objects are compared by their name first, then by their properties in sorted order.
@@ -911,6 +969,7 @@ impl Ord for ValueSerializer {
                 }
             },
             (Self::String(a), Self::String(b)) => a.cmp(b),
+            (Self::Char(a), Self::Char(b)) => a.cmp(b),
             (Self::PosInf, Self::PosInf) => Ordering::Equal,
             (Self::NegInf, Self::NegInf) => Ordering::Equal,
             (Self::Nan, Self::Nan) => Ordering::Equal,
@@ -965,6 +1024,8 @@ impl Ord for ValueSerializer {
             (_, Self::Int(_)) => Ordering::Greater,
             (Self::String(_), _) => Ordering::Less,
             (_, Self::String(_)) => Ordering::Greater,
+            (Self::Char(_), _) => Ordering::Less,
+            (_, Self::Char(_)) => Ordering::Greater,
             (Self::List(_), _) => Ordering::Less,
             (_, Self::List(_)) => Ordering::Greater,
             (Self::Dict(_), _) => Ordering::Less,
@@ -986,7 +1047,7 @@ impl PartialOrd for ValueSerializer {
 impl Value {
 
     /// Returns the value's truthiness: `null`, `false`, `0`, `0.0`, and empty strings, lists
-    /// and dictionaries are falsy; everything else, NaN included, is truthy.
+    /// and dictionaries are falsy; everything else, NaN and every character included, is truthy.
     pub fn truthy(&self) -> Result<bool> {
         Ok(match self {
             Self::Null => false,
@@ -994,6 +1055,7 @@ impl Value {
             Self::Int(value) => *value != 0,
             Self::Float(value) => *value != 0.0,
             Self::String(value) => !value.is_empty(),
+            Self::Char(_) => true,
             Self::List { list: value, .. } => !value.is_empty(),
             Self::Dict { dict: value, .. } => !value.is_empty(),
             Self::Func(_) | Self::Type(_) => true,
@@ -1078,7 +1140,8 @@ impl Value {
         }
     }
 
-    /// Renders the value close to formula source: strings double-quoted and escaped, floats
+    /// Renders the value close to formula source: strings double-quoted and escaped, characters
+    /// as `c'a'`, escaped, floats
     /// with a decimal point, `inf`, `-inf` and `nan` by name, collections with their elements in
     /// `repr` form.
     ///
@@ -1104,6 +1167,7 @@ impl Value {
                 }
             }
             Self::String(value) => format!("{:?}", value).into(),
+            Self::Char(value) => format!("c{:?}", value).into(),
             Self::List { list: values, .. } => format!(
                 "[{}]",
                 values
@@ -1201,6 +1265,7 @@ impl Value {
             Self::Int(_) => INT.clone(),
             Self::Float(_) => FLOAT.clone(),
             Self::String(_) => STR.clone(),
+            Self::Char(_) => CHAR.clone(),
             Self::List { .. } => LIST.clone(),
             Self::Dict { .. } => DICT.clone(),
             Self::Func(_) => FUNCTION.clone(),
@@ -1217,6 +1282,7 @@ impl Value {
             Self::Int(_) => Type::Int,
             Self::Float(_) => Type::Float,
             Self::String(_) => Type::Str,
+            Self::Char(_) => Type::Char,
             Self::List { .. } => Type::List,
             Self::Dict { .. } => Type::Dict,
             Self::Func(_) => Type::Func,
@@ -1241,6 +1307,7 @@ impl Value {
             Self::List { .. } => Some(&*builtins::LIST_METHODS),
             Self::Dict { .. } => Some(&*builtins::DICT_METHODS),
             Self::String(_) => Some(&*builtins::STR_METHODS),
+            Self::Char(_) => Some(&*builtins::CHAR_METHODS),
             Self::Int(_) => Some(&*builtins::INT_METHODS),
             Self::Float(_) => Some(&*builtins::FLOAT_METHODS),
             Self::Type(t) => {
@@ -1262,14 +1329,14 @@ impl Value {
         match (self, member) {
             (Self::Dict { dict: map, .. }, key) => map.get(&Key(key.clone())).cloned().ok_or_else(|| Error::unknown_key(key)),
             (Self::List { list, .. }, Self::Int(index)) => Ok(list[normalize_index(*index, list.len())?].clone()),
-            (Self::String(_), Self::Int(_)) if crate::err::alloc_forbidden() => {
-                Err(Error::forbidden_allocation("Attempted to index a str when allocations are not allowed"))
+            // ASCII text has one byte per character, which saves counting them.
+            (Self::String(text), Self::Int(index)) if text.is_ascii() => {
+                Ok(Self::Char(text.as_bytes()[normalize_index(*index, text.len())?] as char))
             }
             (Self::String(text), Self::Int(index)) => {
                 let length = text.chars().count();
                 let index = normalize_index(*index, length)?;
-                let character = text.chars().nth(index).expect("normalize_index checks the bounds");
-                Ok(Self::String(String::from(character).into()))
+                Ok(Self::Char(text.chars().nth(index).expect("normalize_index checks the bounds")))
             }
             (Self::Obj(obj), key) => obj.index(key),
             _ => bail!(InvalidOperation, "Cannot index {} with {}", self.diagnostic(), member.diagnostic()),
@@ -1420,7 +1487,17 @@ impl Value {
             Self::List { unresolved, .. } | Self::Dict { unresolved, .. } => !unresolved,
             Self::Obj(obj) => obj.is_resolved(),
             Self::Func(function) => function.is_resolved(),
-            Self::Null | Self::Bool(_) | Self::Int(_) | Self::Float(_) | Self::String(_) | Self::Type(_) => true,
+            Self::Null | Self::Bool(_) | Self::Int(_) | Self::Float(_) | Self::String(_) | Self::Char(_) | Self::Type(_) => true,
+        }
+    }
+
+    /// Returns the text of a string, or of a character written into `buffer`, so that both
+    /// can be read as `&str` without allocating. Other values give `None`.
+    pub(crate) fn as_text<'a>(&'a self, buffer: &'a mut [u8; 4]) -> Option<&'a str> {
+        match self {
+            Self::String(text) => Some(text),
+            Self::Char(character) => Some(character.encode_utf8(buffer)),
+            _ => None,
         }
     }
 
@@ -1452,7 +1529,8 @@ impl Value {
     ///
     /// - Two integers add with overflow checking; an integer and a float give a float.
     /// - A bool counts as an integer (`true` is `1`, `false` is `0`).
-    /// - Two strings, or two lists, concatenate.
+    /// - Two strings, or two lists, concatenate. Characters concatenate with characters and
+    ///   strings into a string (`c'a' + c'b' == "ab"`).
     /// - Two dictionaries merge: right-hand entries win, and keep the position of the
     ///   left-hand key they replace.
     ///
@@ -1481,6 +1559,13 @@ impl Value {
             (Self::Int(a), Self::Float(b)) => Ok(Self::Float((*a as f64) + b)),
             (Self::Float(a), Self::Int(b)) => Ok(Self::Float(a + (*b as f64))),
             (Self::String(a), Self::String(b)) => Ok(Self::String(format!("{a}{b}").into())),
+            (Self::String(_) | Self::Char(_), Self::String(_) | Self::Char(_)) => {
+                let (mut left, mut right) = ([0; 4], [0; 4]);
+                let (Some(a), Some(b)) = (self.as_text(&mut left), other.as_text(&mut right)) else {
+                    unreachable!("strings and characters are text")
+                };
+                Ok(Self::String(format!("{a}{b}").into()))
+            }
             (Self::List { list: a, .. }, Self::List { list: b, .. }) => {
                 Ok(Self::list(a.iter().chain(b.iter()).cloned().collect()))
             }
@@ -1501,7 +1586,7 @@ impl Value {
     pub fn checked_try_add(&self, other: &Self, engine: &Engine) -> Result<Self> {
         match (self, other) {
             (Self::List { .. }, Self::List { .. }) if !engine.allow_alloc => Err(Error::Limit(LimitError::ForbiddenAllocation(Some("Attempted to concatenate lists when allocations are not allowed")))),
-            (Self::String(_), Self::String(_)) if !engine.allow_alloc => Err(Error::Limit(LimitError::ForbiddenAllocation(Some("Attempted to concatenate strs when allocations are not allowed")))),
+            (Self::String(_) | Self::Char(_), Self::String(_) | Self::Char(_)) if !engine.allow_alloc => Err(Error::Limit(LimitError::ForbiddenAllocation(Some("Attempted to concatenate strs when allocations are not allowed")))),
             (Self::Dict { .. }, Self::Dict { .. }) if !engine.allow_alloc => Err(Error::Limit(LimitError::ForbiddenAllocation(Some("Attempted to concatenate dicts when allocations are not allowed")))),
             _ => self.try_add(other),
         }
@@ -1532,6 +1617,7 @@ impl Value {
     ///   soon as one side is a float.
     /// - A bool counts as an integer (`true` is `1`, `false` is `0`).
     /// - A string and an integer, in either order, repeat the string (`"ab" * 3 == "ababab"`).
+    ///   A character repeats into a string (`c'a' * 3 == "aaa"`).
     ///
     /// From a formula, the size of a repeated string is checked against the memory limit before
     /// this runs; a direct call from Rust skips that check.
@@ -1576,6 +1662,17 @@ impl Value {
                     Ok(Self::String((*a).repeat(*b as usize).into()))
                 }
             }
+            (Self::Char(character), Self::Int(b))
+            | (Self::Int(b), Self::Char(character)) => {
+                if *b < 0 {
+                    bail!(InvalidArgument,
+                        "Cannot multiply {} by {}: a string repetition count cannot be negative",
+                        self.diagnostic(),
+                        other.diagnostic()
+                    );
+                }
+                Ok(Self::String(std::iter::repeat_n(*character, *b as usize).collect::<String>().into()))
+            }
             (Self::List { list: arr, unresolved }, Self::Int(b))
             | (Self::Int(b), Self::List { list: arr, unresolved }) => {
                 if *b < 0 {
@@ -1612,6 +1709,7 @@ impl Value {
         match (self, other) {
             (Self::String(_), Self::Int(count)) if *count != 1 && !engine.allow_alloc => {Err(Error::Limit(LimitError::ForbiddenAllocation(Some("Attempted to repeat a str when allocations are not allowed"))))},
             (Self::Int(count), Self::String(_)) if *count != 1 && !engine.allow_alloc => {Err(Error::Limit(LimitError::ForbiddenAllocation(Some("Attempted to repeat a str when allocations are not allowed"))))},
+            (Self::Char(_), Self::Int(_)) | (Self::Int(_), Self::Char(_)) if !engine.allow_alloc => {Err(Error::Limit(LimitError::ForbiddenAllocation(Some("Attempted to repeat a char when allocations are not allowed"))))},
             (Self::List { .. }, Self::Int(count)) if *count != 1 && !engine.allow_alloc => {Err(Error::Limit(LimitError::ForbiddenAllocation(Some("Attempted to repeat a list when allocations are not allowed"))))},
             (Self::Int(count), Self::List { .. }) if *count != 1 && !engine.allow_alloc => {Err(Error::Limit(LimitError::ForbiddenAllocation(Some("Attempted to repeat a list when allocations are not allowed"))))},
             _ => self.try_mul(other),
@@ -1753,8 +1851,8 @@ impl Value {
     /// A total order over values, used for sorting.
     ///
     /// Numbers and booleans compare by value with each other. Other values of different types
-    /// order by type: `null < numbers < str < list < dict < func < type < obj`. Within a type:
-    /// strings lexicographically, lists first by length then element by element, dictionaries
+    /// order by type: `null < numbers < text < list < dict < func < type < obj`. Within a type:
+    /// text lexicographically, a character as the string holding only it, lists first by length then element by element, dictionaries
     /// by their entries in sorted key order, types in declaration order, objects by type name
     /// then with their type's [`total_cmp`](crate::TypeObj::total_cmp). NaN equals NaN, `0.0`
     /// equals `-0.0`, and all functions are equal.
@@ -1773,6 +1871,9 @@ impl Value {
             (Value::Int(a), Value::Float(b)) => cmp_int_float(*a, *b),
             (Value::Float(a), Value::Int(b)) => cmp_int_float(*b, *a).reverse(),
             (Value::String(a), Value::String(b)) => a.cmp(b),
+            (Value::Char(a), Value::Char(b)) => a.cmp(b),
+            (Value::Char(a), Value::String(b)) => cmp_char_str(*a, b),
+            (Value::String(a), Value::Char(b)) => cmp_char_str(*b, a).reverse(),
             (Value::Bool(a), Value::Bool(b)) => a.cmp(b),
             (Value::Null, Value::Null) => Ordering::Equal,
             (Value::List { list: a, .. }, Value::List { list: b, .. }) => {
@@ -1824,8 +1925,8 @@ impl Value {
             (_, Value::Bool(_)) => Ordering::Greater,
             (Value::Float(_), _) => Ordering::Less,
             (_, Value::Float(_)) => Ordering::Greater,
-            (Value::String(_), _) => Ordering::Less,
-            (_, Value::String(_)) => Ordering::Greater,
+            (Value::String(_) | Value::Char(_), _) => Ordering::Less,
+            (_, Value::String(_) | Value::Char(_)) => Ordering::Greater,
             (Value::List { .. }, _) => Ordering::Less,
             (_, Value::List { .. }) => Ordering::Greater,
             (Value::Dict { .. }, _) => Ordering::Less,
@@ -1838,7 +1939,7 @@ impl Value {
     }
     /// A total order like [`total_cmp`](Self::total_cmp), keeping types apart: every value
     /// of one type orders before every value of the next, in the order
-    /// `null < bool < float < int < str < list < dict < func < type < obj`. Objects order by
+    /// `null < bool < float < int < str < char < list < dict < func < type < obj`. Objects order by
     /// type name, then with their type's [`total_cmp`](crate::TypeObj::total_cmp).
     pub fn total_strict_cmp(&self, other: &Self) -> Ordering {
         match (self, other) {
@@ -1853,6 +1954,7 @@ impl Value {
                 }
             },
             (Value::String(a), Value::String(b)) => a.cmp(b),
+            (Value::Char(a), Value::Char(b)) => a.cmp(b),
             (Value::Bool(a), Value::Bool(b)) => a.cmp(b),
             (Value::Null, Value::Null) => Ordering::Equal,
             (Value::List { list: a, .. }, Value::List { list: b, .. }) => {
@@ -1898,6 +2000,8 @@ impl Value {
             (_, Value::Int(_)) => Ordering::Greater,
             (Value::String(_), _) => Ordering::Less,
             (_, Value::String(_)) => Ordering::Greater,
+            (Value::Char(_), _) => Ordering::Less,
+            (_, Value::Char(_)) => Ordering::Greater,
             (Value::List { .. }, _) => Ordering::Less,
             (_, Value::List { .. }) => Ordering::Greater,
             (Value::Dict { .. }, _) => Ordering::Less,
@@ -1925,6 +2029,7 @@ impl Value {
             },
             (Value::Bool(a), Value::Bool(b)) => a == b,
             (Value::String(a), Value::String(b)) => a == b,
+            (Value::Char(a), Value::Char(b)) => a == b,
             (Value::List { list: a, .. }, Value::List { list: b, .. }) => {
                 if a.len() != b.len() {
                     return false;
@@ -1976,6 +2081,7 @@ impl Value {
             },
             (Value::Bool(a), Value::Bool(b)) => a == b,
             (Value::String(a), Value::String(b)) => a == b,
+            (Value::Char(a), Value::Char(b)) => a == b,
             (Value::List { list: a, .. }, Value::List { list: b, .. }) => {
                 if a.len() != b.len() {
                     return false;
@@ -2051,6 +2157,7 @@ impl Value {
                 }
             },
             Value::String(value) => format!("{indent}\"{value}\""),
+            Value::Char(value) => format!("{indent}c'{value}'"),
             Value::List { list: values, .. } => {
                 let strings: Vec<String> = values.iter().map(|v| v.pretty_print_inner(idt + 1, true)).collect();
                 if strings.is_empty() {
@@ -2082,7 +2189,7 @@ impl Value {
     pub fn pretty_print(&self) -> String {
         self.pretty_print_inner(0, true)
     }
-    /// Renders the value as text for an end user: strings without quotes, at any depth.
+    /// Renders the value as text for an end user: strings and characters without quotes, at any depth.
     pub fn display(&self) -> String {
         match self {
             Value::Null => "null".to_string(),
@@ -2090,6 +2197,7 @@ impl Value {
             Value::Int(value) => value.to_string(),
             Value::Float(value) => format!("{:.?}", value),
             Value::String(value) => value.to_string(),
+            Value::Char(value) => value.to_string(),
             Value::List { list: values, .. } => {
                 let strings: Vec<String> = values.iter().map(|v| v.display()).collect();
                 format!("[{}]", strings.join(", "))

@@ -688,7 +688,7 @@ pub(crate) fn comprehension_rows(iterable: Value, target_count: usize) -> Result
         ),
         (Value::String(value), 1) => Ok(value
             .chars()
-            .map(|character| List::from([Value::String(Arc::from(character.to_string()))]))
+            .map(|character| List::from([Value::Char(character)]))
             .collect::<Vec<List>>()),
         (Value::String(_), _) => {
             bail!(InvalidArgument, "A string can only be iterated with one variable")
@@ -1213,8 +1213,9 @@ pub(crate) fn contains_value(container: &Value, needle: &Value) -> Result<bool> 
         Value::List { list: values, .. } => Ok(values.iter().any(|value| values_equal(value, needle))),
         Value::String(value) => match needle {
             Value::String(needle) => Ok(value.contains(needle.as_ref())),
+            Value::Char(needle) => Ok(value.contains(*needle)),
             _ => bail!(Type,
-                "Cannot search for {} in {}: a string can only contain another string",
+                "Cannot search for {} in {}: a string can only contain a string or a character",
                 needle.diagnostic(),
                 container.diagnostic()
             ),

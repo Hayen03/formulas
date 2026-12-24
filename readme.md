@@ -6,6 +6,7 @@ A small, sandboxed expression language for tabletop tools, embedded in Rust: dic
 2d6 + strength                          dice notation
 [x * 2 for x in range(5) if x % 2]      comprehensions
 fn a, b -> a ** 2 + b ** 2              first-class functions
+name[0].isupper()                       characters, written c'a'
 Level ${level + 1}                      text with substitutions, for Engine::format
 ```
 

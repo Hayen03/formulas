@@ -1577,8 +1577,11 @@ impl Engine {
     /// Charges the result of `+` and `*` on strings, lists and dictionaries before it is built.
     fn charge_binary(&mut self, operator: &BinaryOperator, left: &Value, right: &Value) -> std::result::Result<(), LimitError> {
         match (operator, left, right) {
-            (BinaryOperator::Add, Value::String(a), Value::String(b)) => {
-                self.charge_alloc(a.len().saturating_add(b.len()))
+            (BinaryOperator::Add, Value::String(_) | Value::Char(_), Value::String(_) | Value::Char(_)) => {
+                let (mut left_buffer, mut right_buffer) = ([0; 4], [0; 4]);
+                let left = left.as_text(&mut left_buffer).map_or(0, str::len);
+                let right = right.as_text(&mut right_buffer).map_or(0, str::len);
+                self.charge_alloc(left.saturating_add(right))
             }
             (BinaryOperator::Add, Value::List { list: a, .. }, Value::List { list: b, .. }) => {
                 self.charge_items::<Value>(a.len().saturating_add(b.len()))
@@ -1590,6 +1593,11 @@ impl Engine {
             | (BinaryOperator::Multiply, Value::Int(count), Value::String(text)) if *count > 1 => {
                 let count = usize::try_from(*count).unwrap_or(usize::MAX);
                 self.charge_alloc(text.len().saturating_mul(count))
+            },
+            (BinaryOperator::Multiply, Value::Char(character), Value::Int(count))
+            | (BinaryOperator::Multiply, Value::Int(count), Value::Char(character)) => {
+                let count = usize::try_from(*count).unwrap_or(0);
+                self.charge_alloc(character.len_utf8().saturating_mul(count))
             },
             (BinaryOperator::Multiply, Value::List { list: a, .. }, Value::Int(count))
             | (BinaryOperator::Multiply, Value::Int(count), Value::List { list: a, .. }) if *count > 1 => {

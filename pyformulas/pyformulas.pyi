@@ -19,7 +19,7 @@ __all__ = [
 ]
 
 _Value: TypeAlias = Union[
-    None, bool, int, float, str, List["_Value"], Dict["_Value", "_Value"], "Function", "Type", "Object", Any
+    None, bool, int, float, str, "Char", List["_Value"], Dict["_Value", "_Value"], "Function", "Type", "Object", Any
 ]
 """A value returned by a formula. Exists only for type checkers."""
 
@@ -35,6 +35,7 @@ _ValueIn: TypeAlias = Union[
     "Function",
     "Type",
     "Object",
+    "Char",
 ]
 """A value accepted by a formula. Tuples become lists; ints must fit in 64 bits.
 Exists only for type checkers."""
@@ -207,6 +208,26 @@ class Function:
         """
 
 @final
+class Char:
+    """A formula character. Formulas give their characters back as `Char`, and take one
+    wherever a character is expected; a Python `str` always becomes a formula string.
+
+    Compares with characters and strings as the string holding only it, as formulas do:
+    `Char("a") == "a"` and `Char("a") < "b"`. Hashes like that string."""
+
+    def __init__(self, value: Union[str, int], /) -> None:
+        """A string of one character, or a code point. Raises `ValueError` for any other
+        length or for an integer that is not a Unicode scalar value."""
+    def __int__(self) -> int:
+        """The code point."""
+    def __eq__(self, other: object, /) -> bool: ...
+    def __lt__(self, other: Union[Char, str], /) -> bool: ...
+    def __le__(self, other: Union[Char, str], /) -> bool: ...
+    def __gt__(self, other: Union[Char, str], /) -> bool: ...
+    def __ge__(self, other: Union[Char, str], /) -> bool: ...
+    def __hash__(self) -> int: ...
+
+@final
 class Object:
     """An object of a custom type defined in Rust. It cannot be built from Python, but it can
     be compared, hashed and passed back into a formula."""
@@ -228,6 +249,7 @@ class Type:
     INT: ClassVar[Type]
     FLOAT: ClassVar[Type]
     STRING: ClassVar[Type]
+    CHAR: ClassVar[Type]
     BOOL: ClassVar[Type]
     NULL: ClassVar[Type]
     LIST: ClassVar[Type]

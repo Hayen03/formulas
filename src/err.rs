@@ -182,10 +182,16 @@ pub enum LexError {
         literal: String,
         source: ParseFloatError,
     },
-    /// A backslash at the very end of the source, inside a string.
+    /// An escape cut short by the end of the source, inside a string: a lone backslash, or a
+    /// `\u` followed by fewer than four characters.
     IncompleteEscape,
     /// A string whose closing quote is missing.
     UnterminatedString,
+    /// A character literal (`c'a'`) holding no character or several. `literal` is its text,
+    /// without the quotes.
+    InvalidChar {
+        literal: String,
+    },
     /// A missing name where one is required, for example after `$` or `.`.
     ExpectedIdentifier,
     /// A malformed `\u{...}` escape: bad hex digits (`source` is the parse error), or a
@@ -217,6 +223,9 @@ impl fmt::Display for LexError {
             }
             Self::IncompleteEscape => write!(f, "Incomplete escape sequence in string"),
             Self::UnterminatedString => write!(f, "Unterminated string in formula"),
+            Self::InvalidChar { literal } => {
+                write!(f, "A character literal holds exactly one character, got '{literal}'")
+            }
             Self::ExpectedIdentifier => write!(f, "Expected an identifier"),
             Self::InvalidUnicodeEscape { literal, .. } => {
                 write!(f, "Invalid Unicode escape sequence: {literal}")
@@ -267,6 +276,10 @@ impl LexError {
             },
             Self::IncompleteEscape => "IncompleteEscape",
             Self::UnterminatedString => "UnterminatedString",
+            Self::InvalidChar { literal } => {
+                data.insert(Key("literal".into()), Value::String(literal.clone().into()));
+                "InvalidChar"
+            },
             Self::ExpectedIdentifier => "ExpectedIdentifier",
             Self::InvalidUnicodeEscape { .. } => "InvalidUnicodeEscape",
         };
@@ -663,6 +676,11 @@ pub enum ConversionError {
         value: Message,
         source: ParseFloatError,
     },
+    /// The integer is not a Unicode scalar value, or the string does not hold exactly one
+    /// character.
+    InvalidChar {
+        value: Message,
+    },
 }
 
 impl fmt::Display for ConversionError {
@@ -676,6 +694,10 @@ impl fmt::Display for ConversionError {
                 f,
                 "Cannot convert {value} to a number: the string is not a valid numeric representation"
             ),
+            Self::InvalidChar { value } => write!(
+                f,
+                "Cannot convert {value} to a character: it must be a Unicode scalar value or a string of one character"
+            ),
         }
     }
 }
@@ -685,6 +707,7 @@ impl StdError for ConversionError {
         match self {
             Self::InvalidInteger { source, .. } => Some(source),
             Self::InvalidFloat { source, .. } => Some(source),
+            Self::InvalidChar { .. } => None,
         }
     }
 }
@@ -992,6 +1015,7 @@ impl Error {
             Error::Lookup(LookupError::ShadowedNamespace { .. }) => "ShadowedNamespace",
             Error::Conversion(ConversionError::InvalidInteger { .. }) => "InvalidInteger",
             Error::Conversion(ConversionError::InvalidFloat { .. }) => "InvalidFloat",
+            Error::Conversion(ConversionError::InvalidChar { .. }) => "InvalidChar",
             Error::Limit(LimitError::Recursion { .. }) => "RecursionLimit",
             Error::Limit(LimitError::Memory { .. }) => "AllocationLimit",
             Error::Limit(LimitError::AllocationFailed { .. }) => "AllocationFailed",
@@ -1072,7 +1096,7 @@ impl Error {
             Error::Lookup(LookupError::UnknownPath { path, .. } | LookupError::ShadowedNamespace { path }) => {
                 put("path", text(&PathDisplay(path).to_string()))
             }
-            Error::Conversion(ConversionError::InvalidInteger { value, .. } | ConversionError::InvalidFloat { value, .. }) => {
+            Error::Conversion(ConversionError::InvalidInteger { value, .. } | ConversionError::InvalidFloat { value, .. } | ConversionError::InvalidChar { value }) => {
                 put("value", value.clone().into())
             }
             Error::Limit(LimitError::Recursion { limit, .. }) => put("limit", Value::Int(*limit as i64)),
