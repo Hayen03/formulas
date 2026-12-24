@@ -2,7 +2,7 @@ use indexmap::IndexSet;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
-use crate::{env::{BindingPattern, format_patterns}, err::Result, func::{UserFunction, FormulaFunctionSerializer}, parser::{BinaryOperator, UnaryOperator}, values::{Type, Value, ValueSerializer}};
+use crate::{Error, env::{BindingPattern, format_patterns}, err::Result, func::{FormulaFunctionSerializer, UserFunction}, parser::{BinaryOperator, UnaryOperator}, values::{Type, Value, ValueSerializer}};
 
 /// The member named after a dot in `value.member`: an identifier (`stats.hp`) or a
 /// non-negative integer literal (`pair.0`).
@@ -42,6 +42,15 @@ impl From<i64> for Index {
     }
 }
 
+impl From<Index> for Value {
+    fn from(index: Index) -> Self {
+        match index {
+            Index::Int(i) => Value::Int(i),
+            Index::String(s) => Value::String(s),
+        }
+    }
+}
+
 /// A node of a parsed formula.
 ///
 /// Build one with [`compile_expr`](crate::compile_expr) or [`Parser`](crate::Parser), and
@@ -62,16 +71,16 @@ pub enum Expr {
         body: Arc<Expr>,
     },
     /// A list literal, `[a, b, c]`.
-    Array(Arc<[Expr]>),
+    List(Arc<[Expr]>),
     /// A dictionary literal, `{key: value, ...}`. Keys are expressions, evaluated in order.
-    Object(Arc<[(Expr, Expr)]>),
+    Dict(Arc<[(Expr, Expr)]>),
     /// `[value for pattern in iterable if filter]`.
     ListComprehension {
         value: Arc<Expr>,
         comprehension: Comprehension,
     },
     /// `{key: value for pattern in iterable if filter}`.
-    ObjectComprehension {
+    DictComprehension {
         key: Arc<Expr>,
         value: Arc<Expr>,
         comprehension: Comprehension,
@@ -158,13 +167,13 @@ pub enum ExprSerializer {
         bindings: Box<[(BindingPattern, ExprSerializer)]>,
         body: Box<ExprSerializer>,
     },
-    Array(Box<[ExprSerializer]>),
-    Object(Box<[(ExprSerializer, ExprSerializer)]>),
+    List(Box<[ExprSerializer]>),
+    Dict(Box<[(ExprSerializer, ExprSerializer)]>),
     ListComprehension {
         value: Box<ExprSerializer>,
         comprehension: ComprehensionSerializer,
     },
-    ObjectComprehension {
+    DictComprehension {
         key: Box<ExprSerializer>,
         value: Box<ExprSerializer>,
         comprehension: ComprehensionSerializer,
@@ -189,77 +198,78 @@ pub enum ExprSerializer {
     Joker,
 }
 /// Converts an expression tree, recursively. This copies the whole tree.
-impl From<&Expr> for ExprSerializer {
-    fn from(value: &Expr) -> Self {
-        match value {
-            Expr::Literal(val) => Self::Literal(ValueSerializer::from(val)),
+impl TryFrom<&Expr> for ExprSerializer {
+    type Error = crate::err::Error;
+    fn try_from(value: &Expr) -> Result<Self, Self::Error> {
+        Ok(match value {
+            Expr::Literal(val) => Self::Literal(ValueSerializer::try_from(val)?),
             Expr::Variable(name) => Self::Variable(name.to_string()),
-            Expr::Function(func) => Self::Function(FormulaFunctionSerializer::from(func)),
+            Expr::Function(func) => Self::Function(FormulaFunctionSerializer::try_from(func)?),
             Expr::Let { bindings, body } => Self::Let {
                 bindings: bindings
                     .iter()
-                    .map(|(name, value)| (name.clone(), ExprSerializer::from(value)))
-                    .collect(),
-                body: Box::new(ExprSerializer::from(body.as_ref())),
+                    .map(|(name, value)| Ok((name.clone(), ExprSerializer::try_from(value)?)))
+                    .collect::<Result<_, _>>()?,
+                body: Box::new(ExprSerializer::try_from(body.as_ref())?),
             },
-            Expr::Array(values) => Self::Array(values.iter().map(ExprSerializer::from).collect()),
-            Expr::Object(entries) => Self::Object(
+            Expr::List(values) => Self::List(values.iter().map(|v| ExprSerializer::try_from(v)).collect::<Result<_, _>>()?),
+            Expr::Dict(entries) => Self::Dict(
                 entries
                     .iter()
-                    .map(|(key, value)| (ExprSerializer::from(key), ExprSerializer::from(value)))
-                    .collect(),
+                    .map(|(key, value)| Ok((ExprSerializer::try_from(key)?, ExprSerializer::try_from(value)?)))
+                    .collect::<Result<_, _>>()?,
             ),
             Expr::ListComprehension { value, comprehension } => Self::ListComprehension {
-                value: Box::new(ExprSerializer::from(value.as_ref())),
-                comprehension: ComprehensionSerializer::from(comprehension),
+                value: Box::new(ExprSerializer::try_from(value.as_ref())?),
+                comprehension: ComprehensionSerializer::try_from(comprehension)?,
             },
-            Expr::ObjectComprehension { key, value, comprehension } => Self::ObjectComprehension {
-                key: Box::new(ExprSerializer::from(key.as_ref())),
-                value: Box::new(ExprSerializer::from(value.as_ref())),
-                comprehension: ComprehensionSerializer::from(comprehension),
+            Expr::DictComprehension { key, value, comprehension } => Self::DictComprehension {
+                key: Box::new(ExprSerializer::try_from(key.as_ref())?),
+                value: Box::new(ExprSerializer::try_from(value.as_ref())?),
+                comprehension: ComprehensionSerializer::try_from(comprehension)?,
             },
-            Expr::Unary(op, value) => Self::Unary(*op, Box::new(ExprSerializer::from(value.as_ref()))),
+            Expr::Unary(op, value) => Self::Unary(*op, Box::new(ExprSerializer::try_from(value.as_ref())?)),
             Expr::Binary(left, op, right) => Self::Binary(
-                Box::new(ExprSerializer::from(left.as_ref())),
+                Box::new(ExprSerializer::try_from(left.as_ref())?),
                 *op,
-                Box::new(ExprSerializer::from(right.as_ref())),
+                Box::new(ExprSerializer::try_from(right.as_ref())?),
             ),
             Expr::CompareChain(first, comparisons) => Self::CompareChain(
-                Box::new(ExprSerializer::from(first.as_ref())),
+                Box::new(ExprSerializer::try_from(first.as_ref())?),
                 comparisons
                     .iter()
-                    .map(|(op, value)| (*op, ExprSerializer::from(value)))
-                    .collect::<Vec<_>>()
+                    .map(|(op, value)| Ok((*op, ExprSerializer::try_from(value)?)))
+                    .collect::<Result<Vec<_>, _>>()?
                     .into_boxed_slice(),
             ),
             Expr::Ternary { then_expression, condition, else_expression } => Self::Ternary {
-                then_expression: Box::new(ExprSerializer::from(then_expression.as_ref())),
-                condition: Box::new(ExprSerializer::from(condition.as_ref())),
-                else_expression: Box::new(ExprSerializer::from(else_expression.as_ref())),
+                then_expression: Box::new(ExprSerializer::try_from(then_expression.as_ref())?),
+                condition: Box::new(ExprSerializer::try_from(condition.as_ref())?),
+                else_expression: Box::new(ExprSerializer::try_from(else_expression.as_ref())?),
             },
             Expr::Call(callee, arguments) => Self::Call(
-                Box::new(ExprSerializer::from(callee.as_ref())),
-                arguments.iter().map(ExprSerializer::from).collect(),
+                Box::new(ExprSerializer::try_from(callee.as_ref())?),
+                arguments.iter().map(|arg| ExprSerializer::try_from(arg)).collect::<Result<_, _>>()?, 
             ),
             Expr::Get(object, key) => {
                 let key = match key {
                     Index::Int(idx) => AccessSerializer::Index(*idx),
                     Index::String(name) => AccessSerializer::Member(name.to_string()),
                 };
-                Self::Get(Box::new(ExprSerializer::from(object.as_ref())), key)
+                Self::Get(Box::new(ExprSerializer::try_from(object.as_ref())?), key)
             },
             Expr::Index(object, index) => Self::Index(
-                Box::new(ExprSerializer::from(object.as_ref())),
-                Box::new(ExprSerializer::from(index.as_ref())),
+                Box::new(ExprSerializer::try_from(object.as_ref())?),
+                Box::new(ExprSerializer::try_from(index.as_ref())?),
             ),
             Expr::Slice { object, start, end, step } => Self::Slice {
-                object: Box::new(Self::from(object.as_ref())),
-                start: start.as_ref().map(|expr| Box::new(Self::from(expr.as_ref()))),
-                end: end.as_ref().map(|expr| Box::new(Self::from(expr.as_ref()))),
-                step: step.as_ref().map(|expr| Box::new(Self::from(expr.as_ref()))),
+                object: Box::new(ExprSerializer::try_from(object.as_ref())?),
+                start: start.as_ref().map(|expr| Ok(Box::new(ExprSerializer::try_from(expr.as_ref())?))).transpose()?,
+                end: end.as_ref().map(|expr| Ok(Box::new(ExprSerializer::try_from(expr.as_ref())?))).transpose()?,
+                step: step.as_ref().map(|expr| Ok(Box::new(ExprSerializer::try_from(expr.as_ref())?))).transpose()?,
             },
             Expr::Joker => Self::Joker,
-        }
+        })
     }
 }
 /// Rebuilds an expression tree. A variable named `_` becomes [`Expr::Joker`].
@@ -288,8 +298,8 @@ impl TryFrom<ExprSerializer> for Expr {
                     .into(),
                 body: Arc::new(Expr::try_from(*body)?),
             }),
-            ExprSerializer::Array(values) => Ok(Self::Array(values.into_vec().into_iter().map(Expr::try_from).collect::<Result<Vec<_>, _>>()?.into())),
-            ExprSerializer::Object(entries) => Ok(Self::Object(
+            ExprSerializer::List(values) => Ok(Self::List(values.into_vec().into_iter().map(Expr::try_from).collect::<Result<Vec<_>, _>>()?.into())),
+            ExprSerializer::Dict(entries) => Ok(Self::Dict(
                 entries
                     .into_vec()
                     .into_iter()
@@ -301,7 +311,7 @@ impl TryFrom<ExprSerializer> for Expr {
                 value: Arc::new(Expr::try_from(*value)?),
                 comprehension: Comprehension::try_from(comprehension)?,
             }),
-            ExprSerializer::ObjectComprehension { key, value, comprehension } => Ok(Self::ObjectComprehension {
+            ExprSerializer::DictComprehension { key, value, comprehension } => Ok(Self::DictComprehension {
                 key: Arc::new(Expr::try_from(*key)?),
                 value: Arc::new(Expr::try_from(*value)?),
                 comprehension: Comprehension::try_from(comprehension)?,
@@ -410,13 +420,18 @@ pub struct ComprehensionSerializer {
     filter: Option<Box<ExprSerializer>>,
 }
 /// Converts the clause and its expressions.
-impl From<&Comprehension> for ComprehensionSerializer {
-    fn from(value: &Comprehension) -> Self {
-        Self {
+impl TryFrom<&Comprehension> for ComprehensionSerializer {
+    type Error = Error;
+    fn try_from(value: &Comprehension) -> Result<Self, Self::Error> {
+        Ok(Self {
             targets: value.targets.iter().cloned().collect(),
-            iterable: Box::new(ExprSerializer::from(value.iterable.as_ref())),
-            filter: value.filter.as_ref().map(|expr| Box::new(ExprSerializer::from(expr.as_ref()))),
-        }
+            iterable: Box::new(ExprSerializer::try_from(value.iterable.as_ref())?),
+            filter: value
+                .filter
+                .as_ref()
+                .map(|expr| Ok(Box::new(ExprSerializer::try_from(expr.as_ref())?)))
+                .transpose()?,
+        })
     }
 }
 /// Rebuilds the clause.
@@ -479,12 +494,12 @@ impl Expr {
                 }
                 body.collect_free_variables(&local_bound, free);
             }
-            Self::Array(values) => {
+            Self::List(values) => {
                 for value in values.iter() {
                     value.collect_free_variables(bound, free);
                 }
             }
-            Self::Object(entries) => {
+            Self::Dict(entries) => {
                 for (key, value) in entries.iter() {
                     key.collect_free_variables(bound, free);
                     value.collect_free_variables(bound, free);
@@ -506,7 +521,7 @@ impl Expr {
                 }
                 value.collect_free_variables(&local_bound, free);
             }
-            Self::ObjectComprehension {
+            Self::DictComprehension {
                 key,
                 value,
                 comprehension,
@@ -613,7 +628,7 @@ impl Expr {
                     },
                 }
             },
-            Expr::Array(exprs) => {
+            Expr::List(exprs) => {
                 let new_exprs: Vec<ReplaceJokerResult<Expr>> = exprs.iter().map(|expr| expr.replace_joker_inner(replacement)).collect();
                 let unchanged = new_exprs.iter().all(|expr| matches!(expr, ReplaceJokerResult::Unchanged));
                 if unchanged {
@@ -623,10 +638,10 @@ impl Expr {
                         ReplaceJokerResult::Replaced(new_expr) => new_expr,
                         ReplaceJokerResult::Unchanged => exprs[index].clone(), // This line may need adjustment to correctly clone the original expression
                     }).collect::<Arc<[Expr]>>();
-                    ReplaceJokerResult::Replaced(Expr::Array(replaced_exprs))
+                    ReplaceJokerResult::Replaced(Expr::List(replaced_exprs))
                 }
             },
-            Expr::Object(items) => {
+            Expr::Dict(items) => {
                 let new_items: Vec<(ReplaceJokerResult<Expr>, ReplaceJokerResult<Expr>)> = items.iter().map(|(key, value)| (key.replace_joker_inner(replacement), value.replace_joker_inner(replacement))).collect();
                 let unchanged = new_items.iter().all(|(key, value)| matches!(key, ReplaceJokerResult::Unchanged) && matches!(value, ReplaceJokerResult::Unchanged));
                 if unchanged {
@@ -643,7 +658,7 @@ impl Expr {
                         };
                         (key, value)
                     }).collect::<Arc<[(Expr, Expr)]>>();
-                    ReplaceJokerResult::Replaced(Expr::Object(replaced_items))
+                    ReplaceJokerResult::Replaced(Expr::Dict(replaced_items))
                 }
             },
             Expr::ListComprehension { value, comprehension } => {
@@ -656,19 +671,19 @@ impl Expr {
                     (ReplaceJokerResult::Replaced(new_value), ReplaceJokerResult::Replaced(new_comprehension)) => ReplaceJokerResult::Replaced(Expr::ListComprehension { value: Arc::new(new_value), comprehension: new_comprehension }),
                 }
             },
-            Expr::ObjectComprehension { key, value, comprehension } => {
+            Expr::DictComprehension { key, value, comprehension } => {
                 let new_key = key.replace_joker_inner(replacement);
                 let new_value = value.replace_joker_inner(replacement);
                 let new_comprehension = comprehension.replace_joker(replacement);
                 match (new_key, new_value, new_comprehension) {
                     (ReplaceJokerResult::Unchanged, ReplaceJokerResult::Unchanged, ReplaceJokerResult::Unchanged) => ReplaceJokerResult::Unchanged,
-                    (ReplaceJokerResult::Unchanged, ReplaceJokerResult::Unchanged, ReplaceJokerResult::Replaced(new_comprehension)) => ReplaceJokerResult::Replaced(Expr::ObjectComprehension { key: key.clone(), value: value.clone(), comprehension: new_comprehension }),
-                    (ReplaceJokerResult::Unchanged, ReplaceJokerResult::Replaced(new_value), ReplaceJokerResult::Unchanged) => ReplaceJokerResult::Replaced(Expr::ObjectComprehension { key: key.clone(), value: Arc::new(new_value), comprehension: comprehension.clone() }),
-                    (ReplaceJokerResult::Unchanged, ReplaceJokerResult::Replaced(new_value), ReplaceJokerResult::Replaced(new_comprehension)) => ReplaceJokerResult::Replaced(Expr::ObjectComprehension { key: key.clone(), value: Arc::new(new_value), comprehension: new_comprehension }),
-                    (ReplaceJokerResult::Replaced(new_key), ReplaceJokerResult::Unchanged, ReplaceJokerResult::Unchanged) => ReplaceJokerResult::Replaced(Expr::ObjectComprehension { key: Arc::new(new_key), value: value.clone(), comprehension: comprehension.clone() }),
-                    (ReplaceJokerResult::Replaced(new_key), ReplaceJokerResult::Unchanged, ReplaceJokerResult::Replaced(new_comprehension)) => ReplaceJokerResult::Replaced(Expr::ObjectComprehension { key: Arc::new(new_key), value: value.clone(), comprehension: new_comprehension }),
-                    (ReplaceJokerResult::Replaced(new_key), ReplaceJokerResult::Replaced(new_value), ReplaceJokerResult::Unchanged) => ReplaceJokerResult::Replaced(Expr::ObjectComprehension { key: Arc::new(new_key), value: Arc::new(new_value), comprehension: comprehension.clone() }),
-                    (ReplaceJokerResult::Replaced(new_key), ReplaceJokerResult::Replaced(new_value), ReplaceJokerResult::Replaced(new_comprehension)) => ReplaceJokerResult::Replaced(Expr::ObjectComprehension { key: Arc::new(new_key), value: Arc::new(new_value), comprehension: new_comprehension }),
+                    (ReplaceJokerResult::Unchanged, ReplaceJokerResult::Unchanged, ReplaceJokerResult::Replaced(new_comprehension)) => ReplaceJokerResult::Replaced(Expr::DictComprehension { key: key.clone(), value: value.clone(), comprehension: new_comprehension }),
+                    (ReplaceJokerResult::Unchanged, ReplaceJokerResult::Replaced(new_value), ReplaceJokerResult::Unchanged) => ReplaceJokerResult::Replaced(Expr::DictComprehension { key: key.clone(), value: Arc::new(new_value), comprehension: comprehension.clone() }),
+                    (ReplaceJokerResult::Unchanged, ReplaceJokerResult::Replaced(new_value), ReplaceJokerResult::Replaced(new_comprehension)) => ReplaceJokerResult::Replaced(Expr::DictComprehension { key: key.clone(), value: Arc::new(new_value), comprehension: new_comprehension }),
+                    (ReplaceJokerResult::Replaced(new_key), ReplaceJokerResult::Unchanged, ReplaceJokerResult::Unchanged) => ReplaceJokerResult::Replaced(Expr::DictComprehension { key: Arc::new(new_key), value: value.clone(), comprehension: comprehension.clone() }),
+                    (ReplaceJokerResult::Replaced(new_key), ReplaceJokerResult::Unchanged, ReplaceJokerResult::Replaced(new_comprehension)) => ReplaceJokerResult::Replaced(Expr::DictComprehension { key: Arc::new(new_key), value: value.clone(), comprehension: new_comprehension }),
+                    (ReplaceJokerResult::Replaced(new_key), ReplaceJokerResult::Replaced(new_value), ReplaceJokerResult::Unchanged) => ReplaceJokerResult::Replaced(Expr::DictComprehension { key: Arc::new(new_key), value: Arc::new(new_value), comprehension: comprehension.clone() }),
+                    (ReplaceJokerResult::Replaced(new_key), ReplaceJokerResult::Replaced(new_value), ReplaceJokerResult::Replaced(new_comprehension)) => ReplaceJokerResult::Replaced(Expr::DictComprehension { key: Arc::new(new_key), value: Arc::new(new_value), comprehension: new_comprehension }),
                 }
             },
             Expr::Unary(unary_operator, expr) => {
@@ -817,6 +832,34 @@ impl Expr {
             },
         }
     }
+
+    /// Checks if the expression is fully resolved.
+    /// 
+    /// Returns `true` if the expression is resolved, `false` otherwise.
+    pub fn check_resolved(&self) -> bool {
+        match self {
+            Expr::Literal(value) => value.check_resolved(),
+            Expr::Variable(_) => true,
+            Expr::Function(user_function) => user_function.body.check_resolved(),
+            Expr::Let { bindings, body } => {
+                bindings.iter().all(|(_, value)| value.check_resolved()) && body.check_resolved()
+            },
+            Expr::List(exprs) => exprs.iter().all(|expr| expr.check_resolved()),
+            Expr::Dict(items) => items.iter().all(|(key, value)| key.check_resolved() && value.check_resolved()),
+            Expr::ListComprehension { value, comprehension } => value.check_resolved() && comprehension.iterable.check_resolved() && comprehension.filter.as_ref().map_or(true, |f| f.check_resolved()),
+            Expr::DictComprehension { key, value, comprehension } => key.check_resolved() && value.check_resolved() && comprehension.iterable.check_resolved() && comprehension.filter.as_ref().map_or(true, |f| f.check_resolved()),
+            Expr::Unary(_unary_operator, expr) => expr.check_resolved(),
+            Expr::Binary(expr, _binary_operator, expr1) => expr.check_resolved() && expr1.check_resolved(),
+            Expr::CompareChain(expr, items) => expr.check_resolved() && items.iter().all(|(_op, e)| e.check_resolved()),
+            Expr::Ternary { then_expression, condition, else_expression } => then_expression.check_resolved() && condition.check_resolved() && else_expression.check_resolved(),
+            Expr::Call(expr, exprs) => expr.check_resolved() && exprs.iter().all(|e| e.check_resolved()),
+            Expr::Get(expr, _index) => expr.check_resolved(),
+            Expr::Index(expr, expr1) => expr.check_resolved() && expr1.check_resolved(),
+            Expr::Slice { object, start, end, step } => object.check_resolved() && start.as_ref().map_or(true, |s| s.check_resolved()) && end.as_ref().map_or(true, |e| e.check_resolved()) && step.as_ref().map_or(true, |s| s.check_resolved()),
+            Expr::Joker => true,
+        }
+    }
+
 }
 
 impl std::fmt::Display for Expr {
@@ -831,10 +874,10 @@ impl std::fmt::Display for Expr {
                     body
                 )
             },
-            Self::Array(values) => {
+            Self::List(values) => {
                 write!(f, "[{}]", values.iter().map(|value| format!("{value}")).collect::<Vec<_>>().join(", "))
             }
-            Self::Object(entries) => {
+            Self::Dict(entries) => {
                 write!(f, "{{{}}}", entries.iter().map(|(key, value)| format!("{key}: {value}")).collect::<Vec<_>>().join(", "))
             },
             Self::ListComprehension { value, comprehension } => {
@@ -849,7 +892,7 @@ impl std::fmt::Display for Expr {
                     }
                 )
             },
-            Self::ObjectComprehension { key, value, comprehension } => {
+            Self::DictComprehension { key, value, comprehension } => {
                 write!(f, "{{({}): ({}) for {} in ({}){}}}",
                     key,
                     value,

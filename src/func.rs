@@ -2,7 +2,7 @@ use indexmap::{IndexMap, IndexSet};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
-use crate::{engine::Engine, env::{BindingPattern, Env, format_patterns}, expr::{Expr, ExprSerializer, ReplaceJokerResult}, values::Value, err::Result};
+use crate::{Type, engine::Engine, env::{BindingPattern, Env, format_patterns}, err::Result, expr::{Expr, ExprSerializer, ReplaceJokerResult}, values::Value};
 
 /// The parsed definition of a user-defined function, `fn a, b -> body`.
 ///
@@ -82,15 +82,16 @@ pub struct FormulaFunctionSerializer {
     body: Box<ExprSerializer>,
 }
 /// Copies the function's parameters and converts its body.
-impl From<&UserFunction> for FormulaFunctionSerializer {
-    fn from(function: &UserFunction) -> Self {
-        Self {
+impl TryFrom<&UserFunction> for FormulaFunctionSerializer {
+    type Error = crate::err::Error;
+    fn try_from(function: &UserFunction) -> Result<Self, crate::err::Error> {
+        Ok(Self {
             parameters: function
                 .parameters
                 .as_ref()
                 .map(|params| params.to_vec()),
-            body: Box::new(ExprSerializer::from(function.body.as_ref())),
-        }
+            body: Box::new(ExprSerializer::try_from(function.body.as_ref())?),
+        })
     }
 }
 /// Rebuilds the function.
@@ -127,16 +128,17 @@ pub struct FormulaClosureSerializer {
     captures: IndexMap<String, Value>,
 }
 /// Copies the definition and every captured value.
-impl From<&Closure> for FormulaClosureSerializer {
-    fn from(closure: &Closure) -> Self {
-        Self {
-            definition: FormulaFunctionSerializer::from(&closure.definition),
+impl TryFrom<&Closure> for FormulaClosureSerializer {
+    type Error = crate::err::Error;
+    fn try_from(closure: &Closure) -> Result<Self, Self::Error> {
+        Ok(Self {
+            definition: FormulaFunctionSerializer::try_from(&closure.definition)?,
             captures: closure
                 .captures
                 .iter()
                 .map(|(key, value)| (key.to_string(), value.clone()))
                 .collect(),
-        }
+        })
     }
 }
 /// Rebuilds the closure.
@@ -201,18 +203,31 @@ pub enum Function {
     User(Closure),
     /// A function implemented in Rust, with the name it is registered under. The name is
     /// serialized and shown in errors.
-    Builtin(Arc<str>, Arc<BuiltinFn>),
+    Builtin {
+        name: Arc<str>, 
+        ty: Option<Type>,
+        func: Arc<BuiltinFn>,
+    },
     /// A deserialized built-in, holding its registered name. The first call looks the name up
     /// among the engine globals and fails with [`Error::MissingBuiltin`](crate::Error::MissingBuiltin)
     /// when no global built-in has it.
-    Deferred(Arc<str>),
+    Deferred {
+        name: Arc<str>,
+        ty: Option<Type>,
+    },
 }
 /// Writes `<closure source>` for user functions and `<builtin name>` for built-ins.
 impl std::fmt::Display for Function {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::User(closure) => write!(f, "<{}>", closure),
-            Self::Builtin(name, _) | Self::Deferred(name) => write!(f, "<builtin {}>", name),
+            Self::Builtin { name, ty, .. } | Self::Deferred { name, ty, .. } => {
+                if let Some(ty) = ty {
+                    write!(f, "<builtin {}::{}>", ty, name)
+                } else {
+                    write!(f, "<builtin {}>", name)
+                }
+            },
         }
     }
 }
@@ -221,8 +236,14 @@ impl std::fmt::Display for Function {
 impl std::fmt::Debug for Function {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::User(closure) => write!(f, "User({:?})", closure),
-            Self::Builtin(name, _) | Self::Deferred(name) => write!(f, "Builtin({})", name),
+            Self::User(closure) => write!(f, "<closure {:?}>", closure),
+            Self::Builtin { name, ty, .. } | Self::Deferred { name, ty, .. } => {
+                if let Some(ty) = ty {
+                    write!(f, "<builtin {}::{}>", ty, name)
+                } else {
+                    write!(f, "<builtin {}>", name)
+                }
+            },
         }
     }
 }
@@ -233,10 +254,10 @@ impl PartialEq for Function {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::User(left), Self::User(right)) => left == right,
-            (Self::Builtin(keyl, _left), Self::Builtin(keyr, _right)) => keyl == keyr,
-            (Self::Deferred(keyl), Self::Deferred(keyr)) => keyl == keyr,
-            (Self::Builtin(keyl, _), Self::Deferred(keyr)) => keyl == keyr,
-            (Self::Deferred(keyl), Self::Builtin(keyr, _)) => keyl == keyr,
+            (Self::Builtin { name: keyl, ty: tyl, .. }, Self::Builtin { name: keyr, ty: tyr, .. }) => keyl == keyr && tyl == tyr,
+            (Self::Deferred { name: keyl, ty: tyl, .. }, Self::Deferred { name: keyr, ty: tyr, .. }) => keyl == keyr && tyl == tyr,
+            (Self::Builtin { name: keyl, ty: tyl, .. }, Self::Deferred { name: keyr, ty: tyr, .. }) => keyl == keyr && tyl == tyr,
+            (Self::Deferred { name: keyl, ty: tyl, .. }, Self::Builtin { name: keyr, ty: tyr, .. }) => keyl == keyr && tyl == tyr,
             _ => false,
         }
     }
@@ -248,16 +269,17 @@ pub enum FunctionSerializer {
     /// A user closure, stored in full.
     User(FormulaClosureSerializer),
     /// A built-in, stored by its registered name.
-    Builtin(String),
+    Builtin { name: String, ty: Option<Type>, },
 }
 /// Stores closures in full and built-ins by name.
-impl From<&Function> for FunctionSerializer {
-    fn from(function: &Function) -> Self {
-        match function {
-            Function::User(closure) => Self::User(FormulaClosureSerializer::from(closure)),
-            Function::Builtin(name, _) => Self::Builtin(name.to_string()),
-            Function::Deferred(name) => Self::Builtin(name.to_string()),
-        }
+impl TryFrom<&Function> for FunctionSerializer {
+    type Error = crate::err::Error;
+    fn try_from(function: &Function) -> Result<Self, Self::Error> {
+        Ok(match function {
+            Function::User(closure) => Self::User(FormulaClosureSerializer::try_from(closure)?),
+            Function::Builtin { name, ty, .. } => Self::Builtin { name: name.to_string(), ty: ty.clone() },
+            Function::Deferred { name, ty, .. } => Self::Builtin { name: name.to_string(), ty: ty.clone() },
+        })
     }
 }
 /// Rebuilds a function. A built-in becomes a [`Function::Deferred`] holding its name.
@@ -270,8 +292,8 @@ impl TryFrom<FunctionSerializer> for Function {
     fn try_from(serializer: FunctionSerializer) -> Result<Self, Self::Error> {
         match serializer {
             FunctionSerializer::User(closure) => Ok(Self::User(closure.try_into()?)),
-            FunctionSerializer::Builtin(name) => {
-                Ok(Function::Deferred(Arc::from(name)))
+            FunctionSerializer::Builtin {name, ty } => {
+                Ok(Function::Deferred { name: Arc::from(name), ty })
             }
         }
     }

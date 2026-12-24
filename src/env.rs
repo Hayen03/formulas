@@ -4,6 +4,7 @@ use std::collections::{BTreeSet, HashSet};
 use std::sync::Arc;
 use std::sync::LazyLock;
 
+use crate::Engine;
 use crate::builtins::GLOBAL_ENV;
 use crate::err::{Error, Result, bail};
 use crate::utils::is_identifier;
@@ -98,6 +99,9 @@ pub struct Env<'a> {
     pub vars: Arc<IndexMap<Arc<str>, Value>>,
     /// Origins of direct global bindings. A name absent from it is a local binding.
     origins: Arc<IndexMap<Arc<str>, BindingOrigin>>,
+    /// unresolved bit; is true when the environment contains unresolved values.
+    /// Does not tell if a parent contains unresolved values.
+    unresolved: bool,
 }
 
 impl std::default::Default for Env<'_> {
@@ -107,6 +111,7 @@ impl std::default::Default for Env<'_> {
             local: None,
             vars: EMPTY_VARS.clone(),
             origins: EMPTY_ORIGINS.clone(),
+            unresolved: false,
         }
     }
 }
@@ -135,6 +140,7 @@ impl<'a> Env<'a> {
     /// [`Error::InvalidIdentifier`] when a key is not a valid identifier
     /// (see [`is_identifier`](crate::is_identifier)).
     pub fn from_index_map(values: &IndexMap<Arc<str>, Value>) -> Result<Env<'static>> {
+        let unresolved = values.values().any(|v| !v.check_resolved());
         Ok(Env {
             parent: Parents::default(),
             local: None,
@@ -151,6 +157,7 @@ impl<'a> Env<'a> {
                     .collect::<Result<IndexMap<_, _>>>()?,
             ),
             origins: EMPTY_ORIGINS.clone(),
+            unresolved,
         })
     }
 
@@ -158,6 +165,7 @@ impl<'a> Env<'a> {
     /// are known identifiers, such as closure captures. Free of allocation.
     pub(crate) fn from_arc_unchecked(values: Arc<IndexMap<Arc<str>, Value>>) -> Env<'static> {
         let mut env = Env::new();
+        env.unresolved = values.values().any(|v| !v.check_resolved());
         env.vars = values;
         env
     }
@@ -172,11 +180,13 @@ impl<'a> Env<'a> {
         if let Some(key) = values.keys().find(|key| !is_identifier(key)) {
             return Err(Error::InvalidIdentifier { value: key.to_string() });
         }
+        let unresolved = values.values().any(|v| !v.check_resolved());
         Ok(Env {
             parent: Parents::default(),
             local: None,
             vars: values,
             origins: EMPTY_ORIGINS.clone(),
+            unresolved,
         })
     }
 
@@ -207,6 +217,7 @@ impl<'a> Env<'a> {
         if self.local.as_ref().is_some_and(|(name, _)| *name == key.as_ref()) {
             self.local = None;
         }
+        self.unresolved = self.unresolved || !value.check_resolved();
         let inner = Arc::make_mut(&mut self.vars);
         inner.insert(key.clone(), value);
         Arc::make_mut(&mut self.origins).shift_remove(key.as_ref());
@@ -232,6 +243,7 @@ impl<'a> Env<'a> {
         for (key, value) in values {
             inner.insert(key.clone(), value.clone());
             origins.shift_remove(key.as_ref());
+            self.unresolved = self.unresolved || !value.check_resolved();
         }
         if self.local.as_ref().is_some_and(|(name, _)| values.contains_key(*name)) {
             self.local = None;
@@ -337,6 +349,7 @@ impl<'a> Env<'a> {
             local: None,
             vars: self.vars.clone(),
             origins: self.origins.clone(),
+            unresolved: false,
         };
         let mut solidified = if self.parent.is_empty() {
             own
@@ -372,6 +385,7 @@ impl<'a> Env<'a> {
                 origins.shift_remove(key.as_ref());
             }
         }
+        self.unresolved = self.unresolved || other.unresolved;
         self
     }
 
@@ -388,6 +402,25 @@ impl<'a> Env<'a> {
             visited: BTreeSet::new(),
             sources,
         }
+    }
+
+    pub fn check_resolved(&self) -> bool {
+        !self.unresolved
+    }
+
+    /// Restores this environment, resolving all its bindings using the given engine.
+    pub fn restore(&self, eng: &Engine) -> Result<Env<'a>> {
+        let new_map = self.vars.iter().map(|(k, v)| {
+            let restored_value = eng.restore_value(v)?;
+            Ok((k.clone(), restored_value))
+        }).collect::<Result<indexmap::IndexMap<Arc<str>, Value>>>()?;
+        Ok(Env {
+            parent: self.parent.clone(),
+            local: self.local.clone(),
+            vars: Arc::new(new_map),
+            origins: self.origins.clone(),
+            unresolved: false,
+        })
     }
 }
 

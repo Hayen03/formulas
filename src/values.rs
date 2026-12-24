@@ -6,7 +6,7 @@ use serde::de::{Error as DeError};
 use std::sync::LazyLock as Lazy;
 use std::hash::Hash;
 
-use crate::{builtins, engine::{CallName, Engine}, env::Env, err::{Error, Result, ResultContext, bail, error}, expr::Expr, func::{Function, FunctionSerializer}, utils::{checked_floor_div_float, checked_floor_div_mod, expect_arity, normalize_index, text_size_bound}};
+use crate::{BuiltinFn, Index, builtins, engine::{CallName, Engine}, env::Env, err::{Error, Result, ResultContext, bail, error}, expr::Expr, func::{Function, FunctionSerializer}, obj::{Obj, ObjSerializer}, utils::{checked_floor_div_float, checked_floor_div_mod, expect_arity, normalize_index, text_size_bound}};
 
 /// Interned name of the `int` type, shared so type errors need no allocation for it.
 pub static INT: Lazy<Arc<str>> = Lazy::new(|| Arc::from("int"));
@@ -28,8 +28,9 @@ pub static FUNCTION: Lazy<Arc<str>> = Lazy::new(|| Arc::from("func"));
 pub static TYPE: Lazy<Arc<str>> = Lazy::new(|| Arc::from("type"));
 
 /// A formula type. Types are values: calling one converts its argument to that type.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
+#[non_exhaustive]
 pub enum Type {
     /// The type of `null`. It prints as `type(null)`, since `null` names the value.
     Null,
@@ -49,12 +50,14 @@ pub enum Type {
     Func,
     /// Type values themselves, so that `type(int) == type`.
     Type,
+    /// Custom object types registered in the formula engine.
+    Obj(Arc<str>),
 }
 
 impl Type {
     /// Returns the type's name as written in formulas (`"int"`, `"func"`, ...), and `"null"`
     /// for the null type.
-    pub const fn name(self) -> &'static str {
+    pub fn name(&self) -> &str {
         match self {
             Self::Null => "null",
             Self::Bool => "bool",
@@ -65,35 +68,40 @@ impl Type {
             Self::Dict => "dict",
             Self::Func => "func",
             Self::Type => "type",
+            Self::Obj(name) => &name,
         }
     }
 
     /// Returns the type named `name` in formulas, or `None`. `null` names the null value,
     /// so it gives `None`.
+    /// Custom types name are not recognized and will return `None`.
     pub fn from_name(name: &str) -> Option<Self> {
-        Some(match name {
-            "bool" => Self::Bool,
-            "int" => Self::Int,
-            "float" => Self::Float,
-            "str" => Self::Str,
-            "list" => Self::List,
-            "dict" => Self::Dict,
-            "func" => Self::Func,
-            "type" => Self::Type,
-            _ => return None,
-        })
+        match name {
+            "bool" => Some(Self::Bool),
+            "int" => Some(Self::Int),
+            "float" => Some(Self::Float),
+            "str" => Some(Self::Str),
+            "list" => Some(Self::List),
+            "dict" => Some(Self::Dict),
+            "func" => Some(Self::Func),
+            "type" => Some(Self::Type),
+            "null" => None,
+            _ => None,
+        }
     }
 
     /// Converts `value` to this type, as calling the type in a formula does.
+    /// Checks if the engine allows the necessary allocations for the conversion before attempting it. Fails if the engine cannot satisfy the allocation request.
     ///
     /// # Errors
     ///
     /// A type error for an unsupported conversion, and the conversion's own errors, such as
     /// [`Error::InvalidInteger`] for `int('abc')`.
-    pub fn convert(self, value: &Value) -> Result<Value> {
+    pub fn convert(&self, value: &Value, eng: &Engine) -> Result<Value> {
+        self.check_alloc(value, eng)?;
         match (self, value) {
             (Self::Type, _) => Ok(Value::Type(value.value_type())),
-            (Self::Bool, _) => Ok(Value::Bool(value.truthy())),
+            (Self::Bool, _) => Ok(Value::Bool(value.truthy()?)),
             (Self::Int, _) => Ok(Value::Int(value.to_i64()?)),
             (Self::Float, _) => Ok(Value::Float(value.to_f64()?)),
             (Self::Str, _) => Ok(Value::String(value.to_string().into())),
@@ -124,15 +132,8 @@ impl Type {
         }
     }
 
-    /// Like [`convert`](Self::convert), refusing the conversions that allocate when the
-    /// engine forbids allocations.
-    pub fn checked_convert(self, value: &Value, engine: &Engine) -> Result<Value> {
-        self.check_alloc(value, engine)?;
-        self.convert(value)
-    }
-
     /// Refuses converting `value` to this type when that allocates and the engine forbids it.
-    fn check_alloc(self, value: &Value, engine: &Engine) -> Result<()> {
+    fn check_alloc(&self, value: &Value, engine: &Engine) -> Result<()> {
         match (self, value) {
             (Self::Str, _) if !engine.allow_alloc => Err(Error::ForbiddenAllocation(Some("Attempted to convert to a str when allocation are not allowed"))),
             (Self::List, Value::String(_)) if !engine.allow_alloc => Err(Error::ForbiddenAllocation(Some("Attempted to convert a str to a list when allocation are not allowed"))),
@@ -141,6 +142,41 @@ impl Type {
             _ => Ok(()),
         }
     }
+
+    /// Returns the method registry for this type, if it has one.
+    /// Returns `None` for types that do not have a method registry, such as object types (as they should register theirs with the engine).
+    pub fn method_registry(&self) -> Option<&IndexMap<Arc<str>, Value>> {
+        use crate::builtins;
+        match self {
+            Self::Bool => Some(&builtins::BOOL_METHODS),
+            Self::Null => Some(&builtins::NULL_METHODS),
+            Self::Str => Some(&builtins::STR_METHODS),
+            Self::List => Some(&builtins::LIST_METHODS),
+            Self::Dict => Some(&builtins::DICT_METHODS),
+            Self::Float => Some(&builtins::FLOAT_METHODS),
+            Self::Int => Some(&builtins::INT_METHODS),
+            Self::Func => Some(&builtins::FUNC_METHODS),
+            Self::Type => Some(&builtins::TYPE_METHODS),
+            Self::Obj(_) => None,
+        }
+    }
+
+    pub fn static_method_registry(&self) -> Option<&IndexMap<Arc<str>, Value>> {
+        use crate::builtins;
+        match self {
+            Self::Bool => Some(&builtins::T_BOOL_METHODS),
+            Self::Null => Some(&builtins::T_NULL_METHODS),
+            Self::Str => Some(&builtins::T_STR_METHODS),
+            Self::List => Some(&builtins::T_LIST_METHODS),
+            Self::Dict => Some(&builtins::T_DICT_METHODS),
+            Self::Float => Some(&builtins::T_FLOAT_METHODS),
+            Self::Int => Some(&builtins::T_INT_METHODS),
+            Self::Func => Some(&builtins::T_FUNC_METHODS),
+            Self::Type => Some(&builtins::T_TYPE_METHODS),
+            Self::Obj(_) => None,
+        }
+    }
+
 }
 
 
@@ -187,7 +223,7 @@ impl Value {
     /// Dictionaries hash their entries in sorted key order, so two dictionaries with the same
     /// entries hash alike in any insertion order. Functions hash by identity, the address of
     /// their shared allocation.
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+    pub fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
         match self {
             Value::Null => {
                 state.write_u8(0);
@@ -238,6 +274,10 @@ impl Value {
                 state.write_u8(8);
                 t.hash(state);
             }
+            Value::Obj(obj) => {
+                state.write_u8(9);
+                obj.hash(state);
+            }
         }
     }
 }
@@ -287,6 +327,7 @@ fn cmp_int_float(i: i64, f: f64) -> Ordering {
 /// Strings, lists, dictionaries and functions are reference-counted, so cloning a value is
 /// cheap. Every value is immutable: operations that "modify" a collection build a new one.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub enum Value {
     /// The absence of a value. Falsy.
     Null,
@@ -306,6 +347,8 @@ pub enum Value {
     Func(Arc<Function>),
     /// A type value such as `int`, which converts its argument when called.
     Type(Type),
+    /// A user-defined object instance.
+    Obj(Obj),
 }
 /// Formula equality (`==`): numbers compare by value across `int`, `float` and `bool`
 /// (so `1 == 1.0 == true`), NaN differs from itself, lists and dictionaries compare element
@@ -550,6 +593,7 @@ impl std::fmt::Display for Value {
             }
             Value::Func(func) => write!(f, "{func}"),
             Value::Type(value_type) => write!(f, "{value_type}"),
+            Value::Obj(obj) => write!(f, "{obj}"),
         }
     }
 }
@@ -600,7 +644,7 @@ impl Serialize for Value {
     where
         S: serde::Serializer,
     {
-        ValueSerializer::from(self).serialize(serializer)
+        ValueSerializer::try_from(self).map_err(|err| serde::ser::Error::custom(err))?.serialize(serializer)
     }
 }
 
@@ -627,31 +671,33 @@ pub enum ValueSerializer {
     /// Negative float infinity.
     NegInf,
     String(String),
-    Array(Box<[ValueSerializer]>),
+    List(Box<[ValueSerializer]>),
     /// A dictionary as an ordered list of key/value pairs, so non-string keys survive formats
     /// whose maps take string keys only.
-    Object(Box<[DictSerializer]>),
+    Dict(Box<[DictSerializer]>),
     /// A function: either a closure with its captures, or a built-in by name.
     Func(Box<FunctionSerializer>),
     Type(Type),
+    Obj(ObjSerializer),
 }
 /// Converts a runtime value, splitting non-finite floats into their own variants and
 /// replacing built-in function pointers by their names. This copies the whole value.
-impl From<&Value> for ValueSerializer {
-    fn from(value: &Value) -> Self {
-        match value {
+impl TryFrom<&Value> for ValueSerializer {
+    type Error = Error;
+    fn try_from(value: &Value) -> Result<Self> {
+        Ok(match value {
             Value::Null => ValueSerializer::Null,
             Value::Bool(b) => ValueSerializer::Bool(*b),
             Value::Int(i) => ValueSerializer::Int(*i),
             Value::Float(f) => {
                 if f.is_nan() {
-                    return ValueSerializer::Nan;
+                    return Ok(ValueSerializer::Nan);
                 }
                 if f.is_infinite() {
                     if f.is_sign_positive() {
-                        return ValueSerializer::PosInf;
+                        return Ok(ValueSerializer::PosInf);
                     } else {
-                        return ValueSerializer::NegInf;
+                        return Ok(ValueSerializer::NegInf);
                     }
                 }
                 ValueSerializer::Float(*f)
@@ -659,19 +705,20 @@ impl From<&Value> for ValueSerializer {
             Value::String(s) => ValueSerializer::String(s.to_string()),
             Value::List(arr) => {
                 let serialized_arr: Box<[ValueSerializer]> =
-                    arr.iter().map(ValueSerializer::from).collect::<Box<[ValueSerializer]>>();
-                ValueSerializer::Array(serialized_arr)
+                    arr.iter().map(ValueSerializer::try_from).collect::<Result<Box<[ValueSerializer]>>>()?;
+                ValueSerializer::List(serialized_arr)
             }
             Value::Dict(obj) => {
                 let serialized_obj: Box<[DictSerializer]> =
                     obj.iter()
-                        .map(|(k, v)| DictSerializer { key: ValueSerializer::from(&k.0), value: ValueSerializer::from(v) })
-                        .collect::<Vec<DictSerializer>>().into();
-                ValueSerializer::Object(serialized_obj)
+                        .map(|(k, v)| Ok(DictSerializer { key: ValueSerializer::try_from(&k.0)?, value: ValueSerializer::try_from(v)? }))
+                        .collect::<Result<Vec<DictSerializer>>>()?.into();
+                ValueSerializer::Dict(serialized_obj)
             }
-            Value::Func(func) => ValueSerializer::Func(Box::new(FunctionSerializer::from(func.as_ref()))),
-            Value::Type(value_type) => ValueSerializer::Type(*value_type),
-        }
+            Value::Func(func) => ValueSerializer::Func(Box::new(FunctionSerializer::try_from(func.as_ref())?)),
+            Value::Type(value_type) => ValueSerializer::Type(value_type.clone()),
+            Value::Obj(obj) => ValueSerializer::Obj(obj.try_into()?),
+        })
     }
 }
 /// Rebuilds a runtime value. Built-ins become [`Function::Deferred`] values holding their
@@ -693,12 +740,12 @@ impl TryFrom<ValueSerializer> for Value {
             ValueSerializer::NegInf => Value::Float(f64::NEG_INFINITY),
             ValueSerializer::Type(value_type) => Value::Type(value_type),
             ValueSerializer::String(s) => Value::String(Arc::from(s)),
-            ValueSerializer::Array(arr) => {
+            ValueSerializer::List(arr) => {
                 let deserialized_arr: Arc<[Value]> =
                     arr.into_vec().into_iter().map(Value::try_from).collect::<Result<Vec<Value>, crate::err::Error>>()?.into();
                 Value::List(deserialized_arr)
             }
-            ValueSerializer::Object(obj) => {
+            ValueSerializer::Dict(obj) => {
                 let deserialized_obj: Arc<IndexMap<Key, Value>> =
                     obj.into_iter()
                         .map(|DictSerializer { key, value }| Ok((Key(Value::try_from(key)?), Value::try_from(value)?)))
@@ -708,6 +755,9 @@ impl TryFrom<ValueSerializer> for Value {
             ValueSerializer::Func(func) => {
                 let func = Function::try_from(*func)?;
                 Value::Func(Arc::new(func))
+            }
+            ValueSerializer::Obj(obj) => {
+                Value::Obj(Obj::try_from(obj)?)
             }
         })
     }
@@ -767,13 +817,13 @@ impl std::hash::Hash for ValueSerializer {
                 state.write_u8(8);
                 value.hash(state);
             }
-            ValueSerializer::Array(value) => {
+            ValueSerializer::List(value) => {
                 state.write_u8(9);
                 for item in value {
                     item.hash(state);
                 }
             }
-            ValueSerializer::Object(value) => {
+            ValueSerializer::Dict(value) => {
                 state.write_u8(10);
                 let mut sorted = value.iter().collect::<Vec<_>>();
                 sorted.sort();
@@ -784,15 +834,24 @@ impl std::hash::Hash for ValueSerializer {
             ValueSerializer::Func(_) => {
                 state.write_u8(11);
             }
+            ValueSerializer::Obj(obj) => {
+                state.write_u8(12);
+                obj.name.hash(state);
+                for (k, v) in obj.properties.iter() {
+                    k.hash(state);
+                    v.hash(state);
+                }
+            }
         }
     }
 }
 /// A total order over serialized values, used to sort and deduplicate them.
 ///
 /// Values of different kinds are ordered by kind:
-/// `null < bool < -inf < finite floats < +inf < nan < int < str < list < dict < func < type`.
+/// `obj < null < bool < -inf < finite floats < +inf < nan < int < str < list < dict < func < type`.
 /// Within a kind: numbers by value, strings lexicographically, lists first by length and
 /// then element by element, dictionaries by their sorted entries. All functions are equal.
+/// Objects are compared by their name first, then by their properties in sorted order.
 impl Ord for ValueSerializer {
     fn cmp(&self, other: &Self) -> Ordering {
         use std::cmp::Ordering;
@@ -813,7 +872,7 @@ impl Ord for ValueSerializer {
             (Self::Nan, Self::Nan) => Ordering::Equal,
             (Self::Bool(a), Self::Bool(b)) => a.cmp(b),
             (Self::Null, Self::Null) => Ordering::Equal,
-            (Self::Array(a), Self::Array(b)) => {
+            (Self::List(a), Self::List(b)) => {
                 let len_cmp = a.len().cmp(&b.len());
                 if len_cmp != Ordering::Equal {
                     return len_cmp;
@@ -826,13 +885,26 @@ impl Ord for ValueSerializer {
                 }
                 Ordering::Equal
             },
-            (Self::Object(a), Self::Object(b)) => {
+            (Self::Dict(a), Self::Dict(b)) => {
                 let mut entries_a: Vec<_> = a.iter().collect();
                 let mut entries_b: Vec<_> = b.iter().collect();
                 entries_a.sort();
                 entries_b.sort();
                 entries_a.cmp(&entries_b)
             },
+            (Self::Obj(a), Self::Obj(b)) => {
+                let name_cmp = a.name.cmp(&b.name);
+                if name_cmp != Ordering::Equal {
+                    return name_cmp;
+                }
+                let mut entries_a: Vec<_> = a.properties.iter().collect();
+                let mut entries_b: Vec<_> = b.properties.iter().collect();
+                entries_a.sort();
+                entries_b.sort();
+                return entries_a.cmp(&entries_b);
+            },
+            (Self::Obj(_), _) => Ordering::Less,
+            (_, Self::Obj(_)) => Ordering::Greater,
             (Self::Null, _) => Ordering::Less,
             (_, Self::Null) => Ordering::Greater,
             (Self::Bool(_), _) => Ordering::Less,
@@ -849,10 +921,10 @@ impl Ord for ValueSerializer {
             (_, Self::Int(_)) => Ordering::Greater,
             (Self::String(_), _) => Ordering::Less,
             (_, Self::String(_)) => Ordering::Greater,
-            (Self::Array(_), _) => Ordering::Less,
-            (_, Self::Array(_)) => Ordering::Greater,
-            (Self::Object(_), _) => Ordering::Less,
-            (_, Self::Object(_)) => Ordering::Greater,
+            (Self::List(_), _) => Ordering::Less,
+            (_, Self::List(_)) => Ordering::Greater,
+            (Self::Dict(_), _) => Ordering::Less,
+            (_, Self::Dict(_)) => Ordering::Greater,
             (Self::Func(_), Self::Func(_)) => Ordering::Equal,
             (Self::Func(_), Self::Type(_)) => Ordering::Less,
             (Self::Type(_), Self::Func(_)) => Ordering::Greater,
@@ -871,8 +943,8 @@ impl Value {
 
     /// Returns the value's truthiness: `null`, `false`, `0`, `0.0`, and empty strings, lists
     /// and dictionaries are falsy; everything else, NaN included, is truthy.
-    pub fn truthy(&self) -> bool {
-        match self {
+    pub fn truthy(&self) -> Result<bool> {
+        Ok(match self {
             Self::Null => false,
             Self::Bool(value) => *value,
             Self::Int(value) => *value != 0,
@@ -881,7 +953,8 @@ impl Value {
             Self::List(value) => !value.is_empty(),
             Self::Dict(value) => !value.is_empty(),
             Self::Func(_) | Self::Type(_) => true,
-        }
+            Self::Obj(obj) => obj.truthy()?,
+        })
     }
 
     /// Describes the value for an error message: its rendering, escaped and capped at 180
@@ -951,6 +1024,35 @@ impl Value {
         }
     }
 
+    pub(crate) fn check_builtin(&self, name: &str) -> Result<Arc<BuiltinFn>> {
+        match self {
+            Self::Func(func) => {
+                match func.as_ref() {
+                    Function::Builtin { name: builtin_name, func, .. } => {
+                        if builtin_name.as_ref() == name {
+                            return Ok(func.clone());
+                        } else {
+                            return Err(Error::MissingBuiltin { name: name.into(), message: format!("Builtin does not have the correct name") })
+                        }
+                    },
+                    Function::Deferred { name: deferred_name, .. } => {
+                        if deferred_name.as_ref() == name {
+                            return Err(Error::MissingBuiltin { name: name.to_string(), message: "The builtin exists but is not defined".into() });
+                        } else {
+                            return Err(Error::MissingBuiltin { name: name.into(), message: format!("Builtin does not have the correct name") })
+                        }
+                    },
+                    _ => {
+                        return Err(Error::MissingBuiltin { name: name.to_string(), message: "The builtin does not exist".into() });
+                    },
+                }
+            },
+            _ => {
+                return Err(Error::Type(format!("value '{}' is not a builtin", name).into()))
+            },
+        }
+    }
+
     /// Renders the value close to formula source: strings double-quoted and escaped, floats
     /// with a decimal point, `inf`, `-inf` and `nan` by name, collections with their elements in
     /// `repr` form.
@@ -1000,6 +1102,7 @@ impl Value {
             .into(),
             Self::Func(func) => format!("{}", func).into(),
             Self::Type(value_type) => value_type.to_string().into(),
+            Self::Obj(obj) => obj.repr(),
         }
     }
 
@@ -1068,6 +1171,7 @@ impl Value {
             Self::Dict(_) => DICT.clone(),
             Self::Func(_) => FUNCTION.clone(),
             Self::Type(_) => TYPE.clone(),
+            Self::Obj(obj) => obj.type_name(),
         }
     }
 
@@ -1083,6 +1187,7 @@ impl Value {
             Self::Dict(_) => Type::Dict,
             Self::Func(_) => Type::Func,
             Self::Type(_) => Type::Type,
+            Self::Obj(obj) => Type::Obj(obj.type_name())
         }
     }
 
@@ -1091,45 +1196,12 @@ impl Value {
         matches!(self, Self::Func(_) | Self::Type(_))
     }
 
-    /// Returns a member stored in the value itself, ignoring the type's methods.
-    ///
-    /// A dictionary looks the member up as a key. A list or string takes an integer index,
-    /// negative ones counting from the end.
-    pub(crate) fn direct_member(
-        &self,
-        member: &Value,
-    ) -> Result<Option<Value>> {
-        match (self, member) {
-            (Self::Dict(values), key) => Ok(values.get(&Key(key.clone())).cloned()),
-            (Self::List(values), Self::Int(index)) => {
-                let index = normalize_index(*index, values.len())?;
-                Ok(values.get(index).cloned())
-            }
-            (Self::String(_), Self::Int(_)) if crate::err::alloc_forbidden() => Err(Error::ForbiddenAllocation(Some(
-                "Attempted to index a str when allocations are not allowed",
-            ))),
-            (Self::String(value), Self::Int(index)) => {
-                let c = if *index >= 0 {
-                    value.chars().nth(*index as usize)
-                } else {
-                    value.chars().rev().nth((-index - 1) as usize)
-                };
-                if let Some(c) = c {
-                    Ok(Some(Self::String(String::from(c).into())))
-                } else {
-                    Err(Error::IndexOutOfBounds { index: *index as i128, length: value.chars().count() })
-                }
-            }
-            _ => Ok(None),
-        }
-    }
-
     /// Returns the methods of the value's type, or `None` for a type without methods.
     pub fn method_registry(&self) -> Option<&'static IndexMap<Arc<str>, Value>> {
         match self {
-            Self::List(_) => Some(&*builtins::ARRAY_METHODS),
-            Self::Dict(_) => Some(&*builtins::OBJECT_METHODS),
-            Self::String(_) => Some(&*builtins::STRING_METHODS),
+            Self::List(_) => Some(&*builtins::LIST_METHODS),
+            Self::Dict(_) => Some(&*builtins::DICT_METHODS),
+            Self::String(_) => Some(&*builtins::STR_METHODS),
             Self::Int(_) => Some(&*builtins::INT_METHODS),
             Self::Float(_) => Some(&*builtins::FLOAT_METHODS),
             Self::Type(t) => {
@@ -1139,36 +1211,86 @@ impl Value {
         }
     }
 
-    /// Resolves `value.member`: a dictionary key, an indexed element, or a method of the
-    /// value's type.
-    ///
-    /// A stored member takes precedence over a method of the same name. A method is returned
-    /// as an ordinary [`Value::Func`]; when a formula calls it with dot syntax, the evaluator
-    /// passes the receiver first.
-    ///
-    /// # Errors
-    ///
-    /// Fails for an unsupported member type, an invalid index, or an unknown member.
-    pub fn get_member(
+    /// Applies the indexing operation, like `value[member]` in formulas.
+    pub fn index(
         &self,
         member: &Value,
     ) -> Result<Value> {
-        if let Some(value) = self.direct_member(member)? {
-            return Ok(value);
+        match (self, member) {
+            (Self::Dict(map), any) => {
+                if let Some(value) = map.get(&Key(any.clone())) {
+                    return Ok(value.clone());
+                }
+                return Err(Error::UnknownMember { member: any.diagnostic(), value: self.diagnostic() });
+            },
+            (Self::List(ls), Self::Int(index)) => {
+                let index = normalize_index(*index, ls.len())?;
+                if let Some(value) = ls.get(index) {
+                    return Ok(value.clone());
+                }
+                return Err(Error::IndexOutOfBounds { index: index as i128, length: ls.len() });
+            },
+            (Self::String(s), Self::Int(index)) => {
+                let index = normalize_index(*index, s.chars().count())?;
+                if let Some(c) = s.chars().nth(index) {
+                    return Ok(Self::String(String::from(c).into()));
+                }
+                return Err(Error::IndexOutOfBounds { index: index as i128, length: s.chars().count() });
+            },
+            _ => {
+                return Err(Error::InvalidOperation { message: "Indexing is not defined for this type".into() })
+            },
         }
-        if let Self::String(name) = member {
-            if let Some(method) = self
-                .method_registry()
-                .and_then(|registry| registry.get(name.as_ref()))
-            {
-                return Ok(method.clone());
-            }
+    }
+
+    /// Retrieves a member of the value by name, like `value.member` in formulas.
+    pub fn get_member(&self, name: &Index) -> Result<Value> {
+        match (self, name) {
+            (Self::Dict(map), Index::String(s)) => {
+                if let Some(value) = map.get(&Key(Value::String(s.clone()))) {
+                    return Ok(value.clone());
+                }
+                // check in the method registry instead
+                if let Some(reg) = self.method_registry() {
+                    if let Some(value) = reg.get(s) {
+                        return Ok(value.clone());
+                    }
+                }
+                return Err(Error::UnknownMember { member: s.to_string(), value: self.diagnostic() });
+            },
+            (Self::Dict(map), Index::Int(i)) => {
+                if let Some(value) = map.get(&Key(Value::Int(*i))) {
+                    return Ok(value.clone());
+                }
+                return Err(Error::UnknownMember { member: i.to_string(), value: self.diagnostic() });
+            },
+            (Self::List(ls), Index::Int(i)) => {
+                let index = normalize_index(*i, ls.len())?;
+                if let Some(value) = ls.get(index) {
+                    return Ok(value.clone());
+                }
+                return Err(Error::IndexOutOfBounds { index: index as i128, length: ls.len() });
+            },
+            (Self::String(s), Index::Int(i)) => {
+                let index = normalize_index(*i, s.chars().count())?;
+                if let Some(c) = s.chars().nth(index) {
+                    return Ok(Self::String(String::from(c).into()));
+                }
+                return Err(Error::IndexOutOfBounds { index: index as i128, length: s.chars().count() });
+            },
+            (_, Index::String(mb)) => {
+                // check in the method registry
+                if let Some(reg) = self.method_registry() {
+                    if let Some(value) = reg.get(mb) {
+                        return Ok(value.clone());
+                    }
+                }
+                return Err(Error::UnknownMember { member: mb.to_string(), value: self.diagnostic() });
+            },
+            _ => {
+                return Err(Error::UnknownMember { member: name.to_string(), value: self.diagnostic() });
+            },
         }
-        if crate::err::alloc_forbidden() {
-            // Describing the member and the value allocates.
-            return Err(Error::UnknownMember { member: String::new(), value: String::new() });
-        }
-        Err(Error::UnknownMember { member: member.diagnostic(), value: self.diagnostic() })
     }
 
     /// Calls the value as a function.
@@ -1187,11 +1309,12 @@ impl Value {
         formula: &mut Engine,
         env: &Env,
     ) -> Result<Value> {
+        let tp_nm = self.type_name();
         match self {
-            Self::Type(value_type) => formula.with_call_frame(CallName::Static(value_type.name()), |formula| {
+            Self::Type(value_type) => formula.with_call_frame(CallName::Named { name: tp_nm, ty: None }, |formula| {
                 expect_arity(value_type.name(), arguments, 1)?;
                 value_type.check_alloc(&arguments[0], formula)?;
-                match (value_type, &arguments[0]) {
+                match (&value_type, &arguments[0]) {
                     (Type::Str, value) => {
                         formula.charge_text(value)?;
                     }
@@ -1206,21 +1329,23 @@ impl Value {
                     }
                     _ => {}
                 }
-                value_type.checked_convert(&arguments[0], formula)
+                value_type.convert(&arguments[0], formula)
             }).with_context(|| format!("Conversion to `{value_type}` failed with {}", diagnostic_arguments(arguments))),
             Self::Func(function) => match function.as_ref() {
-                Function::Builtin(name, function) => formula
-                    .with_call_frame(CallName::Named(name.clone()), |formula| function(arguments, formula, env))
-                    .with_context(|| {
-                        format!(
-                            "Call to builtin `{name}` failed with {}",
-                            diagnostic_arguments(arguments)
-                        )
-                    }),
-                Function::Deferred(name) => {
-                    let builtin = formula.find_builtin(name)?;
+                Function::Builtin {name, func: function, ty } => {
                     formula
-                        .with_call_frame(CallName::Named(name.clone()), |formula| builtin(arguments, formula, env))
+                        .with_call_frame(CallName::Named { name: name.clone(), ty: ty.clone() }, |formula| function(arguments, formula, env))
+                        .with_context(|| {
+                            format!(
+                                "Call to builtin `{name}` failed with {}",
+                                diagnostic_arguments(arguments)
+                            )
+                        })
+                },
+                Function::Deferred { name, ty } => {
+                    let builtin = formula.find_builtin(ty.clone(), name)?;
+                    formula
+                        .with_call_frame(CallName::Named { name: name.clone(), ty: ty.clone() }, |formula| builtin(arguments, formula, env))
                         .with_context(|| {
                             format!(
                                 "Call to builtin `{name}` failed with {}",
@@ -1247,6 +1372,16 @@ impl Value {
                 "Cannot call {}: this value is not callable",
                 value.diagnostic()
             ),
+        }
+    }
+
+    /// Checks if this value and all its nested components are fully resolved.
+    pub fn check_resolved(&self) -> bool {
+        match self {
+            Self::List(list) => list.iter().all(|v| v.check_resolved()),
+            Self::Dict(dict) => dict.iter().all(|(k, v)| k.0.check_resolved() && v.check_resolved()),
+            Self::Obj(obj) => obj.is_resolved(),
+            _ => true,
         }
     }
 
@@ -1614,6 +1749,9 @@ impl Value {
             (Value::Float(a), Value::Bool(false)) => (*a).total_cmp(&0.0),
             (Value::Bool(true), Value::Float(b)) => (1.0f64).total_cmp(b),
             (Value::Bool(false), Value::Float(b)) => (0.0f64).total_cmp(b),
+            (Value::Obj(a), Value::Obj(b)) => a.total_cmp(b),
+            (Value::Obj(_), _) => Ordering::Less,
+            (_, Value::Obj(_)) => Ordering::Greater,
             (Value::Null, _) => Ordering::Less,
             (_, Value::Null) => Ordering::Greater,
             (Value::Int(_), _) => Ordering::Less,
@@ -1682,6 +1820,9 @@ impl Value {
                 }
                 entries_a.len().cmp(&entries_b.len())
             },
+            (Value::Obj(a), Value::Obj(b)) => a.total_cmp(b),
+            (Value::Obj(_), _) => Ordering::Less,
+            (_, Value::Obj(_)) => Ordering::Greater,
             (Value::Null, _) => Ordering::Less,
             (_, Value::Null) => Ordering::Greater,
             (Value::Bool(_), _) => Ordering::Less,
@@ -1815,13 +1956,13 @@ impl Value {
     /// ```
     pub fn func(name: &str, func: fn(&[Value], &mut Engine, &Env) -> Result<Value>) -> (Arc<str>, Self) {
         let key: Arc<str> = Arc::from(name);
-        (key.clone(), Value::Func(Function::Builtin(key, Arc::new(func)).into()))
+        (key.clone(), Value::Func(Function::Builtin { ty: None, name: key, func: Arc::new(func) }.into()))
     }
 
     /// Renders the value on several lines, indented with tabs. `idt` is the current depth;
     /// `first_indent` says whether the first line needs indenting (it does not when the value
     /// follows a dictionary key on the same line).
-    fn pretty_print_inner(&self, idt: usize, first_indent: bool) -> String {
+    pub fn pretty_print_inner(&self, idt: usize, first_indent: bool) -> String {
         let indent = if first_indent { "\t".repeat(idt) } else { String::new() };
         match self {
             Value::Null => format!("{indent}null"),
@@ -1865,6 +2006,7 @@ impl Value {
             }
             Value::Func(func) => format!("{indent}{func}"),
             Value::Type(value_type) => format!("{indent}{value_type}"),
+            Value::Obj(obj) => obj.pretty_print(idt, first_indent),
         }
     }
     /// Renders the value over several lines, with each list element and dictionary entry on
@@ -1891,6 +2033,7 @@ impl Value {
             }
             Value::Func(func) => func.to_string(),
             Value::Type(value_type) => value_type.to_string(),
+            Value::Obj(obj) => obj.display(),
         }
     }
     /// Renders the value as text, with collections in [`repr`](Self::repr) form, so strings

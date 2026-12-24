@@ -45,6 +45,16 @@ impl std::ops::Deref for Message {
     }
 }
 
+impl From<Message> for Value {
+    fn from(message: Message) -> Self {
+        match message {
+            Message::Static(message) => Self::String(message.into()),
+            Message::Owned(message) => Self::String(message.into()),
+            Message::Shared(message) => Self::String(message.clone()),
+        }
+    }
+}
+
 impl From<&'static str> for Message {
     fn from(message: &'static str) -> Self {
         Self::Static(message)
@@ -100,6 +110,16 @@ impl PartialEq<str> for Message {
 impl PartialEq<&str> for Message {
     fn eq(&self, other: &&str) -> bool {
         &**self == *other
+    }
+}
+
+impl Message {
+    pub fn arc(self) -> Arc<str> {
+        match self {
+            Self::Static(message) => Arc::from(message),
+            Self::Owned(message) => Arc::from(message),
+            Self::Shared(message) => message,
+        }
     }
 }
 
@@ -437,8 +457,18 @@ pub enum Error {
         token_index: usize,
         kind: SyntaxError,
     },
+    /// An operation that is not allowed, such as adding a string to an integer.
+    InvalidOperation {
+        message: Message,
+    },
     /// A value of the wrong type, as in `1 + [2]` or `len(5)`.
     Type(Message),
+    /// Attempt to use or cast an unresolved object.
+    UnresolvedObj(Message),
+    /// An object type that has not been registered with the engine.
+    UnregisteredObjType(Arc<str>),
+    /// An attempt to cast a value to an incompatible type.
+    MismatchedCast(Message),
     /// An argument of the right type but an unacceptable value, such as a negative count.
     InvalidArgument(Message),
     /// Integer division or remainder by zero. Float division by zero gives `inf` or NaN.
@@ -645,9 +675,25 @@ impl Error {
                 //data.insert("type".into(), EvalValue::String(tp.clone().into()));
                 "Type"
             },
+            Error::UnresolvedObj(message) => {
+                data.insert(Key("message".into()), Value::String(message.clone().arc()));
+                "UnresolvedObj"
+            },
+            Error::UnregisteredObjType(nm) => {
+                data.insert(Key("name".into()), Value::String(nm.clone()));
+                "UnregiteredObjType"
+            }
+            Error::MismatchedCast(message) => {
+                data.insert(Key("message".into()), Value::String(message.clone().arc()));
+                "MismatchedCast"
+            }
             Error::InvalidArgument(_) => {
                 //data.insert("arg".into(), EvalValue::String(arg.clone().into()));
                 "InvalidArgument"
+            },
+            Error::InvalidOperation { message } => {
+                data.insert(Key("message".into()), message.clone().into());
+                "InvalidOperation"
             },
             Error::DivisionByZero(_) => {
                 "DivisionByZero"
@@ -782,6 +828,7 @@ impl fmt::Display for Error {
                 "Unknown member {member} on {value}: no stored value or method with this name exists"
             )?,
             Self::UnknownKey { key } => write!(f, "Unknown dictionary key: {key}")?,
+            Self::InvalidOperation { message } => write!(f, "Invalid operation: {message}")?,
             Self::IndexOutOfBounds { index, length: 0 } => {
                 write!(f, "Index {index} out of bounds: the sequence is empty")?
             }
@@ -846,6 +893,18 @@ impl fmt::Display for Error {
             Self::UnclosedFormula => write!(
                 f,
                 "Unclosed spliced formula: missing closing `}}`"
+            )?,
+            Self::UnresolvedObj(message) => write!(
+                f,
+                "Attempted to use or cast an unresolved object: {message}"
+            )?,
+            Self::UnregisteredObjType(name) => write!(
+                f,
+                "Attempted to resolve an unregistered object type: {name}"
+            )?,
+            Self::MismatchedCast(message) => write!(
+                f,
+                "Attempted to cast a value to an incompatible type: {message}"
             )?,
             Self::MissingBuiltin { name, message } => write!(
                 f,

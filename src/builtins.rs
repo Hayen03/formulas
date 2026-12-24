@@ -18,8 +18,14 @@ fn build_env(env: &mut Env, name: &str, func: fn(&[Value], &mut Engine, &Env) ->
 /// Registers `func` as the method `name` of the type `typ`. The built-in's own name is
 /// `{typ}_{name}` (for example `list_sum`): unique, and the name it serializes under.
 fn build_dict(dict: &mut IndexMap<Arc<str>, Value>, typ: &str, name: &str, func: fn(&[Value], &mut Engine, &Env) -> Result<Value>) {
-    let key: Arc<str> = Arc::from(format!("{typ}_{name}"));
-    dict.insert(name.into(), Value::Func(Function::Builtin(key, Arc::new(func)).into()));
+    let typ = if let Some(t) = Type::from_name(typ) {
+        t
+    } else if typ == "null" {
+        Type::Null
+    } else {
+        Type::Obj(typ.into())
+    };
+    dict.insert(name.into(), Value::Func(Function::Builtin { ty: Some(typ), name: name.into(), func: Arc::new(func) }.into()));
 }
 
 // ---- Globals ----
@@ -1111,10 +1117,38 @@ pub fn isclose(
     ))
 }
 
+// ---- Bool Methods ----
+pub static BOOL_METHODS: Lazy<IndexMap<Arc<str>, Value>> = Lazy::new(|| {
+    #[allow(unused_mut)]
+    let mut map = IndexMap::new();
+    map
+});
+
+// ---- Null Methods ----
+pub static NULL_METHODS: Lazy<IndexMap<Arc<str>, Value>> = Lazy::new(|| {
+    #[allow(unused_mut)]
+    let mut map = IndexMap::new();
+    map
+});
+
+// ---- Func Methods ----
+pub static FUNC_METHODS: Lazy<IndexMap<Arc<str>, Value>> = Lazy::new(|| {
+    #[allow(unused_mut)]
+    let mut map = IndexMap::new();
+    map
+});
+
+// ---- Type Methods ----
+pub static TYPE_METHODS: Lazy<IndexMap<Arc<str>, Value>> = Lazy::new(|| {
+    #[allow(unused_mut)]
+    let mut map = IndexMap::new();
+    map
+});
+
 // ---- Array Methods ----
 /// Methods of lists, called as `list.name(...)`: `sum`, `sort`, `map`, `filter`, `join`, ...
 /// Each built-in receives the list as its first argument.
-pub static ARRAY_METHODS: Lazy<IndexMap<Arc<str>, Value>> = Lazy::new(|| {
+pub static LIST_METHODS: Lazy<IndexMap<Arc<str>, Value>> = Lazy::new(|| {
     let mut map = IndexMap::new();
     build_dict(&mut map, "list", "sum", array_sum);
     build_dict(&mut map, "list", "mul", array_mul);
@@ -1759,7 +1793,7 @@ fn array_quantify(
                 .truthy()
         } else {
             value.truthy()
-        };
+        }?;
         if truth != all {
             return Ok(Value::Bool(!all));
         }
@@ -2051,7 +2085,7 @@ pub fn array_filter(
         if function
             .clone()
             .call(&[value.clone(), Value::Int(index as i64)], formula, env)?
-            .truthy()
+            .truthy()?
         {
             filtered.push(value.clone());
         }
@@ -2195,7 +2229,7 @@ pub fn array_find(
         if function
             .clone()
             .call(&[value.clone(), Value::Int(index as i64)], formula, env)?
-            .truthy()
+            .truthy()?
         {
             return Ok(value.clone());
         }
@@ -2311,7 +2345,7 @@ pub fn array_min(
 /// Methods of dictionaries, called as `dict.name(...)`: `keys`, `values`, `getpath`, ...
 /// A key stored in the dictionary takes precedence over a method of the same name
 /// for `dict.name`.
-pub static OBJECT_METHODS: Lazy<IndexMap<Arc<str>, Value>> = Lazy::new(|| {
+pub static DICT_METHODS: Lazy<IndexMap<Arc<str>, Value>> = Lazy::new(|| {
     let mut map = IndexMap::new();
     build_dict(&mut map, "dict", "len", object_len);
     build_dict(&mut map, "dict", "indexof", object_indexof);
@@ -2561,7 +2595,7 @@ pub fn object_filter(
                 formula,
                 env,
             )?
-            .truthy()
+            .truthy()?
         {
             result.insert(key.clone(), value.clone());
         }
@@ -2571,7 +2605,7 @@ pub fn object_filter(
 
 // ---- String Methods ----
 /// Methods of strings, called as `str.name(...)`: `upper`, `split`, `replace`, `fmt`, ...
-pub static STRING_METHODS: Lazy<IndexMap<Arc<str>, Value>> = Lazy::new(|| {
+pub static STR_METHODS: Lazy<IndexMap<Arc<str>, Value>> = Lazy::new(|| {
     let mut map = IndexMap::new();
     build_dict(&mut map, "str", "len", string_len);
     build_dict(&mut map, "str", "indexof", string_indexof);
@@ -3513,6 +3547,12 @@ pub static T_TYPE_METHODS: Lazy<Arc<IndexMap<Arc<str>, Value>>> = Lazy::new(|| {
     let mut map = IndexMap::new();
     Arc::new(map)
 });
+/// Methods of the `func` type value. Empty.
+pub static T_FUNC_METHODS: Lazy<Arc<IndexMap<Arc<str>, Value>>> = Lazy::new(|| {
+    #[allow(unused_mut)]
+    let mut map = IndexMap::new();
+    Arc::new(map)
+});
 /// Methods called on a type value (`float.pi()`, `list.gen(...)`), by type. The type
 /// value itself is passed as the first argument.
 pub static T_METHODS: Lazy<IndexMap<Type, Arc<IndexMap<Arc<str>, Value>>>> = Lazy::new(|| {
@@ -3525,6 +3565,7 @@ pub static T_METHODS: Lazy<IndexMap<Type, Arc<IndexMap<Arc<str>, Value>>>> = Laz
     map.insert(Type::Dict, Arc::clone(&T_DICT_METHODS));
     map.insert(Type::Null, Arc::clone(&T_NULL_METHODS));
     map.insert(Type::Type, Arc::clone(&T_TYPE_METHODS));
+    map.insert(Type::Func, Arc::clone(&T_FUNC_METHODS));
     map
 });
 
@@ -3585,3 +3626,4 @@ pub fn t_list_gen(arguments: &[Value], engine: &mut Engine, env: &Env) -> Result
     // the process (`Vec::with_capacity` aborts when the allocation is refused).
     genlist(&arguments[1..], engine, env)
 }
+

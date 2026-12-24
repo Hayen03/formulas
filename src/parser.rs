@@ -22,6 +22,17 @@ pub enum UnaryOperator {
     BitwiseNot,
 }
 
+impl UnaryOperator {
+    pub fn symbol(self) -> &'static str {
+        match self {
+            Self::Positive => "+",
+            Self::Negative => "-",
+            Self::Not => "!",
+            Self::BitwiseNot => "~",
+        }
+    }
+}
+
 /// The infix operators of the formula language.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Copy)]
 pub enum BinaryOperator {
@@ -88,7 +99,7 @@ pub enum BinaryOperator {
 impl BinaryOperator {
     /// Returns the operator as written in source, for serialization and error context.
     /// Total, since diagnostics must never panic.
-    pub(crate) fn symbol(self) -> &'static str {
+    pub fn symbol(self) -> &'static str {
         match self {
             Self::Add => "+",
             Self::Subtract => "-",
@@ -108,8 +119,8 @@ impl BinaryOperator {
             Self::BitAnd => "&",
             Self::BitXor => "^",
             Self::BitOr => "|",
-            Self::And => "and",
-            Self::Or => "or",
+            Self::And => "&&",
+            Self::Or => "||",
             Self::Xor => "xor",
             Self::Coalesce => "??",
             Self::LeftShift => "<<",
@@ -1167,7 +1178,7 @@ impl Parser {
             Token::LeftBracket => {
                 if matches!(self.peek(), Token::RightBracket) {
                     self.advance();
-                    return Ok(Expr::Array(Arc::from(Vec::new())));
+                    return Ok(Expr::List(Arc::from(Vec::new())));
                 }
                 let first = self.parse_expression()?;
                 if self.match_identifier("for") {
@@ -1191,12 +1202,12 @@ impl Parser {
                     values.push(self.parse_expression()?);
                 }
                 self.expect(Token::RightBracket)?;
-                Ok(Expr::Array(Arc::from(values)))
+                Ok(Expr::List(Arc::from(values)))
             }
             Token::LeftBrace => {
                 if matches!(self.peek(), Token::RightBrace) {
                     self.advance();
-                    return Ok(Expr::Object(Vec::new().into()));
+                    return Ok(Expr::Dict(Vec::new().into()));
                 }
                 let first_key = self.parse_expression()?;
                 self.expect(Token::Colon)?;
@@ -1204,7 +1215,7 @@ impl Parser {
                 if self.match_identifier("for") {
                     let (targets, iterable, filter) = self.parse_comprehension_clause()?;
                     self.expect(Token::RightBrace)?;
-                    return Ok(Expr::ObjectComprehension {
+                    return Ok(Expr::DictComprehension {
                         key: Arc::from(first_key),
                         value: Arc::from(first_value),
                         comprehension: Comprehension {
@@ -1226,7 +1237,7 @@ impl Parser {
                     entries.push((key, value));
                 }
                 self.expect(Token::RightBrace)?;
-                Ok(Expr::Object(Arc::from(entries)))
+                Ok(Expr::Dict(Arc::from(entries)))
             }
             found => Err(Error::Syntax { token_index, kind: SyntaxError::ExpectedExpression { found } }),
         }

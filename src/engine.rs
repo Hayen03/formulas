@@ -1,11 +1,11 @@
-use std::borrow::Cow;
+use std::{borrow::Cow, collections::HashMap};
 use indexmap::IndexMap;
 use rand::{SeedableRng, RngExt};
 use rand_chacha::ChaCha8Rng;
 use smallvec::SmallVec;
 use std::sync::Arc;
 
-use crate::{builtins::GLOBAL_ENV, env::{BindingOrigin, BindingPattern, Env, format_patterns}, err::{ArgumentCount, Error, Result, ResultContext, bail}, expr::{Comprehension, Expr, Index}, func::{Closure, UserFunction, Function}, parser::{BinaryOperator, Parser, Tokenizer, UnaryOperator}, utils::{FmtPiece, comprehension_rows, evaluate_binary, fmt_pieces, full_formula, fully_wrapped_formula, slice_value, strip_formula_dollars, text_size_bound}, values::{Key, Type, Value, diagnostic_expression}};
+use crate::{BuiltinFn, builtins::GLOBAL_ENV, env::{BindingOrigin, BindingPattern, Env, format_patterns}, err::{ArgumentCount, Error, Result, ResultContext, bail}, expr::{Comprehension, Expr, Index}, func::{Closure, Function, UserFunction}, obj::{ObjInner, RegisteredObjType, TypeObj, UnresolvedObj}, parser::{BinaryOperator, Parser, Tokenizer, UnaryOperator}, utils::{FmtPiece, comprehension_rows, evaluate_binary, fmt_pieces, full_formula, fully_wrapped_formula, slice_value, strip_formula_dollars, text_size_bound}, values::{Key, Type, Value, diagnostic_expression}};
 
 /// Number of arguments a call holds on the stack, receiver included. A call with more
 /// arguments allocates, so it fails when allocations are forbidden.
@@ -14,15 +14,12 @@ pub const INLINE_ARGUMENTS: usize = 8;
 /// The evaluated arguments of one call. Held on the Rust stack up to [`INLINE_ARGUMENTS`].
 type Arguments = SmallVec<[Value; INLINE_ARGUMENTS]>;
 
-
 /// One entry of the engine's call stack. Cheap to create: a user function's name, such as
 /// `fn(a, b)`, is only formatted when an error displays it.
 #[derive(Clone, Debug)]
 pub(crate) enum CallName {
     /// A builtin or registered function.
-    Named(Arc<str>),
-    /// A type used as a conversion function, such as `int`.
-    Static(&'static str),
+    Named { name: Arc<str>, ty: Option<Type> },
     /// A user-defined function, named after its parameters.
     User(Option<Arc<[BindingPattern]>>),
 }
@@ -30,8 +27,13 @@ pub(crate) enum CallName {
 impl std::fmt::Display for CallName {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Named(name) => f.write_str(name),
-            Self::Static(name) => f.write_str(name),
+            Self::Named { name, ty } => {
+                if let Some(ty) = ty {
+                    write!(f, "{}::{}", name, ty)
+                } else {
+                    write!(f, "{}", name)
+                }
+            },
             Self::User(parameters) => write!(
                 f,
                 "fn({})",
@@ -79,6 +81,9 @@ pub struct Engine {
     scope_depth: usize,
     /// Whether evaluation may allocate. See [`Engine::with_allow_alloc`].
     pub(crate) allow_alloc: bool,
+    /// Registry of object types by name.
+    /// Hold the (unique) name of the type as well as its constructor and resolver functions, and method registries.
+    obj_registry: HashMap<Arc<str>, RegisteredObjType>,
 }
 
 impl Engine {
@@ -115,6 +120,7 @@ impl Engine {
             steps: 0,
             scope_depth: 0,
             allow_alloc: true,
+            obj_registry: HashMap::new(),
         }
     }
 
@@ -160,6 +166,18 @@ impl Engine {
     pub fn with_allow_alloc(mut self, allow_alloc: bool) -> Self {
         self.allow_alloc = allow_alloc;
         self
+    }
+
+    /// Registers a new object type with the engine.
+    /// Returns `Ok(self)` if the type was successfully registered, or `Err(self)` if the type was already registered.
+    pub fn register<T: TypeObj>(mut self) -> std::result::Result<Self, Self> {
+        if self.obj_registry.contains_key(T::NAME) {
+            Err(self)
+        } else {
+            let entry = RegisteredObjType::new::<T>();
+            self.obj_registry.insert(entry.name.clone(), entry);
+            Ok(self)
+        }
     }
 
     /// Returns the engine's random number generator, for host built-ins that draw from the
@@ -567,7 +585,7 @@ impl Engine {
     /// Propagates evaluation errors.
     pub fn resolve_bool(&mut self, value: &Value, env: &Env) -> Result<bool> {
         let resolved = self.resolve(value, env)?;
-        Ok(resolved.truthy())
+        resolved.truthy()
     }
     /// Expands the substitutions in `text`:
     ///
@@ -717,7 +735,7 @@ impl Engine {
     ///
     /// Propagates errors from the call.
     pub fn resolve_formula_bool(&mut self, value: &Value, env: &Env) -> Result<bool> {
-        Ok(self.resolve_formula(value, env)?.truthy())
+        self.resolve_formula(value, env)?.truthy()
     }
 
     /// Creates a closure that copies the local values its body references.
@@ -749,33 +767,33 @@ impl Engine {
         }
     }
 
+    /// Looks up a variable by name in the environment, globals, object registry, or type system.
+    /// Returns an error if the variable is not found.
+    fn lookup(&self, name: Arc<str>, env: &Env) -> Result<Value> {
+        if let Some(value) = env.get(&name) {
+            self.restore_value(value)
+        } else if let Some(value) =  self.globals.get(&name) {
+            self.restore_value(value)
+        } else if let Some(typ) = self.obj_registry.get(&name) {
+            Ok(Value::Type(Type::Obj(typ.name.clone())))
+        } else if let Some(typ) = Type::from_name(&name) {
+            Ok(Value::Type(typ))
+        } else {
+            Err(Error::UnknownVariable { name, available: String::new() })
+        }
+    }
+
     /// Evaluates one parsed expression against the supplied environment.
     fn evaluate_ast(&mut self, expression: &Expr, env: &Env) -> Result<Value> {
         // Every node visited is one step. All formula code goes through here, so loops,
         // comprehensions and recursion are all bounded by the step limit.
         self.charge_steps(1)?;
         match expression {
-            Expr::Literal(value) => Ok(value.clone()),
+            Expr::Literal(value) => self.restore_value(value),
             Expr::Variable(jkr) if jkr.as_ref() == "_" => Err(Error::InvalidJoker),
-            Expr::Variable(name) if Type::from_name(name).is_some() => {
-                Ok(Value::Type(Type::from_name(name).unwrap()))
-            }
-            Expr::Variable(name) => env
-                .get(name)
-                .cloned()
-                .ok_or_else(|| {
-                    Error::UnknownVariable {
-                        name: name.clone(),
-                        // Listing the visible names allocates: leave them out when forbidden.
-                        available: if crate::err::alloc_forbidden() {
-                            String::new()
-                        } else {
-                            env.visible_names_for_error()
-                        },
-                    }
-                }),
+            Expr::Variable(name) => self.lookup(name.clone(), env),
             Expr::Let { bindings, body } => self.eval_let(bindings, body, env),
-            Expr::Array(values) => {
+            Expr::List(values) => {
                 if !self.allow_alloc {
                     return Err(Error::ForbiddenAllocation(Some("Attempted to use array when allocations are not allowed")));
                 }
@@ -788,7 +806,7 @@ impl Engine {
                 }
                 Ok(Value::List(array.into()))
             }
-            Expr::Object(entries) => {
+            Expr::Dict(entries) => {
                 if !self.allow_alloc {
                     return Err(Error::ForbiddenAllocation(Some("Attempted to use object when allocations are not allowed")));
                 }
@@ -815,7 +833,7 @@ impl Engine {
                 let mut values = Vec::new();
                 for local_env in bindings {
                     if let Some(filter) = &comprehension.filter {
-                        if !self.evaluate_ast(filter, &local_env)?.truthy() {
+                        if !self.evaluate_ast(filter, &local_env)?.truthy()? {
                             continue;
                         }
                     }
@@ -825,7 +843,7 @@ impl Engine {
                 }
                 Ok(Value::List(Arc::from(values)))
             }
-            Expr::ObjectComprehension {
+            Expr::DictComprehension {
                 key,
                 value,
                 comprehension,
@@ -837,7 +855,7 @@ impl Engine {
                 let mut values = IndexMap::new();
                 for local_env in bindings {
                     if let Some(filter) = &comprehension.filter {
-                        if !self.evaluate_ast(filter, &local_env)?.truthy() {
+                        if !self.evaluate_ast(filter, &local_env)?.truthy()? {
                             continue;
                         }
                     }
@@ -870,7 +888,7 @@ impl Engine {
                             other.diagnostic()
                         ),
                     },
-                    UnaryOperator::Not => Ok(Value::Bool(!value.truthy())),
+                    UnaryOperator::Not => Ok(Value::Bool(!value.truthy()?)),
                     UnaryOperator::BitwiseNot => match value {
                         Value::Int(value) => Ok(Value::Int(!value)),
                         Value::Bool(value) => Ok(Value::Int(!(value as i64))),
@@ -883,7 +901,7 @@ impl Engine {
             }
             Expr::Binary(left, BinaryOperator::And, right) => {
                 let left = self.evaluate_ast(left, env)?;
-                if left.truthy() {
+                if left.truthy()? {
                     self.evaluate_ast(right, env)
                 } else {
                     Ok(left)
@@ -891,7 +909,7 @@ impl Engine {
             }
             Expr::Binary(left, BinaryOperator::Or, right) => {
                 let left = self.evaluate_ast(left, env)?;
-                if left.truthy() {
+                if left.truthy()? {
                     Ok(left)
                 } else {
                     self.evaluate_ast(right, env)
@@ -916,7 +934,7 @@ impl Engine {
                 for (operator, right_expression) in comparisons.iter() {
                     let right = self.evaluate_ast(right_expression, env)?;
                     let result = evaluate_binary(operator, left.clone(), right.clone(), self)?;
-                    if !result.truthy() {
+                    if !result.truthy()? {
                         return Ok(Value::Bool(false));
                     }
                     left = right;
@@ -928,7 +946,7 @@ impl Engine {
                 condition,
                 else_expression,
             } => {
-                if self.evaluate_ast(condition, env)?.truthy() {
+                if self.evaluate_ast(condition, env)?.truthy()? {
                     self.evaluate_ast(then_expression, env)
                 } else {
                     self.evaluate_ast(else_expression, env)
@@ -972,18 +990,16 @@ impl Engine {
                                 diagnostic_expression(callee)
                             )
                         })?;
-                    let idx = match member {
-                        Index::Int(i) => Value::Int(*i),
-                        Index::String(s) => Value::String(s.clone()),
-                    };
                     return self.call_member(
                         object,
-                        idx,
+                        member.clone(),
                         &arguments,
                         env,
                     )
                     .with_context(|| format!("Call `{}`", diagnostic_expression(callee)));
                 }
+                // `value[member](args)` -- should it be treated as a method call with the receiver?
+                // I think not
                 if let Expr::Index(object, member) = callee.as_ref() {
                     let object = self
                         .evaluate_ast(object, env)
@@ -1002,7 +1018,7 @@ impl Engine {
                             )
                         })?;
                     return self
-                        .call_member(object, member, &arguments, env)
+                        .call_index(object, &member, &arguments, env)
                         .with_context(|| format!("Call `{}`", diagnostic_expression(callee)));
                 }
 
@@ -1018,12 +1034,8 @@ impl Engine {
             }
             Expr::Get(object, property) => {
                 let resolved_object = self.evaluate_ast(object, env)?;
-                let idx = match property {
-                    Index::Int(i) => Value::Int(*i),
-                    Index::String(s) => Value::String(s.clone()),
-                };
                 resolved_object
-                    .get_member(&idx)
+                    .get_member(property)
                     .with_context(|| {
                         format!(
                             "Accessing property `{property}` of {}",
@@ -1035,7 +1047,7 @@ impl Engine {
                 let resolved_object = self.evaluate_ast(object, env)?;
                 let resolved_index = self.evaluate_ast(index, env)?;
                 resolved_object
-                    .get_member(&resolved_index)
+                    .index(&resolved_index)
                     .with_context(|| {
                         format!(
                             "Indexing {} with {}",
@@ -1096,11 +1108,11 @@ impl Engine {
     fn call_member(
         &mut self,
         object: Value,
-        member: Value,
+        member: Index,
         arguments: &[Value],
         env: &Env,
     ) -> Result<Value> {
-        if let Some(function) = object.direct_member(&member)? {
+        if let Ok(function) = object.index(&member.clone().into()) {
             return function.call(arguments, self, env);
         }
 
@@ -1114,6 +1126,18 @@ impl Engine {
         method_arguments.push(object);
         method_arguments.extend(arguments.iter().cloned());
         function.call(&method_arguments, self, env)
+    }
+
+    /// Calls an indexed value, `object[index](args...)`. The receiver is not passed automatically.
+    fn call_index(
+        &mut self,
+        object: Value,
+        index: &Value,
+        args: &[Value],
+        env: &Env,
+    ) -> Result<Value> {
+        let function = object.index(index)?;
+        return function.call(args, self, env);
     }
     
     /// Evaluates one user-defined function in its captured lexical environment.
@@ -1339,20 +1363,304 @@ impl Engine {
     /// # Errors
     ///
     /// [`Error::MissingBuiltin`] when no global built-in has that name.
-    pub(crate) fn find_builtin(&self, name: &str) -> Result<Arc<dyn Fn(&[Value], &mut Engine, &Env) -> Result<Value>>> {
-        for (_, builtin) in self.globals.iter() {
-            if let Value::Func(f) = builtin {
-                match f.as_ref() {
-                    Function::Builtin(builtin_name, code) if builtin_name.as_ref() == name => {
-                        return Ok(code.clone());
-                    },
-                    Function::Deferred(builtin_name) if builtin_name.as_ref() == name => {
-                        return Err(Error::MissingBuiltin { name: name.to_string(), message: "The builtin exists but is not defined".into() });
-                    },
-                    _ => {},
+    pub(crate) fn find_builtin(&self, typ: Option<Type>, name: &str) -> Result<Arc<BuiltinFn>> {
+        if let Some(typ) = typ {
+            if let Type::Obj(typ) = typ {
+                // check the registry for the type
+                if let Some(ctyp) = self.obj_registry.get(&typ) {
+                    // check if the type has the requested built-in
+                    if let Some(builtin) = ctyp.methods.get(name) {
+                        return builtin.check_builtin(name);
+                    } else if let Some(builtin) = ctyp.static_methods.get(name) {
+                        return builtin.check_builtin(name);
+                    } else {
+                        return Err(Error::MissingBuiltin { name: name.to_string(), message: "The builtin does not exist for this type".into() });
+                    }
+                } else {
+                    // not a registered type, so the builtin is missing
+                    return Err(Error::UnregisteredObjType(typ));
+                }
+            } else {
+                // check the type's method registry for the built-in
+                // we know the type is primitive, so we can unwrap their method registries
+                if let Some(builtin) = typ.method_registry().unwrap().get(name) {
+                    return builtin.check_builtin(name);
+                } else if let Some(builtin) = typ.static_method_registry().unwrap().get(name) {
+                    return builtin.check_builtin(name);
+                } else {
+                    return Err(Error::MissingBuiltin { name: name.to_string(), message: "The builtin does not exist for this type".into() });
                 }
             }
+        } else {
+            for (_, builtin) in self.globals.iter() {
+                if let Value::Func(func) = builtin {
+                    match func.as_ref() {
+                        Function::Builtin { name, func, .. } => {
+                            if name == name {
+                                return Ok(func.clone());
+                            }
+                        },
+                        Function::Deferred { name, .. } => {
+                            if name == name {
+                                return Err(Error::MissingBuiltin { name: name.to_string(), message: "The builtin exists but is not defined".into() });
+                            }
+                        },
+                        _ => {},
+                    }
+                }
+            }
+            Err(Error::MissingBuiltin { name: name.to_string(), message: "The builtin does not exist".into() })
         }
-        Err(Error::MissingBuiltin { name: name.to_string(), message: "The builtin does not exist".into() })
     }
+
+    /// Resolves a value to its canonical form.
+    /// 
+    /// Fails if a resolution cannot be performed.
+    pub fn restore_value(&self, value: &Value) -> Result<Value> {
+        if value.check_resolved() {
+            return Ok(value.clone());
+        }
+        match value {
+            Value::List(list) => {
+                if !self.allow_alloc {
+                    return Err(Error::ForbiddenAllocation(Some("Attempted to resolve a list while allocation is forbidden")));
+                }
+                let resolved_list = list.iter().map(|v| self.restore_value(v)).collect::<Result<Vec<_>>>()?;
+                Ok(Value::List(resolved_list.into()))
+            },
+            Value::Dict(dict) => {
+                if !self.allow_alloc {
+                    return Err(Error::ForbiddenAllocation(Some("Attempted to resolve a dict while allocation is forbidden")));
+                }
+                let resolved_dict = dict.iter().map(|(k, v)| {
+                    let resolved_key = self.restore_value(&k.0)?;
+                    let resolved_value = self.restore_value(v)?;
+                    Ok((resolved_key.into(), resolved_value))
+                }).collect::<Result<IndexMap<_, _>>>()?;
+                Ok(Value::Dict(resolved_dict.into()))
+            },
+            Value::Obj(obj) => {
+                if !self.allow_alloc {
+                    return Err(Error::ForbiddenAllocation(Some("Attempted to resolve an object while allocation is forbidden")));
+                }
+                let ObjInner::Unresolved(unresolved) = &obj.inner else {
+                    return Ok(value.clone());
+                };
+                let Some(resolver) = self.obj_registry.get(&obj.type_name()).map(|reg| &reg.resolver) else {
+                    return Err(Error::UnregisteredObjType(obj.type_name()));
+                };
+                resolver(&unresolved.properties, self)
+            },
+            Value::Func(func) => {
+                match func.as_ref() {
+                    Function::Deferred { name, ty } => {
+                        let body = self.find_builtin(ty.clone(), name)?;
+                        Ok(Value::Func(Arc::new(Function::Builtin { name: name.clone(), ty: ty.clone(), func: body })))
+                    },
+                    _ => Ok(value.clone()),
+                }
+            }
+            _ => Ok(value.clone()),
+        }
+    }
+
+    pub fn restore_expr(&self, expr: &Expr) -> Result<Expr> {
+        if expr.check_resolved() {
+            return Ok(expr.clone());
+        }
+        match expr {
+            Expr::Literal(value) => Ok(Expr::Literal(self.restore_value(value)?)),
+            Expr::Variable(_) => Ok(expr.clone()),
+            Expr::Function(user_function) => {
+                if !self.allow_alloc {
+                    return Err(Error::ForbiddenAllocation(Some("Attempted to resolve a function while allocation is forbidden")));
+                }
+                let resolved_body = self.restore_expr(&user_function.body)?;
+                Ok(Expr::Function(UserFunction {
+                    body: Arc::new(resolved_body),
+                    ..user_function.clone()
+                }))
+            },
+            Expr::Let { bindings, body } => {
+                if !self.allow_alloc {
+                    return Err(Error::ForbiddenAllocation(Some("Attempted to resolve a let expression while allocation is forbidden")));
+                }
+                let resolved_bindings = bindings.iter().map(|(name, value)| {
+                    let resolved_value = self.restore_expr(value)?;
+                    Ok((name.clone(), resolved_value))
+                }).collect::<Result<Arc<[_]>>>()?;
+                let resolved_body = self.restore_expr(body)?;
+                Ok(Expr::Let {
+                    bindings: resolved_bindings,
+                    body: Arc::new(resolved_body),
+                })
+            },
+            Expr::List(exprs) => {
+                if !self.allow_alloc {
+                    return Err(Error::ForbiddenAllocation(Some("Attempted to resolve a list while allocation is forbidden")));
+                }
+                let resolved_exprs = exprs.iter().map(|e| self.restore_expr(e)).collect::<Result<Arc<[_]>>>()?;
+                Ok(Expr::List(resolved_exprs))
+            },
+            Expr::Dict(items) => {
+                if !self.allow_alloc {
+                    return Err(Error::ForbiddenAllocation(Some("Attempted to resolve a dict while allocation is forbidden")));
+                }
+                let resolved_items = items.iter().map(|(key, value)| {
+                    let resolved_key = self.restore_expr(key)?;
+                    let resolved_value = self.restore_expr(value)?;
+                    Ok((resolved_key, resolved_value))
+                }).collect::<Result<Arc<[_]>>>()?;
+                Ok(Expr::Dict(resolved_items))
+            },
+            Expr::ListComprehension { value, comprehension } => {
+                if !self.allow_alloc {
+                    return Err(Error::ForbiddenAllocation(Some("Attempted to resolve a list comprehension while allocation is forbidden")));
+                }
+                let resolved_value = self.restore_expr(value)?;
+                let resolved_iterable = self.restore_expr(&comprehension.iterable)?;
+                let resolved_filter = if let Some(filter) = &comprehension.filter {
+                    Some(self.restore_expr(filter)?)
+                } else {
+                    None
+                };
+                Ok(Expr::ListComprehension {
+                    value: Arc::new(resolved_value),
+                    comprehension: Comprehension {
+                        targets: comprehension.targets.clone(),
+                        iterable: Arc::new(resolved_iterable),
+                        filter: resolved_filter.map(Arc::new),
+                    },
+                })
+            },
+            Expr::DictComprehension { key, value, comprehension } => {
+                if !self.allow_alloc {
+                    return Err(Error::ForbiddenAllocation(Some("Attempted to resolve a dict comprehension while allocation is forbidden")));
+                }
+                let resolved_key = self.restore_expr(key)?;
+                let resolved_value = self.restore_expr(value)?;
+                let resolved_iterable = self.restore_expr(&comprehension.iterable)?;
+                let resolved_filter = if let Some(filter) = &comprehension.filter {
+                    Some(self.restore_expr(filter)?)
+                } else {
+                    None
+                };
+                Ok(Expr::DictComprehension {
+                    key: Arc::new(resolved_key),
+                    value: Arc::new(resolved_value),
+                    comprehension: Comprehension {
+                        targets: comprehension.targets.clone(),
+                        iterable: Arc::new(resolved_iterable),
+                        filter: resolved_filter.map(Arc::new),
+                    },
+                })
+            },
+            Expr::Unary(unary_operator, expr) => {
+                if !self.allow_alloc {
+                    return Err(Error::ForbiddenAllocation(Some("Attempted to resolve a unary expression while allocation is forbidden")));
+                }
+                let resolved_expr = self.restore_expr(expr)?;
+                Ok(Expr::Unary(*unary_operator, Arc::new(resolved_expr)))
+            },
+            Expr::Binary(expr, binary_operator, expr1) => {
+                if !self.allow_alloc {
+                    return Err(Error::ForbiddenAllocation(Some("Attempted to resolve a binary expression while allocation is forbidden")));
+                }
+                let resolved_expr = self.restore_expr(expr)?;
+                let resolved_expr1 = self.restore_expr(expr1)?;
+                Ok(Expr::Binary(Arc::new(resolved_expr), *binary_operator, Arc::new(resolved_expr1)))
+            },
+            Expr::CompareChain(expr, items) => {
+                if !self.allow_alloc {
+                    return Err(Error::ForbiddenAllocation(Some("Attempted to resolve a compare chain while allocation is forbidden")));
+                }
+                let resolved_expr = self.restore_expr(expr)?;
+                let mut resolved_items = Vec::with_capacity(items.len());
+                for (op, e) in items.iter() {
+                    let resolved_e = self.restore_expr(e)?;
+                    resolved_items.push((*op, resolved_e));
+                }
+                Ok(Expr::CompareChain(Arc::new(resolved_expr), resolved_items.into()))
+            },
+            Expr::Ternary { then_expression, condition, else_expression } => {
+                if !self.allow_alloc {
+                    return Err(Error::ForbiddenAllocation(Some("Attempted to resolve a ternary expression while allocation is forbidden")));
+                }
+                let resolved_then = self.restore_expr(then_expression)?;
+                let resolved_condition = self.restore_expr(condition)?;
+                let resolved_else = self.restore_expr(else_expression)?;
+                Ok(Expr::Ternary {
+                    then_expression: Arc::new(resolved_then),
+                    condition: Arc::new(resolved_condition),
+                    else_expression: Arc::new(resolved_else),
+                })
+            },
+            Expr::Call(expr, exprs) => {
+                if !self.allow_alloc {
+                    return Err(Error::ForbiddenAllocation(Some("Attempted to resolve a call expression while allocation is forbidden")));
+                }
+                let resolved_expr = self.restore_expr(expr)?;
+                let mut resolved_exprs = Vec::with_capacity(exprs.len());
+                for e in exprs.iter() {
+                    let resolved_e = self.restore_expr(e)?;
+                    resolved_exprs.push(resolved_e);
+                }
+                Ok(Expr::Call(Arc::new(resolved_expr), resolved_exprs.into()))
+            },
+            Expr::Get(expr, index) => {
+                if !self.allow_alloc {
+                    return Err(Error::ForbiddenAllocation(Some("Attempted to resolve a get expression while allocation is forbidden")));
+                }
+                let resolved_expr = self.restore_expr(expr)?;
+                Ok(Expr::Get(Arc::new(resolved_expr), index.clone()))
+            },
+            Expr::Index(expr, expr1) => {
+                if !self.allow_alloc {
+                    return Err(Error::ForbiddenAllocation(Some("Attempted to resolve an index expression while allocation is forbidden")));
+                }
+                let resolved_expr = self.restore_expr(expr)?;
+                let resolved_expr1 = self.restore_expr(expr1)?;
+                Ok(Expr::Index(Arc::new(resolved_expr), Arc::new(resolved_expr1)))
+            },
+            Expr::Slice { object, start, end, step } => {
+                if !self.allow_alloc {
+                    return Err(Error::ForbiddenAllocation(Some("Attempted to resolve a slice expression while allocation is forbidden")));
+                }
+                let resolved_object = self.restore_expr(object)?;
+                let resolved_start = match start {
+                    Some(e) => Some(Arc::new(self.restore_expr(e)?)),
+                    None => None,
+                };
+                let resolved_end = match end {
+                    Some(e) => Some(Arc::new(self.restore_expr(e)?)),
+                    None => None,
+                };
+                let resolved_step = match step {
+                    Some(e) => Some(Arc::new(self.restore_expr(e)?)),
+                    None => None,
+                };
+                Ok(Expr::Slice {
+                    object: Arc::new(resolved_object),
+                    start: resolved_start,
+                    end: resolved_end,
+                    step: resolved_step,
+                })
+            },
+            Expr::Joker => Ok(Expr::Joker),
+        }
+    }
+    /// Restores an environment, resolving all its bindings.
+    ///
+    /// If the environment is already resolved, it is returned as-is.
+    /// If allocation is forbidden, attempting to restore an unresolved environment will return an error.
+    pub fn restore_env<'a>(&self, env: &Env<'a>) -> Result<Env<'a>> {
+        if env.check_resolved() {
+            return Ok(env.clone());
+        }
+        if !self.allow_alloc {
+            return Err(Error::ForbiddenAllocation(Some("Attempted to restore an unresolved environment while allocation is forbidden")));
+        }
+        env.restore(self)
+    }
+
 }

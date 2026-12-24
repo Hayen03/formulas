@@ -111,6 +111,7 @@ pub(crate) mod utils;
 pub(crate) mod values;
 pub(crate) mod expr;
 pub(crate) mod func;
+pub(crate) mod obj;
 pub(crate) mod err;
 pub(crate) mod tracking;
 
