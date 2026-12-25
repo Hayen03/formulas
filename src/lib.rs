@@ -103,7 +103,7 @@
 //! built-ins by name; a deserialized built-in resolves its name among the engine globals
 //! when called.
 
-pub(crate) mod builtins;
+pub mod builtins;
 pub(crate) mod engine;
 pub(crate) mod env;
 pub(crate) mod parser;
@@ -114,7 +114,6 @@ pub(crate) mod func;
 pub(crate) mod obj;
 pub(crate) mod restore;
 pub(crate) mod namespace;
-pub(crate) mod time;
 pub(crate) mod err;
 pub(crate) mod tracking;
 

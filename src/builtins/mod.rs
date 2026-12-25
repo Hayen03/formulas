@@ -12,6 +12,8 @@ use indexmap::IndexMap;
 use rand::RngExt;
 use std::sync::LazyLock as Lazy;
 
+pub mod time;
+
 /// Registers `func` as a global built-in called `name`.
 fn build_env(env: &mut Env, name: &str, func: fn(&[Value], &mut Engine, &Env) -> Result<Value>) {
     let (key, f) = Value::func(name, func);
@@ -35,7 +37,7 @@ fn build_dict(dict: &mut IndexMap<Arc<str>, Value>, typ: &str, name: &str, func:
 /// The namespaces every engine starts with besides the root, by namespace then by name:
 /// `time`, the date and time functions. [`Engine::new`] copies them.
 pub(crate) static GLOBAL_NAMESPACES: Lazy<HashMap<Namespace, IndexMap<Arc<str>, Value>>> = Lazy::new(|| {
-    HashMap::from([(crate::namespace::from_static(&["time"]), crate::time::functions())])
+    HashMap::from([(crate::namespace::from_static(&["time"]), time::functions())])
 });
 
 // ---- Globals ----
