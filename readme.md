@@ -10,7 +10,7 @@ name[0].isupper()                       characters, written c'a'
 Level ${level + 1}                      text with substitutions, for Engine::format
 ```
 
-The full syntax is in [`syntax.pdf`](syntax.pdf). Python bindings live in [`pyformulas/`](pyformulas/).
+The full syntax is in [`syntax.pdf`](syntax.pdf). Python bindings live in [`pyformulas/`](pyformulas/) with wheels accessible at [`https://hayen.ca/formulas_wheels/`](https://hayen.ca/formulas_wheels/).
 
 ## Usage
 
