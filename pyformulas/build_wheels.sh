@@ -17,7 +17,7 @@
 set -uo pipefail
 cd "$(dirname "$0")"
 
-PYTHONS=${PYTHONS:-"3.9 3.10 3.11 3.12 3.13 3.14"}
+PYTHONS=${PYTHONS:-"3.10"}
 OUT=${OUT:-dist}
 if [[ -z "${MATURIN:-}" ]]; then
     if [[ -x ../.env/bin/maturin ]]; then MATURIN=../.env/bin/maturin; else MATURIN=maturin; fi

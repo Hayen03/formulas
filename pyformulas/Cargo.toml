@@ -16,7 +16,7 @@ name = "pyformulas"
 crate-type = ["cdylib"]
 
 [dependencies]
-pyo3 = { version = "0.30", features = ["extension-module", "py-clone"] }
+pyo3 = { version = "0.30", features = ["extension-module", "py-clone", "abi3-py310"] }
 formulas = { path = "../" }
 indexmap = {version="2",features=["serde"]}
 typed-arena = "2.0"
