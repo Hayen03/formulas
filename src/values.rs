@@ -63,6 +63,11 @@ impl List {
     pub fn into_inner(self) -> ListInner {
         self.list
     }
+
+    /// Returns a mutable reference to the shared items, cloning them if necessary.
+    pub fn make_mut(&mut self) -> &mut [Value] {
+        Arc::make_mut(&mut self.list)
+    }
 }
 impl std::ops::Deref for List {
     type Target = ListInner;
@@ -140,6 +145,11 @@ impl Dict {
     /// Returns the shared entries.
     pub fn into_inner(self) -> DictInner {
         self.dict
+    }
+
+    /// Returns a mutable reference to the shared entries, cloning them if necessary.
+    pub fn make_mut(&mut self) -> &mut IndexMap<Key, Value> {
+        Arc::make_mut(&mut self.dict)
     }
 }
 impl std::ops::Deref for Dict {
